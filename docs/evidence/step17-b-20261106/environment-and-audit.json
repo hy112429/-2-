@@ -1,0 +1,23 @@
+{
+  "verifiedAt": "2026-11-06T16:04:07.5782867+08:00",
+  "baseline": "0c6cb02ea75bbf13c0a4710f34fc46f8e8ce72dc",
+  "branch": "codex/pc-b/step17-acceptance",
+  "python": "3.12.7 (Anaconda)",
+  "sqlite": "3.45.3",
+  "requests": "2.32.3",
+  "node": "24.22.1",
+  "typescript": "5.9.3",
+  "protectedFiles": [
+    "desktop/src/main/login.ts",
+    "desktop/src/renderer/src/components/SelectionFilterEditor.vue",
+    "desktop/src/renderer/src/components/SelectionSettingsView.vue",
+    "engine/browser_cdp.py",
+    "engine/test_browser_cdp_recovery.py"
+  ],
+  "protectedDiffExit": 0,
+  "sourceAndTestsDiffExit": 0,
+  "realUploads": 0,
+  "realDouyinPublishes": 0,
+  "realFailureInjections": 0,
+  "productionRootExistsAfter": false
+}

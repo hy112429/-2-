@@ -1,0 +1,26 @@
+{
+  "checkedAt": "2026-11-06T15:56:20.5999358+08:00",
+  "baseline": "0c6cb02ea75bbf13c0a4710f34fc46f8e8ce72dc",
+  "branch": "codex/pc-b/step17-acceptance",
+  "productionRoots": [
+    {
+      "path": "D:\\software\\投广客户端",
+      "exists": false
+    },
+    {
+      "path": "C:\\Users\\q2993\\AppData\\Roaming\\touguang-client",
+      "exists": false
+    },
+    {
+      "path": "C:\\Users\\q2993\\AppData\\Roaming\\touguang-client-client-data-v1",
+      "exists": false
+    }
+  ],
+  "userConfirmedNoExistingBEnvironment": true,
+  "accountBinding": "blocked: no existing business database",
+  "authenticatedDedicatedProfile": "blocked: no existing dedicated profile",
+  "quota": "not verifiable",
+  "publishedRecord": "not found: no existing business database",
+  "twoVerifiedWebDownloadMp4": "not supplied",
+  "realPlatformWrites": 0
+}

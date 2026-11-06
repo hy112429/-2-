@@ -1,0 +1,9 @@
+test_global_switch_defaults_on_and_disabled_run_can_resume_explicitly (test_post_publish_material.PostPublishMaterialTests.test_global_switch_defaults_on_and_disabled_run_can_resume_explicitly) ... ok
+test_missing_auth_and_no_video_are_saved_as_distinct_retriable_states (test_post_publish_material.PostPublishMaterialTests.test_missing_auth_and_no_video_are_saved_as_distinct_retriable_states) ... ok
+test_published_trigger_is_once_and_duplicate_is_idempotent (test_post_publish_material.PostPublishMaterialTests.test_published_trigger_is_once_and_duplicate_is_idempotent) ... ok
+test_submitted_review_cannot_start_post_publish_flow (test_post_publish_material.PostPublishMaterialTests.test_submitted_review_cannot_start_post_publish_flow) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.103s
+
+OK

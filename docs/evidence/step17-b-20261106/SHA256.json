@@ -1,0 +1,61 @@
+{
+  "algorithm": "SHA256",
+  "canonicalText": "UTF-8 without BOM; CRLF and CR normalized to LF",
+  "entries": [
+    {
+      "file": "environment-and-audit.json",
+      "sha256Utf8Lf": "DC8D38A1130425CDD06FA4FDAC9D056696EC4614DF4BE7D67E76204A84E1DEF1",
+      "bytesUtf8Lf": 725
+    },
+    {
+      "file": "node-environment.json",
+      "sha256Utf8Lf": "9214D06F712D0B837930ED9679D26191517312926EBC8A12519FA04773A7C20F",
+      "bytesUtf8Lf": 41
+    },
+    {
+      "file": "node-results.json",
+      "sha256Utf8Lf": "ACEB200F8EE3CE46C82062EB1B672F09A7C86594BCC5AEDECD42B522643FD57E",
+      "bytesUtf8Lf": 43
+    },
+    {
+      "file": "node-step17-post-publish.txt",
+      "sha256Utf8Lf": "BF87FC91767FA7470F4F7AFAF23D892F3BA7D086A051A0E2324BB91DEDED2F65",
+      "bytesUtf8Lf": 375
+    },
+    {
+      "file": "node-step17-qianchuan-api.txt",
+      "sha256Utf8Lf": "2AC68556056D6A41EB84B954733E97722F496E95126EE766220E7AE1FA09A1A6",
+      "bytesUtf8Lf": 214
+    },
+    {
+      "file": "preflight.json",
+      "sha256Utf8Lf": "F6A52DFD2779B5B9356844FBD1ACF7BF2A3715834BEBDA6361B8E1A663307F71",
+      "bytesUtf8Lf": 843
+    },
+    {
+      "file": "python-results.json",
+      "sha256Utf8Lf": "C6B12488DE16B613F95501E69FF41B41C3E425A65830E949C71F6EE21B781B93",
+      "bytesUtf8Lf": 62
+    },
+    {
+      "file": "python-step17-assets.txt",
+      "sha256Utf8Lf": "F0CC91635E331FE78A394003D9EEA5DE9D102AA0701378595EFC5F02D6F83918",
+      "bytesUtf8Lf": 1045
+    },
+    {
+      "file": "python-step17-post-publish.txt",
+      "sha256Utf8Lf": "979276ADA08EE061247A0B55025CEA1C3D4D84B4C0A4519D80D291FB7D45BC31",
+      "bytesUtf8Lf": 846
+    },
+    {
+      "file": "python-step17-queue-browser.txt",
+      "sha256Utf8Lf": "940A274BC06BD55ACCA4F82910E70CE52D23829B4767D6810D294E1AF41B7EDA",
+      "bytesUtf8Lf": 4641
+    },
+    {
+      "file": "typescript-install.json",
+      "sha256Utf8Lf": "998AB604322801A95075349738098F39E2AC9DF2F0F8AA5C60051772BC167CEF",
+      "bytesUtf8Lf": 240
+    }
+  ]
+}

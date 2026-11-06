@@ -1,0 +1,12 @@
+test_download_queue_registers_only_newly_downloaded_file (test_asset_library_step17.AssetLibraryStep17Tests.test_download_queue_registers_only_newly_downloaded_file) ... ok
+test_explicit_registration_and_assignment_preserve_source (test_asset_library_step17.AssetLibraryStep17Tests.test_explicit_registration_and_assignment_preserve_source) ... ok
+test_legacy_backfill_only_with_unique_evidence (test_asset_library_step17.AssetLibraryStep17Tests.test_legacy_backfill_only_with_unique_evidence) ... ok
+test_scan_does_not_erase_registered_metadata (test_asset_library_step17.AssetLibraryStep17Tests.test_scan_does_not_erase_registered_metadata) ... ok
+test_unknown_source_stays_unknown_after_account_assignment (test_asset_library_step17.AssetLibraryStep17Tests.test_unknown_source_stays_unknown_after_account_assignment) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.096s
+
+OK
+{"type": "stage", "stage": "扫描中 1/1", "percent": 100}
+{"type": "stage", "stage": "扫描中 1/1", "percent": 100}
