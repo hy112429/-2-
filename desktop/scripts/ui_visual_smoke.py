@@ -6,13 +6,14 @@ from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
+import os
 from threading import Thread
 
 from playwright.sync_api import sync_playwright
 
 
 ROOT = Path(__file__).resolve().parents[1]
-OUTPUT = Path(r"D:\software\codex\touguang-ui-smoke")
+OUTPUT = Path(os.environ.get("TOUGUANG_UI_SMOKE_OUTPUT", r"D:\software\codex\touguang-ui-smoke"))
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
@@ -61,6 +62,8 @@ MOCK_API = r"""
     selectionSchedule: {onDue: () => () => {}, get: async () => ({enabled:false,pendingDue:null})},
     qianchuan: {
       apiStatus: async () => ({configured:true,authorized:true,appId:'1880896897289216',advertiserIds:['16761573861161'],callback:'http://127.0.0.1:8899/callback',expiresAt:Date.now()+3600000}),
+      apiAccounts: async () => ({accounts:[{id:'mock-advertiser',name:'隔离广告主',source:'QIANCHUAN'}],warnings:[],identities:[],requiresQianchuanAuthorization:false}),
+      apiAwemes: async () => [{id:'mock-aweme',name:'隔离抖音号'}],
       apiVideos: async () => ({videos:[{videoId:'mock-video',awemeItemId:'7391234567891234567',title:'模拟商品视频',url:'https://cdn.example.com/video.mp4',duration:10}],hasMore:false,cursor:'',totalReturned:1})
     }
   };
@@ -85,7 +88,7 @@ def main() -> None:
     results: list[str] = []
     try:
         with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True, executable_path=r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+            browser = playwright.chromium.launch(headless=True, executable_path=os.environ.get("TOUGUANG_TEST_BROWSER", r"C:\Program Files\Google\Chrome\Application\chrome.exe"))
             context = browser.new_context(viewport={"width": 1255, "height": 820}, device_scale_factor=1)
             context.add_init_script(MOCK_API)
             context.route("**/*", lambda route: route.continue_() if route.request.url.startswith(f"http://127.0.0.1:{server.server_port}/") else route.abort())
@@ -138,8 +141,10 @@ def main() -> None:
             page.locator(".search-bar .id-input").fill("1234567890123456789")
             page.get_by_role("button", name="搜索", exact=True).click()
             try:
-                page.locator(".qc-panel summary").click()
-                page.locator(".qc-panel").get_by_role("textbox", name="商品 ID", exact=True).fill("3851408796480045486")
+                panel = page.locator(".qc-panel")
+                if panel.get_attribute("open") is None:
+                    panel.locator(":scope > summary").click()
+                panel.get_by_role("textbox", name="商品 ID", exact=True).fill("3851408796480045486")
                 page.get_by_role("button", name="查询视频", exact=True).click()
                 page.get_by_text("模拟商品视频").wait_for(timeout=3000)
                 if not page.get_by_role("button", name="下载验证").is_enabled():

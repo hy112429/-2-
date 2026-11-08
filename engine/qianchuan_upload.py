@@ -679,6 +679,13 @@ def complete(connection: sqlite3.Connection, job_id: int, remote_material_id: st
         row = _job(connection, job_id)
         if row["status"] not in ("uploading", "needs_review"):
             raise ValueError(f"任务状态为 {row['status']}，不能标记成功")
+        duplicate = connection.execute(
+            "SELECT id FROM qianchuan_upload_jobs WHERE qianchuan_account_id = ? "
+            "AND remote_material_id = ? AND status = 'succeeded' AND id <> ? LIMIT 1",
+            (row["qianchuan_account_id"], remote_material_id, job_id),
+        ).fetchone()
+        if duplicate is not None:
+            raise ValueError(f"该千川素材 ID 已用于任务 {duplicate['id']}，请核查远端记录，不能重复计为成功")
         timestamp = now_text()
         connection.execute(
             "UPDATE qianchuan_upload_jobs SET status = 'succeeded', remote_material_id = ?, "

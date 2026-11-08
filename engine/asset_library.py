@@ -547,6 +547,9 @@ def cmd_delete(con: sqlite3.Connection, root: Path, args: argparse.Namespace) ->
         fp_resolved = fp.resolve()
         if not fp_resolved.is_relative_to(root_resolved):
             return {"ok": False, "error": f"文件不在下载目录内，拒绝删除：{fp}"}
+        # 在删除任何文件之前同时检查缩略图，旧记录也不能指向下载根目录外。
+        if thumb_path and not Path(thumb_path).resolve().is_relative_to(root_resolved):
+            return {"ok": False, "error": "缩略图不在下载目录内，拒绝删除"}
     except (ValueError, OSError) as exc:
         return {"ok": False, "error": f"路径校验失败：{exc}"}
 

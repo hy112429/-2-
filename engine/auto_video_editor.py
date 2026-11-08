@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -274,9 +275,13 @@ def run(source: Path, output_root: Path, payload: dict[str, Any]) -> dict[str, A
     ffmpeg, ffprobe = resolve_media_tool("ffmpeg"), resolve_media_tool("ffprobe")
     total_duration, width, height, has_audio = probe_video(ffprobe, source)
     try:
-        clip_start = max(0.0, float(payload.get("trimStart") or 0))
+        raw_start = float(payload.get("trimStart") or 0)
         raw_end = payload.get("trimEnd")
-        clip_end = total_duration if raw_end in (None, "") else min(total_duration, float(raw_end))
+        requested_end = total_duration if raw_end in (None, "") else float(raw_end)
+        if not math.isfinite(raw_start) or not math.isfinite(requested_end):
+            raise ValueError("裁剪时间必须是有限秒数")
+        clip_start = max(0.0, raw_start)
+        clip_end = min(total_duration, requested_end)
     except (TypeError, ValueError) as error:
         raise ValueError("首尾裁剪时间必须填写秒数") from error
     if clip_start >= total_duration or clip_end <= clip_start:

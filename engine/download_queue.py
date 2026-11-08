@@ -174,13 +174,15 @@ def ensure_h264(dest: Path) -> str:
         return ""
     tmp = dest.with_suffix(".h264.mp4")
     try:
-        subprocess.run(
+        result = subprocess.run(
             ["ffmpeg", "-y", "-i", str(dest),
              "-c:v", "libx264", "-crf", "20", "-preset", "medium",
              "-c:a", "aac", "-b:a", "128k",
              "-movflags", "+faststart", str(tmp)],
             capture_output=True, text=True, timeout=600,
         )
+        if result.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            raise RuntimeError((result.stderr or "FFmpeg 未生成有效转码文件").strip()[-1200:])
         tmp.replace(dest)
         return f"已转码 {vcodec or '?'}→H.264/AAC"
     except Exception as exc:
@@ -239,15 +241,15 @@ def download_one(session: Any, task: Dict[str, Any], dest: Path, timeout: float)
                             "attempts": task["attempts"],
                             "message": f"下载中 {percent}%",
                         })
+            # 完整性校验必须早于原子改名，否则重试会把残缺成品当作已存在而跳过。
+            if total > 0 and written != total:
+                raise RuntimeError(f"下载不完整：期望 {total} 字节，实际 {written} 字节")
             # 千川开放平台地址须确实返回可识别的视频，不能把 200 HTML 错误页当 MP4 登记。
             if task.get("verify_video") and not probe_codec(tmp, "v:0"):
                 raise NoRetryError("接口地址未返回可识别的视频文件（可能是过期直链或 HTML 错误页）")
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
-
-        if total > 0 and written != total:
-            raise RuntimeError(f"下载不完整：期望 {total} 字节，实际 {written} 字节")
 
     # 规格转码：非 H.264/AAC 时转码（小红书 HEVC 等），抖音 h264 源不重编码
     transcode_note = ensure_h264(dest)

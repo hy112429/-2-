@@ -3,6 +3,7 @@
 
 import unittest
 from pathlib import Path
+import os
 
 from playwright.sync_api import sync_playwright
 
@@ -12,7 +13,7 @@ import browser_cdp
 class CreatorPublishOptionsDomTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        chrome = Path(os.environ.get("TOUGUANG_TEST_BROWSER", r"C:\Program Files\Google\Chrome\Application\chrome.exe"))
         if not chrome.is_file():
             raise unittest.SkipTest("本机没有可用于隔离 DOM 测试的 Chrome")
         cls.playwright = sync_playwright().start()
@@ -29,6 +30,7 @@ class CreatorPublishOptionsDomTests(unittest.TestCase):
 
     def setUp(self):
         self.page = self.browser.new_page()
+        self.page.route("**/*", lambda route: route.abort())
         self.page.set_content("""
             <section id="publish-settings">
               <div class="setting-row">

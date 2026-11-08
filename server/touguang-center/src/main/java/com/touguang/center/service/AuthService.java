@@ -70,7 +70,12 @@ public class AuthService {
         if (session == null) return null;
         String[] parts = session.split(":", 2);
         if (parts.length != 2 || !parts[0].matches("\\d+")) return null;
-        long userId = Long.parseLong(parts[0]);
+        long userId;
+        try {
+            userId = Long.parseLong(parts[0]);
+        } catch (NumberFormatException invalidSession) {
+            return null;
+        }
         if (!"-".equals(parts[1]) && (!parts[1].equals(machineId) || !isBoundToUser(parts[1], userId))) return null;
         UserEntity user = users.selectById(userId);
         return user != null && "ACTIVE".equals(user.getStatus()) ? view(user) : null;
