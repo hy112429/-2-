@@ -533,7 +533,7 @@ declare global {
         apiAccounts(): Promise<{ accounts: Array<{ id: string; name: string; source: string }>; identities: Array<{ id: string; type: string; name: string }>; warnings: string[]; requiresQianchuanAuthorization: boolean }>
         apiAwemes(advertiserId: string): Promise<Array<{ id: string; name: string }>>
         apiVerifyVideo(path: string): Promise<{ ok: boolean; path: string; bytes?: number; reason?: string }>
-        openLogin(qcId: number): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }>
+        openLogin(qcId: number, accountId?: number, profilePath?: string): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }>
         checkLogin(qcId: number): Promise<AccountLoginState>
         exportForEngine(qcId: number): Promise<AccountEngineSession>
         clearLogin(qcId: number): Promise<{ ok: boolean }>

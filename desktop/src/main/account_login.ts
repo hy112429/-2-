@@ -501,10 +501,16 @@ export function registerAccountLoginIpc(): void {
     return openExternalLogin(url, `account-${params.accountId}`, params.profilePath, params.accountId)
   })
 
-  // 千川登录页在独立的托管 Chrome profile 打开。
-  ipcMain.handle('qianchuan:openLogin', async (_e, qcId: number) => {
+  // 从账号列表进入千川时复用该抖音账号的 Chrome profile；未指定账号时保留千川档案入口。
+  ipcMain.handle('qianchuan:openLogin', async (_e, qcId: number, accountId?: number, profilePath?: string) => {
     if (!Number.isSafeInteger(qcId) || qcId < 1) {
       return { ok: false, external: true, url: QC_LOGIN_URL, error: '请选择有效的千川账户档案后再打开登录页' }
+    }
+    if (accountId !== undefined) {
+      if (!Number.isSafeInteger(accountId) || accountId < 1) {
+        return { ok: false, external: true, url: QC_LOGIN_URL, error: '请选择有效的抖音账号后再打开千川' }
+      }
+      return openExternalLogin(QC_LOGIN_URL, `account-${accountId}`, profilePath, accountId)
     }
     return openExternalLogin(QC_LOGIN_URL, `qianchuan-${qcId}`, undefined, qcId)
   })

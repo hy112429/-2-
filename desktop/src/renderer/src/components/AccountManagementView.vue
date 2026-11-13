@@ -9,7 +9,7 @@ import { notifyGlobal } from '../utils/notifications'
  * 数据链路：
  *  - CRUD/统计/分组/千川 → engine:run 拉起 engine/account_manager.py
  *  - 账号级浏览器/登录态 → window.api.account.*（一账号一分区 + 指纹 + 加密备份）
- *  - 千川登录态 → window.api.qianchuan.*（独立分区，多开隔离）
+ *  - 千川网页入口 → 与绑定的抖音账号共用托管 Chrome；Electron 内置缓存仍独立
  */
 
 // ---------------------------------------------------------------- 类型
@@ -627,13 +627,26 @@ function copyText(text: string): void {
   )
 }
 
-/** 在千川专属托管 Chrome profile 打开登录页；Electron 缓存状态仍单独显示。 */
-async function openQcLogin(row: QcRow): Promise<void> {
+/** 有绑定抖音账号时，与该账号的百应共用 Chrome；未绑定档案保留独立入口。 */
+async function openQcLogin(row: QcRow, selectedAccount?: AccountRow): Promise<void> {
+  if (selectedAccount && !row.bound_account_ids?.includes(selectedAccount.id)) {
+    errorMsg.value = '这个千川档案尚未绑定当前抖音账号，请刷新账号列表后再试。'
+    return
+  }
+  const boundAccounts = accounts.value.filter((account) => row.bound_account_ids?.includes(account.id))
+  const account = selectedAccount ?? (boundAccounts.length === 1 ? boundAccounts[0] : undefined)
+  if (!account && boundAccounts.length > 1) {
+    activeTab.value = '账号列表'
+    setNotice('这个千川档案绑定了多个抖音账号。请在对应账号卡片点击“打开千川”，即可与该账号的百应共用浏览器。')
+    return
+  }
   await withBusy(async () => {
-    const r = await window.api.qianchuan.openLogin(row.id)
+    const profilePath = account ? await getAccountBrowserProfilePath(account.id) : undefined
+    const r = await window.api.qianchuan.openLogin(row.id, account?.id, profilePath)
     if (!r.ok) throw new Error(r.error ?? '打开千川登录失败')
     const name = row.qc_name || row.qc_id || `档案 #${row.id}`
-    setNotice(`已打开「${name}」的专属浏览器。请在网页完成登录，并确认右上角广告主 ID 是 ${row.qc_id || '目标账户'}。登录状态会留在这个浏览器里；本页“登录未核实”不表示登录失败。`)
+    const browser = account ? `「${account.name}」的百应共用浏览器` : `「${name}」的专属浏览器`
+    setNotice(`已在${browser}打开千川。请确认网页右上角广告主 ID 是 ${row.qc_id || '目标账户'}；若此前只在独立千川浏览器登录过，请在此浏览器登录一次。`)
   })
 }
 
@@ -947,7 +960,7 @@ function toggleSelectBind(id: number): void {
               </td>
               <td class="ops">
                 <button type="button" class="btn mini" :disabled="busy" @click="openJingxuan(row)">打开百应</button>
-                <button v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" type="button" class="btn mini" :disabled="busy" :title="`千川广告主 ID：${qc.qc_id || '未填写'}`" @click="openQcLogin(qc)">打开千川·{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }}</button>
+                <button v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" type="button" class="btn mini" :disabled="busy" :title="`千川广告主 ID：${qc.qc_id || '未填写'}`" @click="openQcLogin(qc, row)">打开千川·{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }}</button>
                 <button v-if="boundQianchuanAccounts(row).length === 0" type="button" class="btn mini" @click="openQianchuanBindings">绑定千川</button>
                 <button type="button" class="btn mini" :disabled="busy" @click="openBrowser(row)">抖音主站</button>
                 <button type="button" class="btn mini" :disabled="busy" @click="openCreatorCenter(row)">打开创作者中心</button>
@@ -994,7 +1007,7 @@ function toggleSelectBind(id: number): void {
               <template v-if="boundQianchuanAccounts(row).length">
                 <div v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" class="account-qc-entry">
                   <span :title="`千川广告主 ID：${qc.qc_id || '未填写'}`">{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }} · {{ qcLoginLabel(qc) }}</span>
-                  <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(qc)">打开千川</button>
+                  <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(qc, row)">打开千川</button>
                 </div>
               </template>
               <template v-else>
@@ -1133,7 +1146,7 @@ function toggleSelectBind(id: number): void {
               <td class="muted">{{ row.last_check ? new Date(row.last_check).toLocaleString('zh-CN') : '—' }}</td>
               <td>{{ row.remark ?? '—' }}</td>
               <td class="ops">
-                <button type="button" class="btn mini" @click="openQcLogin(row)">打开专属浏览器</button>
+                <button type="button" class="btn mini" @click="openQcLogin(row)">{{ row.bind_count > 1 ? '选择账号打开' : row.bind_count === 1 ? '打开共用浏览器' : '打开千川浏览器' }}</button>
                 <button type="button" class="btn mini" @click="checkQcLogin(row)">查内置缓存</button>
                 <button type="button" class="btn mini" @click="openBindPanel(row)">绑定账号</button>
                 <button type="button" class="btn mini" @click="qcForm.id = row.id; qcForm.qc_name = row.qc_name ?? ''; qcForm.qc_id = row.qc_id ?? ''; qcForm.subject = row.subject ?? ''; qcForm.remark = row.remark ?? ''; showQcForm = true">编辑</button>
@@ -1151,7 +1164,7 @@ function toggleSelectBind(id: number): void {
           <div class="compact-head"><strong>{{ row.qc_name || '未命名千川账户' }}</strong><span class="tag" :class="qcLoginConfirmed(row) ? 'ok' : 'muted'">{{ qcLoginLabel(row) }}</span></div>
           <div class="compact-summary"><span>千川 ID：{{ row.qc_id || '—' }}</span><span>绑定 {{ row.bind_count }} 个账号</span><span>{{ row.subject || '未填写主体' }}</span></div>
           <div class="compact-actions">
-            <button type="button" class="btn mini primary" @click="openQcLogin(row)">打开专属浏览器</button>
+            <button type="button" class="btn mini primary" @click="openQcLogin(row)">{{ row.bind_count > 1 ? '选择账号打开' : row.bind_count === 1 ? '打开共用浏览器' : '打开千川浏览器' }}</button>
             <button type="button" class="btn mini" @click="openBindPanel(row)">绑定账号</button>
             <button type="button" class="btn mini" @click="qcForm.id = row.id; qcForm.qc_name = row.qc_name ?? ''; qcForm.qc_id = row.qc_id ?? ''; qcForm.subject = row.subject ?? ''; qcForm.remark = row.remark ?? ''; showQcForm = true">编辑</button>
           </div>

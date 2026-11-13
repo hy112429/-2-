@@ -22,6 +22,7 @@ const automationLaunchedProfiles = new Set<string>()
 const userOpenedProfiles = new Set<string>()
 // 自定义 profile 路径不能反推出业务账号，通过明确的 account-{id} profileKey 关联采集来源。
 const baiyingAccountByProfilePath = new Map<string, number | null>()
+const openedProfileByAccountId = new Map<number, string>()
 let bridgeSequence = 0
 
 interface BridgeSession {
@@ -87,6 +88,14 @@ function registerBaiyingAccount(options: OpenManagedBrowserOptions, profilePath:
   const previous = baiyingAccountByProfilePath.get(key)
   // 若一个 profile 被不同业务账号复用，归属不再唯一，按未知处理，避免错记。
   baiyingAccountByProfilePath.set(key, previous === undefined || previous === accountId ? accountId : null)
+  if (previous !== undefined && previous !== accountId && previous !== null) {
+    openedProfileByAccountId.delete(previous)
+  }
+  if (accountId !== null && baiyingAccountByProfilePath.get(key) === accountId) {
+    openedProfileByAccountId.set(accountId, profilePath)
+  } else if (accountId !== null) {
+    openedProfileByAccountId.delete(accountId)
+  }
 }
 
 function rejectDefaultChromeProfile(profilePath: string): void {
@@ -121,6 +130,13 @@ export function validateManagedProfilePath(profileKey: string, profilePath?: str
 
 /** 连接千川等独立账号的现有托管浏览器；此处不启动浏览器或触发登录。 */
 export async function existingManagedBrowserConnection(profileKey: string): Promise<{ profilePath: string; port: number } | null> {
+  const match = /^account-(\d+)$/i.exec(profileKey.trim())
+  const accountId = match ? Number(match[1]) : Number.NaN
+  const openedPath = Number.isSafeInteger(accountId) ? openedProfileByAccountId.get(accountId) : undefined
+  if (openedPath) {
+    const port = await readActivePort(openedPath)
+    if (port !== null) return { profilePath: openedPath, port }
+  }
   const profilePath = validateManagedProfilePath(profileKey)
   const port = await readActivePort(profilePath)
   return port === null ? null : { profilePath, port }

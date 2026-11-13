@@ -411,9 +411,9 @@ const qianchuan = {
   apiAccounts: (): Promise<{ accounts: Array<{ id: string; name: string; source: string }>; identities: Array<{ id: string; type: string; name: string }>; warnings: string[]; requiresQianchuanAuthorization: boolean }> => ipcRenderer.invoke('qianchuan:api:accounts'),
   apiAwemes: (advertiserId: string): Promise<Array<{ id: string; name: string }>> => ipcRenderer.invoke('qianchuan:api:awemes', advertiserId),
   apiVerifyVideo: (path: string): Promise<{ ok: boolean; path: string; bytes?: number; reason?: string }> => ipcRenderer.invoke('qianchuan:api:verifyVideo', path),
-  /** 在该千川账户专属托管 Chrome profile 打开登录页 */
-  openLogin: (qcId: number): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }> =>
-    ipcRenderer.invoke('qianchuan:openLogin', qcId),
+  /** 指定抖音账号时与百应复用其托管 Chrome；独立千川档案仍可单独打开 */
+  openLogin: (qcId: number, accountId?: number, profilePath?: string): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }> =>
+    ipcRenderer.invoke('qianchuan:openLogin', qcId, accountId, profilePath),
 
   checkLogin: (qcId: number): Promise<AccountLoginState> =>
     ipcRenderer.invoke('qianchuan:checkLogin', qcId),

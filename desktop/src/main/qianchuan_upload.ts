@@ -164,12 +164,12 @@ async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
   const binding = targetRows.find((row) => Number(row['account_id']) === accountId &&
     Number(row['qianchuan_account_id']) === qcId)
   const advertiserId = stringValue(binding?.['qc_id'])
-  const dedicatedConnection = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
   // 同一抖音账号的专属浏览器若已登录目标千川，可复用其登录态；浏览器执行器还会
   // 在选文件前核对页面显示的广告主 ID，绝不借用其他账号的登录态。
-  const accountConnection = !dedicatedConnection && /^\d{8,20}$/.test(advertiserId)
+  const accountConnection = /^\d{8,20}$/.test(advertiserId)
     ? await existingManagedBrowserConnection(`account-${accountId}`) : null
-  const connection = dedicatedConnection ?? accountConnection
+  const dedicatedConnection = accountConnection ? null : await existingManagedBrowserConnection(`qianchuan-${qcId}`)
+  const connection = accountConnection ?? dedicatedConnection
   if (!connection) {
     return { ok: false, error: `千川账户 ${qcId} 的专属浏览器未打开，且账号 ${accountId} 浏览器没有可复用的目标千川登录态` }
   }
@@ -303,10 +303,10 @@ async function runBatchUpload(jobs: Json[]): Promise<Json> {
     const binding = rows.find((row) => Number(row['account_id']) === accountId &&
       Number(row['qianchuan_account_id']) === qcId)
     const advertiserId = stringValue(binding?.['qc_id'])
-    const dedicated = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-    const accountBrowser = !dedicated && /^\d{8,20}$/.test(advertiserId)
+    const accountBrowser = /^\d{8,20}$/.test(advertiserId)
       ? await existingManagedBrowserConnection(`account-${accountId}`) : null
-    const connection = dedicated ?? accountBrowser
+    const dedicated = accountBrowser ? null : await existingManagedBrowserConnection(`qianchuan-${qcId}`)
+    const connection = accountBrowser ?? dedicated
     if (!connection) return { ok: false, status: 'preflight_failed', error: '目标千川账号的专属浏览器未打开' }
 
     activeQianchuanAccounts.add(qcId)
@@ -412,9 +412,9 @@ async function refreshMaterialStatusCore(rawJobId: unknown): Promise<Json> {
         Number(row['qianchuan_account_id']) === qcId)
       const advertiserId = stringValue(binding?.['qc_id'])
       if (!/^\d{8,20}$/.test(advertiserId)) throw new Error('该账号没有已核实的千川广告主 ID')
-      const dedicated = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-      const accountBrowser = dedicated ? null : await existingManagedBrowserConnection(`account-${accountId}`)
-      const connection = dedicated ?? accountBrowser
+      const accountBrowser = await existingManagedBrowserConnection(`account-${accountId}`)
+      const dedicated = accountBrowser ? null : await existingManagedBrowserConnection(`qianchuan-${qcId}`)
+      const connection = accountBrowser ?? dedicated
       if (!connection) throw new Error('目标千川账户的专属浏览器未打开')
       const args = [
         '--db', getClientPaths().databasePath, '--job-id', String(job['id']),

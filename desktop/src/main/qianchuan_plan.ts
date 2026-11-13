@@ -32,8 +32,9 @@ async function runOne(jobId: number): Promise<Json> {
   if (!job || job['status'] !== 'ready') return { ok: false, error: '任务已经处理或待核查，不能重复发布' }
   const qcId = validId(job['qianchuan_account_id'])
   const accountId = validId(job['account_id'])
-  const dedicated = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-  const connection = dedicated ?? await existingManagedBrowserConnection(`account-${accountId}`)
+  const accountBrowser = await existingManagedBrowserConnection(`account-${accountId}`)
+  const dedicated = accountBrowser ? null : await existingManagedBrowserConnection(`qianchuan-${qcId}`)
+  const connection = accountBrowser ?? dedicated
   if (!connection) return { ok: false, error: `千川账户 ${qcId} 或抖音账号 ${accountId} 的专属浏览器未打开，请在账号与登录中打开后再试` }
   if (!reserveQianchuanAccount(qcId)) return { ok: false, error: '该千川账户正在上传或读取素材' }
   running = true
@@ -85,8 +86,9 @@ async function runSupplement(id: number): Promise<Json> {
   if (!job || job['status'] !== 'scheduled') return { ok: false, error: '追加任务状态已改变' }
   const qcId = validId(job['qianchuan_account_id'])
   const accountId = validId(job['account_id'])
-  const dedicated = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-  let connection = dedicated ?? await existingManagedBrowserConnection(`account-${accountId}`)
+  const accountBrowser = await existingManagedBrowserConnection(`account-${accountId}`)
+  const dedicated = accountBrowser ? null : await existingManagedBrowserConnection(`qianchuan-${qcId}`)
+  let connection = accountBrowser ?? dedicated
   if (!connection) {
     // 次日任务沿用原抖音账号的持久 Chrome 资料，最多只打开这一个账号。
     const profileKey = `account-${accountId}`
