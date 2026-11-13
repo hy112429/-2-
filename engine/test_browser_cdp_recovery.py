@@ -2971,6 +2971,68 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         self.assertIn("__reactProps$", BAIYING_ROW_METADATA_SCRIPT)
         self.assertEqual(row.evaluate.call_args.args[1]["productId"], "3798361431993352595")
 
+    def test_baiying_row_locator_rejects_query_id_leaked_into_other_product_row(self):
+        row = MagicMock()
+        row.evaluate.return_value = {
+            "matchesProductId": True,
+            "matchesProductTitle": False,
+            "rowKey": "3819410463217811838",
+            "rowText": "东方甄选自营沙漠纯牛奶",
+            "identityHints": ["product_id=3819407890633064471"],
+            "domIdentityHints": [],
+        }
+        rows = MagicMock()
+        rows.count.return_value = 1
+        rows.nth.return_value = row
+        page = MagicMock()
+        page.locator.return_value = rows
+
+        with patch.object(browser_cdp, "_is_visible", return_value=True), self.assertRaises(
+            browser_cdp.WrongBaiyingProductRow
+        ) as error:
+            _locate_baiying_product_row(page, "3819407890633064471", "东方甄选自营鲜鸡蛋")
+
+        self.assertIn("3819410463217811838", str(error.exception))
+        row.click.assert_not_called()
+
+    def test_baiying_row_skip_uses_visible_row_key_not_react_query_id(self):
+        reason = browser_cdp._baiying_row_skip_reason("3819407890633064471", [{
+            "matchesProductId": False,
+            "matchesProductTitle": False,
+            "rowKey": "3819410463217811838",
+            "rowText": "东方甄选自营沙漠纯牛奶",
+            "identityHints": ["product_id=3819407890633064471"],
+            "domIdentityHints": [],
+        }])
+
+        self.assertIn("只看到其他商品行", reason)
+        self.assertIn("3819410463217811838", reason)
+        self.assertNotIn("可见商品 ID：3819407890633064471", reason)
+
+    def test_baiying_row_locator_rejects_other_product_after_query(self):
+        row = MagicMock()
+        row.evaluate.return_value = {
+            "matchesProductId": False,
+            "matchesProductTitle": False,
+            "rowKey": "3819410463217811838",
+            "rowText": "东方甄选自营沙漠纯牛奶",
+            "identityHints": ["product_id=3819407890633064471"],
+            "domIdentityHints": [],
+        }
+        rows = MagicMock()
+        rows.count.return_value = 1
+        rows.nth.return_value = row
+        page = MagicMock()
+        page.locator.side_effect = lambda selector: rows if selector == "tbody tr" else MagicMock(count=lambda: 0)
+
+        with patch.object(browser_cdp, "_is_visible", return_value=True), self.assertRaises(
+            browser_cdp.WrongBaiyingProductRow
+        ) as error:
+            _locate_baiying_product_row(page, "3819407890633064471", "东方甄选自营鲜鸡蛋")
+
+        self.assertIn("3819410463217811838", str(error.exception))
+        row.click.assert_not_called()
+
     def test_baiying_row_locator_wrong_visible_id_skips_candidate(self):
         row = MagicMock()
         row.evaluate.return_value = {
@@ -2979,6 +3041,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             "rowKey": "row-12",
             "rowText": "另一件商品的可见标题",
             "identityHints": ["goodsId=987654321"],
+            "domIdentityHints": ["goodsId=987654321"],
         }
         visible_rows = MagicMock()
         visible_rows.count.return_value = 1
@@ -3044,6 +3107,26 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
         first_action.hover.assert_not_called()
         second_action.hover.assert_not_called()
+
+
+class BaiyingCartSearchLoadTests(unittest.TestCase):
+    def test_search_field_can_appear_after_cart_refresh(self):
+        page = MagicMock()
+        field = MagicMock()
+        with patch.object(browser_cdp.time, "monotonic", side_effect=[0, 16, 17, 18]), \
+             patch.object(browser_cdp, "_baiying_product_search_field", return_value=field) as find:
+            actual = browser_cdp._wait_for_baiying_cart_search_field(page, "123", "商品")
+        self.assertIs(actual, field)
+        page.reload.assert_called_once_with(wait_until="domcontentloaded", timeout=45_000)
+        find.assert_called_once_with(page, "123")
+
+    def test_search_field_absent_after_retry_stops_before_any_query(self):
+        page = MagicMock()
+        with patch.object(browser_cdp.time, "monotonic", side_effect=[0, 1, 16, 17, 18, 38]), \
+             patch.object(browser_cdp, "_baiying_product_search_field", side_effect=RuntimeError("搜索框不可见")):
+            with self.assertRaisesRegex(RuntimeError, "搜索框不可见"):
+                browser_cdp._wait_for_baiying_cart_search_field(page, "123", "商品")
+        page.reload.assert_called_once_with(wait_until="domcontentloaded", timeout=45_000)
 
 
 if __name__ == "__main__":

@@ -97,7 +97,7 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
   const reactIdentityHints = [];
   const reactStack = [];
   const seen = new Set();
-  let propsHasId = false;
+  let domHasId = false;
   let visited = 0;
   const isProductIdKey = (key) => /^(product|goods|item)[_-]?id$/i.test(String(key || '').replace(/^data-/i, ''));
   const addHint = (target, hint) => {
@@ -110,7 +110,7 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
       const value = String(attribute.value || '').trim();
       if (value && isProductIdKey(key)) {
         addHint(domIdentityHints, `${attribute.name}=${value.slice(0, 48)}`);
-        if (id && value === id) propsHasId = true;
+        if (id && value === id) domHasId = true;
       }
     }
     const propsKey = Object.keys(node).find((key) => key.startsWith('__reactProps$'));
@@ -129,12 +129,12 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
       if (isProductIdKey(key) && (typeof child === 'string' || typeof child === 'number')) {
         const hint = `${key}=${String(child).slice(0, 48)}`;
         addHint(reactIdentityHints, hint);
-        if (id && String(child) === id) propsHasId = true;
       }
       if (child && typeof child === 'object') reactStack.push(child);
     }
   }
   const rowText = normalize(element.innerText || element.textContent || '');
+  const rowKey = element.getAttribute('data-row-key') || element.getAttribute('data-id') || '';
   const unavailablePattern = /暂无库存|无库存|库存不足|已售罄|售罄|缺货|已下架|暂不可带货|暂不可带|不可带货|不可加车|暂不可添加/;
   const statusHints = [];
   const addStatusHint = (value) => {
@@ -171,12 +171,13 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
     return visiblePrefix.length >= titlePrefixLength && compactTitle.startsWith(visiblePrefix);
   };
   return {
-    matchesProductId: Boolean(id && propsHasId),
+    // React props 可能包含整张表的查询条件，不能把搜索框中的 ID 当成当前行 ID。
+    matchesProductId: Boolean(id && (rowKey === id || domHasId)),
     matchesProductTitle: Boolean(title && nodes.some((node) =>
       matchesTitleText(node.getAttribute?.('title')) ||
       matchesTitleText(node.getAttribute?.('aria-label')) ||
       matchesTitleText(node.innerText || node.textContent || ''))),
-    rowKey: element.getAttribute('data-row-key') || element.getAttribute('data-id') || '',
+    rowKey,
     rowText: rowText.slice(0, 180),
     statusHints,
     identityHints,
@@ -340,20 +341,17 @@ def _baiying_row_skip_reason(product_id: str, rows: Sequence[Dict[str, Any]]) ->
             markers = sorted({unavailable[index] for index, row in enumerate(visible_rows) if row.get("matchesProductId") is True})
             return "目标商品行明确显示不可加车状态：" + "、".join(markers)
         return ""
-    row_ids = [
-        _row_identity_product_ids(
-            row.get("domIdentityHints") or row.get("identityHints")
-        )
-        for row in visible_rows
-    ]
+    def authoritative_ids(row: Dict[str, Any]) -> set[str]:
+        # React props 可能带着搜索框的商品 ID；只有行本身的标识能证明当前行身份。
+        row_key = str(row.get("rowKey") or "").strip()
+        ids = {row_key} if re.fullmatch(r"\d{16,20}", row_key) else set()
+        hints = row.get("domIdentityHints") if "domIdentityHints" in row else row.get("identityHints")
+        return ids | _row_identity_product_ids(hints)
+
+    row_ids = [authoritative_ids(row) for row in visible_rows]
     expected = str(product_id or "").strip()
     if title_matches:
-        title_row_ids = [
-            _row_identity_product_ids(
-                row.get("domIdentityHints") or row.get("identityHints")
-            )
-            for row in title_matches
-        ]
+        title_row_ids = [authoritative_ids(row) for row in title_matches]
         if title_row_ids and all(ids and expected not in ids for ids in title_row_ids):
             other_ids = sorted({value for ids in title_row_ids for value in ids})
             return "标题匹配行的 DOM 商品 ID 与目标 ID 不符（可见商品 ID：" + "、".join(other_ids[:5]) + "）"
@@ -1676,6 +1674,12 @@ def _locate_baiying_product_row(page: Page, product_id: str, product_title: str)
                 f"候选行样本={row_samples}"
             ) from error
 
+        selected_row_key = str(selected.get("rowKey") or "").strip()
+        if re.fullmatch(r"\d{16,20}", selected_row_key) and selected_row_key != product_id:
+            raise WrongBaiyingProductRow(
+                product_id,
+                f"可见商品行标识 {selected_row_key} 与目标商品 ID 不符",
+            )
         selected_ids = _row_identity_product_ids(
             selected.get("domIdentityHints") if "domIdentityHints" in selected else selected.get("identityHints")
         )
@@ -1692,6 +1696,39 @@ def _locate_baiying_product_row(page: Page, product_id: str, product_title: str)
         return selected["locator"], f"按{identity}命中 1 行；候选行数 {len(visible_rows)}；rowKey={row_key}"
 
     raise RuntimeError("百应查询后未识别到包含目标商品 ID/标题的可见商品行；诊断：" + "；".join(diagnostics[:3]))
+
+
+def _wait_for_baiying_cart_search_field(
+    cart_page: Page,
+    product_id: str,
+    product_title: str,
+    progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Any:
+    """仅在尚未提交平台操作时等待搜索表单，并允许刷新一次空白选品车。"""
+    search_field = None
+    search_error: Optional[Exception] = None
+    # 百应选品车有时先进入路由、稍后才渲染搜索表单。此处尚未提交任何平台操作，
+    # 可等待加载并在首次超时后刷新一次；始终要求识别到唯一的搜索框才继续。
+    for attempt in range(2):
+        search_deadline = time.monotonic() + (15 if attempt == 0 else 20)
+        while time.monotonic() < search_deadline:
+            try:
+                search_field = _baiying_product_search_field(cart_page, product_id)
+                break
+            except RuntimeError as error:
+                search_error = error
+                cart_page.wait_for_timeout(250)
+        if search_field is not None:
+            break
+        if attempt == 0:
+            _report_operation_progress(progress, "等待百应选品车加载", message="搜索框尚未出现，正在刷新选品车后重试", product_id=product_id, product_title=product_title)
+            try:
+                cart_page.reload(wait_until="domcontentloaded", timeout=45_000)
+            except Exception as error:
+                raise RuntimeError(f"百应选品车刷新失败：{_safe_diagnostic_text(error, 240)}；未继续投稿") from error
+    if search_field is None:
+        raise RuntimeError(str(search_error or "百应选品车搜索框等待超时；未继续投稿")) from search_error
+    return search_field
 
 
 def _copy_baiying_product_link(
@@ -1719,18 +1756,7 @@ def _copy_baiying_product_link(
             cart_page = context.new_page()
             cart_page.goto(BAIYING_SELECTION_CART_URL, wait_until="commit", timeout=45_000)
             cart_page.bring_to_front()
-    search_field = None
-    search_error: Optional[Exception] = None
-    search_deadline = time.monotonic() + 10
-    while time.monotonic() < search_deadline:
-        try:
-            search_field = _baiying_product_search_field(cart_page, product_id)
-            break
-        except RuntimeError as error:
-            search_error = error
-            cart_page.wait_for_timeout(250)
-    if search_field is None:
-        raise RuntimeError(str(search_error or "百应选品车搜索框等待超时；未继续投稿")) from search_error
+    search_field = _wait_for_baiying_cart_search_field(cart_page, product_id, product_title, progress)
     search_field.fill(product_id, timeout=5_000)
     if (search_field.input_value(timeout=2_000) or "").strip() != product_id:
         raise RuntimeError("选品车商品 ID 搜索条件没有准确填入；未继续投稿")
