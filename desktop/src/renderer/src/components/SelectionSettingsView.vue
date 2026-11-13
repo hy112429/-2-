@@ -382,6 +382,11 @@ interface SelectionProgressState {
   indeterminate?: boolean
 }
 const selectionProgress = ref<SelectionProgressState | null>(null)
+const selectionProgressNeedsRecovery = computed(() =>
+  selectionProgress.value?.mode === 'batch' &&
+  selectionProgress.value.state === 'finished' &&
+  selectionProgress.value.percent !== 100
+)
 let stopSelectionProgress: (() => void) | undefined
 let stopAutoPublishProgress: (() => void) | undefined
 let activeAutoPublishQueueId: number | null = null
@@ -2632,7 +2637,13 @@ async function executeAccountSelection(
           quotaSettings.perAccountProducts - (accountUsage.products ?? 0),
           quotaSettings.perAccountVideos - (accountUsage.videos ?? 0)
         )
-        if (maxProducts <= 0) throw new Error('该账号今日商品或视频配额已用完；新任务需等待后续可用日期。')
+        if (maxProducts <= 0) {
+          throw new Error(
+            `该账号今日商品额度已用 ${accountUsage.products ?? 0}/${quotaSettings.perAccountProducts}，` +
+            `视频额度已用 ${accountUsage.videos ?? 0}/${quotaSettings.perAccountVideos}；` +
+            '当前批次已保留。可调整本账号每日配额后点击「继续选品」，或等次日额度重置。'
+          )
+        }
 
         await persistStage('candidate_fetch')
         stage = '百应筛选并获取候选'
@@ -4906,12 +4917,17 @@ async function runSelectionBatch(): Promise<void> {
     const filterApplyFailure = persistedAccounts.find((item) =>
       item.state === 'failed' && toUserSelectionError(item.error).classification === 'CATEGORY_FILTER_APPLY_FAILED'
     )
+    const quotaFailure = persistedAccounts.find((item) =>
+      item.state === 'failed' && item.stage === 'quota_check' && /配额|额度/.test(item.error)
+    )
     if (rateLimitedAccount) {
       error.value = rateLimitedAccount.error
     } else if (accountSwitchFailure) {
       error.value = accountSwitchFailure.error
     } else if (filterApplyFailure) {
       error.value = filterApplyFailure.error
+    } else if (quotaFailure) {
+      error.value = `账号「${quotaFailure.accountName}」${quotaFailure.error}`
     } else if (partial || failed.length) {
       error.value = '失败和跳过原因已按批次、账号和商品记录；请展开下方“选品过程日志”查看处理结果与技术细节。'
     }
@@ -4923,8 +4939,10 @@ async function runSelectionBatch(): Promise<void> {
       accountIndex: activeTaskAccounts.length,
       accountTotal: activeTaskAccounts.length,
       completedAccounts: outcomes.filter((item) => item.status !== '未执行').length,
-      stage: allComplete ? '选品批次处理完成' : terminalFailed ? '选品批次失败结束' : '本轮处理结束，部分账号待恢复',
-      message: `已处理 ${outcomes.filter((item) => item.status !== '未执行').length}/${activeTaskAccounts.length} 个账号；完成 ${succeeded}，部分完成 ${partial}，失败 ${failed.length}，未执行 ${skipped}。${terminalFailed ? '本批次已结束，无待恢复任务。' : ''}`,
+      stage: quotaFailure ? `账号「${quotaFailure.accountName}」每日配额已满` :
+        allComplete ? '选品批次处理完成' : terminalFailed ? '选品批次失败结束' : '本轮处理结束，部分账号待恢复',
+      message: quotaFailure ? quotaFailure.error :
+        `已处理 ${outcomes.filter((item) => item.status !== '未执行').length}/${activeTaskAccounts.length} 个账号；完成 ${succeeded}，部分完成 ${partial}，失败 ${failed.length}，未执行 ${skipped}。${terminalFailed ? '本批次已结束，无待恢复任务。' : ''}`,
       itemIndex: null,
       itemTotal: null,
       percent: allComplete ? 100 : null
@@ -5592,7 +5610,7 @@ onUnmounted(() => {
       <p v-else-if="autoResumeAccountId !== null">冷却已结束，正在从保存的检查点自动继续；也可手动点击“继续选品”。</p>
       <p v-else>冷却已结束；当前没有可自动恢复的限流检查点，可在确认页面后重新选品。</p>
     </section>
-    <section v-if="selectionProgress" class="selection-progress-card" :class="selectionProgress.state" aria-live="polite">
+    <section v-if="selectionProgress" class="selection-progress-card" :class="selectionProgressNeedsRecovery ? 'needs-retry' : selectionProgress.state" aria-live="polite">
       <div class="selection-progress-head">
         <strong>{{ selectionProgress.mode === 'preview' ? '候选预览进度' : '自动选品进度' }}</strong>
         <span v-if="selectionProgress.accountId !== null">
@@ -5603,16 +5621,17 @@ onUnmounted(() => {
         </span>
       </div>
       <div class="selection-progress-overall">
-        <strong>{{ selectionWorkflowPercent }}%</strong>
+        <strong>{{ selectionProgressNeedsRecovery ? '待恢复' : `${selectionWorkflowPercent}%` }}</strong>
         <span>{{ selectionProgress.stage }}</span>
       </div>
-      <div class="selection-progress-track" role="progressbar"
+      <div v-if="!selectionProgressNeedsRecovery" class="selection-progress-track" role="progressbar"
         :aria-valuenow="selectionWorkflowPercent" :aria-valuemin="0" :aria-valuemax="100"
         :aria-valuetext="`当前账号流程 ${selectionWorkflowPercent}%`">
         <span class="selection-progress-fill" :style="{ width: `${selectionWorkflowPercent}%` }"></span>
       </div>
       <div class="selection-progress-meta">
-        <strong v-if="selectionProgress.itemTotal !== null">当前商品 {{ selectionProgress.itemIndex ?? 0 }}/{{ selectionProgress.itemTotal }}</strong>
+        <strong v-if="selectionProgressNeedsRecovery">本轮已停止，检查点已保存</strong>
+        <strong v-else-if="selectionProgress.itemTotal !== null">当前商品 {{ selectionProgress.itemIndex ?? 0 }}/{{ selectionProgress.itemTotal }}</strong>
         <span v-else>阶段 {{ selectionWorkflowStageIndex + 1 }}/{{ selectionWorkflowSteps.length }}</span>
       </div>
       <details class="selection-progress-details">
@@ -6105,6 +6124,7 @@ onUnmounted(() => {
 .global-download-path { margin-top: 10px; }
 .selection-progress-card { padding: 11px 13px; border: 1px solid #93c5fd; border-radius: var(--radius); background: #eff6ff; color: #1e3a8a; }
 .selection-progress-card.finished { border-color: #86efac; background: #f0fdf4; color: #166534; }
+.selection-progress-card.needs-retry { border-color: #f0c36d; background: #fff8e8; color: #704b00; }
 .selection-progress-card.failed { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
 .selection-cooldown { margin: 10px 0; padding: 11px 13px; border: 1px solid #f0c36d; border-radius: var(--radius); background: #fff8e8; color: #704b00; }
 .selection-cooldown p { margin: 5px 0 0; font-size: 12px; }
