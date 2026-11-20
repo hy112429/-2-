@@ -6518,9 +6518,32 @@ def _expected_category_ids(settings: Dict[str, Any]) -> set[str]:
     return set()
 
 
-def _response_request_body(response: Any) -> Optional[Any]:
+def _selected_category_filter_path(settings: Dict[str, Any]) -> Optional[list[str]]:
+    """从当前筛选设置解析唯一稳定类目路径，供页面筛选结果绑定来源类目。"""
+    selection = settings.get("categorySelection")
+    tree = settings.get("categoryTree")
+    if not isinstance(selection, dict) or not isinstance(tree, list) or not tree:
+        return None
+    path: list[str] = []
+    for level in ("level1", "level2", "level3"):
+        values = selection.get(level)
+        values = [str(value).strip() for value in values if str(value).strip()] if isinstance(values, list) else []
+        if len(values) > 1 or (values and len(path) != ("level1", "level2", "level3").index(level)):
+            return None
+        if values:
+            path.append(values[0])
+    if not path:
+        return None
+    resolved, resolved_level = _resolve_single_category_id(path[-1], tree)
+    if resolved_level != len(path) or len(resolved) != len(path):
+        return None
+    if any(not _category_id_matches(actual, expected) for actual, expected in zip(resolved, path)):
+        return None
+    return resolved
+
+
+def _request_post_body(request: Any) -> Optional[Any]:
     """兼容 CDP 未能预解析 JSON 的请求，回退读取 Playwright 原始请求体。"""
-    request = getattr(response, "request", None)
     if request is None:
         return None
     try:
@@ -6544,8 +6567,17 @@ def _response_request_body(response: Any) -> Optional[Any]:
     return body if isinstance(body, (dict, list)) else None
 
 
-def _response_matches_category(response: Any, settings: Dict[str, Any]) -> bool:
-    """只接受请求体明确包含当前选中类目 ID 的商品列表响应。"""
+def _response_request_body(response: Any) -> Optional[Any]:
+    return _request_post_body(getattr(response, "request", None))
+
+
+def _response_matches_category(
+    response: Any,
+    settings: Dict[str, Any],
+    *,
+    allow_page_filter_context: bool = False,
+) -> bool:
+    """优先核对请求类目 ID；平台未重复携带时可用已确认的页面筛选路径绑定结果。"""
     expected_ids = _expected_category_ids(settings)
     if not expected_ids:
         return True
@@ -6554,6 +6586,7 @@ def _response_matches_category(response: Any, settings: Dict[str, Any]) -> bool:
         return False
 
     category_values: list[str] = []
+    category_field_seen = False
 
     def collect_values(value: Any) -> None:
         if isinstance(value, dict):
@@ -6568,6 +6601,7 @@ def _response_matches_category(response: Any, settings: Dict[str, Any]) -> bool:
                 category_values.append(_category_id_tail(text))
 
     def find_category(node: Any) -> None:
+        nonlocal category_field_seen
         if isinstance(node, dict):
             selector_name = next((
                 str(node.get(name, "")).casefold()
@@ -6575,9 +6609,11 @@ def _response_matches_category(response: Any, settings: Dict[str, Any]) -> bool:
                 if str(node.get(name, "")).casefold() in {"mendelcid", "mendel_cid"}
             ), None)
             if selector_name:
+                category_field_seen = True
                 collect_values(node.get("value"))
             for key, value in node.items():
                 if str(key).casefold() in {"mendelcid", "mendel_cid"}:
+                    category_field_seen = True
                     collect_values(value)
                 else:
                     find_category(value)
@@ -6586,6 +6622,8 @@ def _response_matches_category(response: Any, settings: Dict[str, Any]) -> bool:
                 find_category(value)
 
     find_category(body)
+    if not category_values:
+        return allow_page_filter_context and not category_field_seen
     selected = settings.get("categorySelection") if isinstance(settings.get("categorySelection"), dict) else {}
     selected_path = [str(selected[level][0]) for level in ("level1", "level2", "level3")
                      if isinstance(selected.get(level), list) and len(selected[level]) == 1]
@@ -6595,6 +6633,21 @@ def _response_matches_category(response: Any, settings: Dict[str, Any]) -> bool:
         observed = set(category_values)
         return _category_id_tail(selected_path[-1]) in observed and observed.issubset(allowed)
     return bool(expected_ids.intersection(category_values))
+
+
+def _request_matches_search_keyword(request: Any, settings: Dict[str, Any]) -> bool:
+    """只允许请求词与当前批次设置完全相同的商品列表查询继续。"""
+    body = _request_post_body(request)
+    if not isinstance(body, dict) or "search_text" not in body:
+        return False
+    expected = str(settings.get("searchKeyword") or "").strip()
+    actual = str(body.get("search_text") or "").strip()
+    return actual == expected
+
+
+def _response_matches_search_keyword(response: Any, settings: Dict[str, Any]) -> bool:
+    """只接受请求词与当前批次设置完全相同的商品列表响应。"""
+    return _request_matches_search_keyword(getattr(response, "request", None), settings)
 
 
 def _title_banned_word(title: Any, settings: Optional[Dict[str, Any]]) -> str:
@@ -8075,6 +8128,7 @@ def _read_priority_source_product_ids(
     rank_requests: list[Dict[str, Any]] = []
     rank_root_catalog: Dict[str, set[str]] = {}
     hot_category_requests: list[set[str]] = []
+    source_product_request_ids: set[int] = set()
 
     def observe_hot_category_request(request: Any) -> None:
         if source_key != "hotSpot":
@@ -8082,10 +8136,12 @@ def _read_priority_source_product_ids(
         ids = _hotspot_request_category_ids(request)
         if ids:
             hot_category_requests.append(ids)
+            source_product_request_ids.add(id(request))
 
     def observe_rank_request(request: Any) -> None:
         if source_key != "allianceRank" or "/pc/leaderboard_26/board_pmt" not in str(request.url):
             return
+        source_product_request_ids.add(id(request))
         try:
             payload = request.post_data_json
             if isinstance(payload, dict):
@@ -8115,6 +8171,10 @@ def _read_priority_source_product_ids(
     def observe_rate_limit(response: Any) -> None:
         request = getattr(response, "request", None)
         try:
+            parsed_url = urlparse(str(getattr(response, "url", "")))
+            if (parsed_url.hostname != "buyin.jinritemai.com" or request is None or
+                    id(request) not in source_product_request_ids):
+                return
             resource_type = str(getattr(request, "resource_type", ""))
             if callable(getattr(request, "resource_type", None)):
                 resource_type = str(request.resource_type())
@@ -8128,7 +8188,11 @@ def _read_priority_source_product_ids(
                 return
             payload = response.json()
             if isinstance(payload, dict) and str(payload.get("code")) == "11001":
-                rate_limit_errors.append("百应来源请求返回 11001")
+                diagnostics = _material_list_response_diagnostics(response, payload)
+                rate_limit_errors.append(
+                    f"百应{label}商品来源请求返回业务码 11001；"
+                    f"接口 {parsed_url.path[:180]}；百应响应诊断：{diagnostics[:320]}"
+                )
         except Exception:
             return
 
@@ -9734,6 +9798,8 @@ def _scroll_selection_square_rows(
 ) -> tuple[list[Dict[str, Any]], list[Dict[str, Any]], bool]:
     """只滚动现有选品广场页面，收集实际产生的新 material_list 响应。"""
     collector = _MaterialListCollector(settings)
+    if _page_applied_filter_signature(page) == _selection_filter_signature(settings):
+        collector.begin_page_category_context()
     rows: list[Dict[str, Any]] = []
     reads: list[Dict[str, Any]] = []
     unchanged = 0
@@ -9945,6 +10011,41 @@ def _collect_selection_square_rows(
     settings: Dict[str, Any],
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> tuple[list[Dict[str, Any]], Dict[str, Any]]:
+    """整个选品广场类目扫描期间拦截不符合当前查询词的请求。"""
+    blocked_requests = {"count": 0}
+    route_pattern = re.compile(
+        r"^https://buyin\.jinritemai\.com/pc/selection/common/material_list(?:\?.*)?$", re.I
+    )
+
+    def guard_material_list_query(route: Any) -> None:
+        request = route.request
+        if not _MaterialListCollector._is_material_request(request):
+            route.continue_()
+            return
+        if _request_matches_search_keyword(request, settings):
+            route.continue_()
+            return
+        blocked_requests["count"] += 1
+        route.abort("blockedbyclient")
+
+    page.route(route_pattern, guard_material_list_query)
+    try:
+        rows, result = _collect_selection_square_rows_impl(page, settings, progress)
+        if blocked_requests["count"]:
+            result.setdefault("warnings", []).append(
+                f"已在本机拦截 {blocked_requests['count']} 个搜索词与当前设置不一致的请求，未发送到百应。"
+            )
+            result["blockedSearchKeywordRequestCount"] = blocked_requests["count"]
+        return rows, result
+    finally:
+        page.unroute(route_pattern, guard_material_list_query)
+
+
+def _collect_selection_square_rows_impl(
+    page: Page,
+    settings: Dict[str, Any],
+    progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> tuple[list[Dict[str, Any]], Dict[str, Any]]:
     """读取选品广场筛选结果及实际滚动产生的新列表响应。"""
     label, url = BAIYING_SELECTION_SQUARE_SOURCE
     parsed_current = urlparse(page.url)
@@ -10091,7 +10192,7 @@ def _collect_selection_square_rows(
         payload = _get_cached_material_list(id(page), _selection_filter_signature(query_settings))
         if payload is None:
             warnings.append(
-                f"选品广场类目查询 {index}/{len(queries)} 未收到匹配类目请求的列表响应，结果不计入候选池"
+                f"选品广场类目查询 {index}/{len(queries)} 未收到与当前筛选类目路径关联的列表响应，结果不计入候选池"
             )
             continue
         raw_rows = _promotion_items(payload)
@@ -11347,17 +11448,44 @@ class _MaterialListCollector:
         self.request_events: list[Dict[str, Any]] = []
         self.request_event_by_key: Dict[int, Dict[str, Any]] = {}
         self.request_started_monotonic: Dict[int, float] = {}
+        self.blocked_search_keyword_request_ids: set[int] = set()
         self.pending: set[int] = set()
         self.successes: list[tuple[int, Any]] = []
         self.errors: list[tuple[int, Any, str]] = []
         self.login_errors: list[tuple[int, Any, str]] = []
         self.failures: list[tuple[int, str]] = []
         self.category_mismatch_count = 0
+        self.search_keyword_mismatch_count = 0
         self.last_activity_at = time.time()
+        self.page_category_filter_path = _selected_category_filter_path(settings)
+        self.page_category_context_mark: Optional[int] = None
+
+    def begin_page_category_context(self) -> bool:
+        """记录类目筛选开始时的请求序号；后续列表响应可绑定到这条已解析 ID 路径。"""
+        if not self.page_category_filter_path:
+            return False
+        self.page_category_context_mark = self.sequence
+        return True
+
+    def _request_uses_page_category_context(self, request: Any, sequence: int) -> bool:
+        key = id(request)
+        return (
+            self.page_category_context_mark is not None
+            and sequence > self.page_category_context_mark
+            and self.request_sequences.get(key) == sequence
+            and bool(self.page_category_filter_path)
+        )
 
     @staticmethod
     def _is_material_request(request: Any) -> bool:
-        return "material_list" in str(getattr(request, "url", ""))
+        try:
+            parsed = urlparse(str(getattr(request, "url", "")))
+            return (
+                parsed.hostname == "buyin.jinritemai.com"
+                and parsed.path.rstrip("/").endswith("/pc/selection/common/material_list")
+            )
+        except Exception:
+            return False
 
     def _next_sequence(self) -> int:
         self.sequence += 1
@@ -11370,7 +11498,13 @@ class _MaterialListCollector:
         sequence = self._next_sequence()
         self.request_sequences[key] = sequence
         self.request_objects[key] = request
-        self.pending.add(key)
+        keyword_matched = _request_matches_search_keyword(request, self.settings)
+        blocked = not keyword_matched
+        if blocked:
+            self.blocked_search_keyword_request_ids.add(key)
+            self.search_keyword_mismatch_count += 1
+        if not blocked:
+            self.pending.add(key)
         self.request_started_monotonic[key] = time.monotonic()
         try:
             parsed_url = urlparse(str(getattr(request, "url", "")))
@@ -11388,13 +11522,17 @@ class _MaterialListCollector:
             "host": host,
             "path": path,
             "startedAt": datetime.now().astimezone().isoformat(timespec="milliseconds"),
-            "completion": "pending",
+            "completion": "blocked_keyword_mismatch" if blocked else "pending",
             "httpStatus": None,
             "businessCode": None,
             "businessMessage": "",
             "categoryMatched": None,
-            "failure": "",
+            "searchKeywordMatched": keyword_matched,
+            "queryMatched": False if not keyword_matched else None,
+            "failure": "已在本机拦截与当前设置不一致的搜索词请求" if blocked else "",
         }
+        if blocked:
+            event["finishedAt"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
         self.request_events.append(event)
         self.request_event_by_key[key] = event
         self.last_activity_at = time.time()
@@ -11412,11 +11550,11 @@ class _MaterialListCollector:
         return sequence
 
     def on_response(self, response: Any) -> None:
-        if "material_list" not in str(getattr(response, "url", "")):
+        request = getattr(response, "request", None)
+        if request is None or not self._is_material_request(request):
             return
         sequence = self._sequence_for_response(response)
         self.last_activity_at = time.time()
-        request = getattr(response, "request", None)
         event = self.request_event_by_key.get(id(request)) if request is not None else None
         status = getattr(response, "status", None)
         if callable(status):
@@ -11435,9 +11573,18 @@ class _MaterialListCollector:
                 event["jsonParseError"] = "material_list 响应体无法解析"
             return
 
-        is_matching_category = _response_matches_category(response, self.settings)
+        page_category_context = self._request_uses_page_category_context(request, sequence)
+        is_matching_category = _response_matches_category(
+            response, self.settings, allow_page_filter_context=page_category_context
+        )
+        is_matching_search_keyword = _response_matches_search_keyword(response, self.settings)
+        is_matching_query = is_matching_category and is_matching_search_keyword
         if event is not None:
             event["categoryMatched"] = is_matching_category
+            if page_category_context and is_matching_category:
+                event["categoryEvidence"] = "page_filter_id_path"
+            event["searchKeywordMatched"] = is_matching_search_keyword
+            event["queryMatched"] = is_matching_query
             if isinstance(result, dict):
                 code = result.get("code")
                 event["businessCode"] = str(code)[:40] if code is not None else None
@@ -11449,6 +11596,8 @@ class _MaterialListCollector:
                     event["productCount"] = len(rows)
         if not is_matching_category:
             self.category_mismatch_count += 1
+        if not is_matching_search_keyword:
+            self.search_keyword_mismatch_count += 1
 
         if isinstance(result, dict) and result.get("code") not in (None, 0, "0"):
             code = result.get("code")
@@ -11460,13 +11609,13 @@ class _MaterialListCollector:
             )
             if is_login_error:
                 self.login_errors.append((sequence, code, diagnostics))
-            # 11001、登录失效，或当前类目响应的其他业务错误都必须阻止消费。
-            if str(code) == "11001" or is_matching_category or is_login_error:
+            # 只有当前类目与关键词的 11001 才进入冷却；旧关键词异步请求会单独记录并丢弃。
+            if (str(code) == "11001" and is_matching_query) or (is_matching_query and not is_login_error) or is_login_error:
                 self.errors.append((sequence, code, diagnostics))
                 if event is not None:
                     event["diagnostic"] = diagnostics
             return
-        if is_matching_category:
+        if is_matching_query:
             data = result.get("data") if isinstance(result, dict) else None
             if isinstance(data, dict) and isinstance(data.get("summary_promotions"), list):
                 self.successes.append((sequence, result))
@@ -11481,6 +11630,11 @@ class _MaterialListCollector:
         self.pending.discard(key)
         self.last_activity_at = time.time()
         event = self.request_event_by_key.get(key)
+        if key in self.blocked_search_keyword_request_ids:
+            if event is not None:
+                event["completion"] = "blocked_keyword_mismatch"
+                event["finishedAt"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
+            return
         if event is not None:
             event["completion"] = "failed" if error else "finished"
             event["finishedAt"] = datetime.now().astimezone().isoformat(timespec="milliseconds")
@@ -11639,8 +11793,14 @@ def _classify_selection_failure(
     """结合当前页面和 DOM 判断失败阶段，避免登录探测 unknown 覆盖真实筛选错误。"""
     if isinstance(error, CommissionFilterUnconfirmed):
         return "COMMISSION_FILTER_UNCONFIRMED"
-    if any(str(event.get("businessCode")) == "11001" for event in request_events):
-        return "BAIYING_RATE_LIMIT"
+    code_11001_events = [event for event in request_events if str(event.get("businessCode")) == "11001"]
+    if code_11001_events:
+        platform_message = " ".join(str(event.get("businessMessage") or "") for event in code_11001_events)
+        if re.search(r"网络(?:不稳定|错误|异常|故障|超时)|网络连接(?:失败|异常)", platform_message, re.I):
+            return "BAIYING_NETWORK_ERROR"
+        if re.search(r"限流|频控|选品(?:太多|过多)|(?:请求|访问|操作)(?:过多|太多|频繁|太频繁|过于频繁)|rate.?limit|too many requests|frequency control", platform_message, re.I):
+            return "BAIYING_RATE_LIMIT"
+        return "BAIYING_11001_UNCONFIRMED"
     if "SEARCHBOX_ZERO_EXHAUSTED" in str(error):
         return "SEARCHBOX_ZERO_EXHAUSTED"
     if "SEARCHBOX_CONTROL_EXHAUSTED" in str(error):
@@ -11851,12 +12011,18 @@ def search_baiying_candidates(
     settings: Dict[str, Any],
     preserve_product_ids: Optional[Sequence[str]] = None,
     max_attempts: int = 2,
+    page_category_filter_applied: bool = False,
 ) -> Dict[str, Any]:
     """触发百应搜索并等待 material_list 请求全部落地；只有无请求时才允许补发。"""
     collector = _MaterialListCollector(settings)
     _listen_to_material_list(page, collector)
     try:
         prepared_mark = collector.mark()
+        if (
+            page_category_filter_applied
+            and _page_applied_filter_signature(page) == _selection_filter_signature(settings)
+        ):
+            collector.begin_page_category_context()
         _apply_search_keyword(page, settings, collector=collector, collector_mark=prepared_mark)
         search = page.get_by_text("搜 索", exact=True).first
         if search.count() == 0:
@@ -11873,6 +12039,7 @@ def search_baiying_candidates(
         for attempt in range(attempt_limit):
             attempts_made = attempt + 1
             attempt_start = prepared_mark if attempt == 0 else collector.mark()
+            mismatch_count_before_attempt = collector.search_keyword_mismatch_count
             search.click(timeout=8_000, no_wait_after=True)
             deadline = min(time.time() + 18, overall_deadline)
             status = _wait_for_material_list_settled(
@@ -11902,8 +12069,44 @@ def search_baiying_candidates(
                     f"百应自动请求 {attempts_made} 次后仍未返回商品列表："
                     f"{str(detail)[:160]}；已停止自动补发。"
                 )
+            if (
+                attempt + 1 < attempt_limit
+                and collector.search_keyword_mismatch_count > mismatch_count_before_attempt
+            ):
+                # 类目切换后页面可能恢复旧搜索词。先用页面内置清除动作重新同步，
+                # 若清除动作本身产生了正确列表响应就直接消费，避免再点一次搜索。
+                recovery_mark = collector.mark()
+                keyword_changed = _apply_search_keyword(
+                    page, settings, collector=collector, collector_mark=recovery_mark
+                )
+                if keyword_changed:
+                    recovery_status = _wait_for_material_list_settled(
+                        page, collector, recovery_mark,
+                        min(time.time() + 8, overall_deadline), quiet_seconds=1.0,
+                    )
+                    recovery_rate_limit = collector.rate_limit_error_since(recovery_mark)
+                    if recovery_rate_limit:
+                        _mark_page_rate_limited(id(page))
+                        raise RuntimeError(
+                            f"百应搜索词重新同步后返回业务错误 11001；已进入 "
+                            f"{BAIYING_RATE_LIMIT_COOLDOWN_SECONDS} 秒查询冷却。"
+                            f"百应响应诊断：{recovery_rate_limit[2][:320]}"
+                        )
+                    recovery_outcome, recovery_value = collector.latest_outcome_since(recovery_mark)
+                    if recovery_status == "settled" and recovery_outcome == "success":
+                        payload = recovery_value[1]
+                        break
+                    if recovery_status in {"pending", "unstable"}:
+                        raise RuntimeError(
+                            "百应旧搜索词已触发本机清除，但列表请求仍未稳定；已停止本次查询并保留候选检查点。"
+                        )
+                    if recovery_outcome in {"error", "failure"}:
+                        recovery_detail = recovery_value[2] if recovery_outcome == "error" else recovery_value[1]
+                        raise RuntimeError(
+                            f"百应搜索词重新同步后未返回有效列表：{str(recovery_detail)[:160]}"
+                        )
             if attempt + 1 < attempt_limit and time.time() < overall_deadline:
-                # 只有本次点击完全没有发出 material_list 请求时，才允许一次短退避补发。
+                # 只在没有有效列表结果且完成一次搜索词重新同步后，才允许一次短退避重试。
                 delay = min(retry_backoff_ms[attempt], int((overall_deadline - time.time()) * 1000))
                 if delay > 0:
                     page.wait_for_timeout(delay)
@@ -11915,11 +12118,16 @@ def search_baiying_candidates(
                 raise RuntimeError(
                     f"百应自动请求 {attempts_made} 次后仍未返回商品列表：{error[2][:160]}"
                 )
+            if collector.search_keyword_mismatch_count:
+                raise RuntimeError(
+                    "百应列表请求的搜索词与当前保存设置不一致；不匹配请求已在本机拦截，未发送到百应。"
+                    "已保留候选检查点，请稍后继续采集。"
+                )
             expected_ids = sorted(_expected_category_ids(settings))
             if collector.category_mismatch_count and expected_ids:
                 raise RuntimeError(
-                    f"百应自动请求 {attempts_made} 次后仍未收到与所选类目匹配的商品列表；"
-                    f"已忽略 {collector.category_mismatch_count} 个其他类目或未带类目 ID 的响应（目标 ID：{'、'.join(expected_ids)}）"
+                    f"百应自动请求 {attempts_made} 次后仍未收到与所选类目筛选路径匹配的商品列表；"
+                    f"已忽略 {collector.category_mismatch_count} 个显式类目冲突或无法关联筛选路径的响应（目标 ID：{'、'.join(expected_ids)}）"
                 )
             raise RuntimeError(f"百应自动请求 {attempts_made} 次后仍未捕获商品列表响应")
     finally:
@@ -12419,6 +12627,7 @@ def apply_filter_settings(
     settings: Dict[str, Any],
     preserve_other_filters: bool = False,
     replace_category_selection: bool = False,
+    category_context_callback: Optional[Callable[[], Any]] = None,
 ) -> list[str]:
     values = _effective_selection_filters(settings)
     warnings: list[str] = []
@@ -12445,6 +12654,8 @@ def apply_filter_settings(
     if preserve_other_filters:
         # 同一批次的多个末级类目查询共享完全相同的非类目筛选；百应切换类目会替换 MendelCid，
         # 不需要每次重置整页并重新点选销售额、流量等条件。
+        if category_context_callback is not None:
+            category_context_callback()
         if replace_category_selection:
             warnings.extend(apply_category_settings(page, settings, replace_existing=True))
         else:
@@ -12534,6 +12745,8 @@ def apply_filter_settings(
     # 先完成佣金、体验分、带货情况等平台筛选，再逐个应用类目。
     # 百应类目级联会触发一次新的 material_list 请求；把类目放在最后，
     # 可以避免每次切换类目时把前面已经确认的筛选条件重置或覆盖。
+    if category_context_callback is not None:
+        category_context_callback()
     if replace_category_selection:
         warnings.extend(apply_category_settings(page, settings, replace_existing=True))
     else:
@@ -12604,13 +12817,28 @@ def _apply_one_category_and_collect_candidates(
                 warnings = apply_filter_settings(
                     page, settings, preserve_other_filters=True,
                     replace_category_selection=True,
+                    category_context_callback=collector.begin_page_category_context,
                 )
             else:
-                warnings = apply_filter_settings(page, settings, preserve_other_filters=True)
+                warnings = apply_filter_settings(
+                    page, settings, preserve_other_filters=True,
+                    category_context_callback=collector.begin_page_category_context,
+                )
         elif replace_category_selection:
-            warnings = apply_filter_settings(page, settings, replace_category_selection=True)
+            warnings = apply_filter_settings(
+                page, settings, replace_category_selection=True,
+                category_context_callback=collector.begin_page_category_context,
+            )
         else:
-            warnings = apply_filter_settings(page, settings)
+            warnings = apply_filter_settings(
+                page, settings, category_context_callback=collector.begin_page_category_context,
+            )
+        if filters_already_applied:
+            collector.begin_page_category_context()
+        # 百应筛选控件会触发异步重渲染；仅在本轮确实重放筛选后再次核对关键词，
+        # 避免页面恢复旧的推荐词并将它带入后续 material_list 请求。
+        if not filters_already_applied:
+            _apply_search_keyword(page, settings, collector=collector, collector_mark=apply_mark)
         collection_status = "idle"
         if not filters_already_applied:
             # pending 时不重复发送 material_list，按三个有界窗口继续等同一请求，避免请求重叠/触发 11001。
@@ -12696,8 +12924,8 @@ def _apply_one_category_and_collect_candidates(
         )
     outcome, value = collector.latest_outcome_since(apply_mark)
     if collection_status == "settled" and outcome == "success":
-        # 类目筛选存在旧卡片过渡期；以请求体明确包含当前类目 ID 的响应作为候选来源，
-        # 不把尚未刷新完成的旧 DOM 卡片归到新类目下。
+        # 类目筛选存在旧卡片过渡期；仅使用请求 ID 匹配或在本轮类目筛选边界后发起、
+        # 且搜索词匹配的列表响应，不把旧 DOM 卡片归到新类目下。
         payload = value[1]
     else:
         payload = None
@@ -12708,13 +12936,18 @@ def _apply_one_category_and_collect_candidates(
         return result
     if collector.category_mismatch_count and _expected_category_ids(settings):
         warnings.append(
-            f"已忽略 {collector.category_mismatch_count} 个未匹配当前类目 ID 的旧商品列表响应，正在按当前筛选重新搜索。"
+            f"已忽略 {collector.category_mismatch_count} 个未匹配当前类目路径的旧商品列表响应，正在按当前筛选重新搜索。"
+        )
+    if collector.search_keyword_mismatch_count:
+        warnings.append(
+            f"已拦截或忽略 {collector.search_keyword_mismatch_count} 个搜索词与当前设置不一致的商品列表请求/响应，正在按当前搜索词重新查询。"
         )
     if collection_status == "settled" and outcome in {"error", "failure"}:
         detail = value[2] if outcome == "error" else value[1]
         try:
             result = search_baiying_candidates(
-                page, settings, preserve_product_ids, max_attempts=2
+                page, settings, preserve_product_ids, max_attempts=2,
+                page_category_filter_applied=True,
             )
         except Exception as retry_error:
             if "11001" in str(retry_error):
@@ -12730,7 +12963,9 @@ def _apply_one_category_and_collect_candidates(
         ))
         return result
     try:
-        result = search_baiying_candidates(page, settings, preserve_product_ids)
+        result = search_baiying_candidates(
+            page, settings, preserve_product_ids, page_category_filter_applied=True,
+        )
     except Exception as error:
         if "11001" in str(error):
             if _page_rate_limit_remaining(page_key) <= 0:
