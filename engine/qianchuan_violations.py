@@ -16,8 +16,8 @@ from typing import Any
 
 from db import DEFAULT_DB_PATH, connect, emit, now_text
 from qianchuan_browser import (
-    NAV_LABELS, UploadStopped, _check_page_gate, _material_context,
-    _named_control, _one_visible, _select_page, read_verified_port,
+    MATERIAL_NAV_LABELS, SHARED_PROFILE, UploadStopped, _check_page_gate, _check_upload_account, _material_context,
+    _named_control, _one_visible, _select_page, _upload_workbench, read_verified_port,
 )
 
 REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -74,13 +74,27 @@ def require_account(db: sqlite3.Connection, qc_id: int) -> None:
         raise ValueError("千川账户不存在")
 
 
-def _material_page(browser: Any) -> Any:
-    page = _select_page(browser)
+def _shared_advertiser(db: sqlite3.Connection, args: argparse.Namespace) -> str:
+    profile = getattr(args, "profile_path", None)
+    if profile is None or profile.name.lower() != SHARED_PROFILE:
+        return ""
+    row = db.execute("SELECT qc_id FROM qianchuan_accounts WHERE id=?", (args.qianchuan_account_id,)).fetchone()
+    advertiser = str(row["qc_id"] or "") if row else ""
+    if not re.fullmatch(r"\d{8,20}", advertiser):
+        raise ValueError("共享千川浏览器操作前须有已绑定的目标广告主 ID")
+    return advertiser
+
+
+def _material_page(browser: Any, advertiser_id: str = "") -> Any:
+    page = (_upload_workbench(browser, advertiser_id, prepare=True, shared=True)
+            if advertiser_id else _select_page(browser))
     for _ in range(4):
         _check_page_gate(page, "violation_list")
+        if advertiser_id:
+            _check_upload_account(page, advertiser_id)
         if _material_context(page):
             return page
-        control = next((found for label in NAV_LABELS
+        control = next((found for label in MATERIAL_NAV_LABELS
                         if (found := _named_control(page, label)) is not None), None)
         if control is None:
             break
@@ -140,13 +154,15 @@ def _next_page(page: Any) -> bool:
     return False
 
 
-def _connect(args: argparse.Namespace) -> Any:
+def _connect(args: argparse.Namespace, advertiser_id: str = "") -> Any:
+    if args.profile_path.name.lower() == SHARED_PROFILE and not advertiser_id:
+        raise ValueError("共享千川素材操作缺少目标广告主 ID")
     port = read_verified_port(args.profile_path, args.cdp_port, args.qianchuan_account_id)
     from playwright.sync_api import sync_playwright
     playwright = sync_playwright().start()
     try:
         browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
-        return playwright, browser, _material_page(browser)
+        return playwright, browser, _material_page(browser, advertiser_id)
     except Exception:
         playwright.stop()
         raise
@@ -154,7 +170,8 @@ def _connect(args: argparse.Namespace) -> Any:
 
 def scan(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     require_account(db, args.qianchuan_account_id)
-    playwright, _browser, page = _connect(args)
+    advertiser = _shared_advertiser(db, args)
+    playwright, _browser, page = _connect(args, advertiser)
     try:
         rows: dict[str, dict[str, Any]] = {}
         unidentifiable: list[dict[str, Any]] = []
@@ -162,6 +179,8 @@ def scan(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
         complete = False
         for _ in range(50):
             _check_page_gate(page, "violation_list")
+            if advertiser:
+                _check_upload_account(page, advertiser)
             raw = _read_page_rows(page)
             fingerprint = json.dumps(raw, ensure_ascii=False)
             if fingerprint in seen_pages:
@@ -310,8 +329,11 @@ def _find_target_row(page: Any, material_id: str) -> Any | None:
     raise UploadStopped("千川素材翻页超过 50 页，无法确认目标是否存在", stage="pagination")
 
 
-def _delete_remote(page: Any, material_id: str, mark_attempted: Any = None) -> tuple[str, str]:
+def _delete_remote(page: Any, material_id: str, mark_attempted: Any = None,
+                   advertiser_id: str = "") -> tuple[str, str]:
     _check_page_gate(page, "delete")
+    if advertiser_id:
+        _check_upload_account(page, advertiser_id)
     row = _find_target_row(page, material_id)
     if row is None:
         return "failed", "未唯一定位带千川素材 ID 的可见行，未点击删除"
@@ -321,6 +343,8 @@ def _delete_remote(page: Any, material_id: str, mark_attempted: Any = None) -> t
     control = _one_visible(row.get_by_role("button", name="删除", exact=True))
     if control is None:
         return "failed", "目标行没有唯一的删除按钮，未点击删除"
+    if advertiser_id:
+        _check_upload_account(page, advertiser_id)
     if mark_attempted is not None:
         mark_attempted()
     control.click(timeout=5_000)
@@ -333,11 +357,15 @@ def _delete_remote(page: Any, material_id: str, mark_attempted: Any = None) -> t
     confirm = _one_visible(dialog.get_by_role("button", name=re.compile(r"^(确认删除|确定删除|删除|确定)$")))
     if confirm is None:
         return "needs_review", "平台确认框没有唯一删除确认按钮"
+    if advertiser_id:
+        _check_upload_account(page, advertiser_id)
     confirm.click(timeout=5_000)
     page.wait_for_timeout(1200)
     try:
         page.reload(wait_until="domcontentloaded", timeout=15_000)
         _check_page_gate(page, "verify")
+        if advertiser_id:
+            _check_upload_account(page, advertiser_id)
         if not _material_context(page):
             return "needs_review", "删除后离开千川素材列表，无法核验结果"
         if _find_target_row(page, material_id) is None:
@@ -358,6 +386,7 @@ def delete_one(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, An
         raise ValueError("该素材不在可执行的删除清单内")
     if batch["status"] == "prepared" and batch["created_at"] < (datetime.now() - timedelta(minutes=30)).isoformat(timespec="seconds"):
         raise ValueError("删除清单已超过 30 分钟，请刷新违规列表后重新生成")
+    advertiser = _shared_advertiser(db, args)
     db.execute("UPDATE qianchuan_violation_batches SET status='running' WHERE id=?", (args.batch_id,))
     db.execute("UPDATE qianchuan_violation_items SET status='deleting',updated_at=? WHERE id=?",
                (now_text(), args.item_id))
@@ -371,8 +400,8 @@ def delete_one(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, An
     playwright = None
     page = None
     try:
-        playwright, _browser, page = _connect(args)
-        status, reason = _delete_remote(page, item["remote_material_id"], mark_attempted)
+        playwright, _browser, page = _connect(args, advertiser)
+        status, reason = _delete_remote(page, item["remote_material_id"], mark_attempted, advertiser)
     except Exception as error:
         reason = str(error)
         status = "needs_review" if attempted else "failed"

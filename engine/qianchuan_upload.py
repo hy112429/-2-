@@ -11,8 +11,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
+from uuid import uuid4
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -151,6 +153,8 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
         ("review_status", "TEXT NOT NULL DEFAULT ''"),
         ("material_evaluation", "TEXT NOT NULL DEFAULT ''"),
         ("evaluation_checked_at", "TEXT NOT NULL DEFAULT ''"),
+        ("verification_name", "TEXT NOT NULL DEFAULT ''"),
+        ("verification_checked_at", "TEXT NOT NULL DEFAULT ''"),
     ):
         if column not in job_columns:
             connection.execute(f"ALTER TABLE qianchuan_upload_jobs ADD COLUMN {column} {ddl}")
@@ -400,23 +404,34 @@ def product_quota_remaining(
 
 
 def product_progress(connection: sqlite3.Connection, account_id: int,
-                     product_id: str) -> Dict[str, Any]:
-    """按不同远端素材计成功数；结果不明的任务仍占待核查槽位。"""
+                     product_id: str, qianchuan_account_id: int | None = None) -> Dict[str, Any]:
+    """仅将已确认素材和实际上传中的新任务计入补料进度。"""
     if account_id < 1 or not product_id.strip():
         raise ValueError("抖音账号 ID 与商品 ID 必填")
+    params: list[Any] = [account_id, product_id]
+    scope = ""
+    if qianchuan_account_id is not None:
+        scope = " AND qianchuan_account_id=?"
+        params.append(_target(connection, account_id, qianchuan_account_id))
     rows = connection.execute(
-        "SELECT id, status, remote_material_id FROM qianchuan_upload_jobs "
-        "WHERE account_id=? AND product_id=? ORDER BY id",
-        (account_id, product_id),
+        "SELECT id, status, remote_material_id, material_evaluation, review_status FROM qianchuan_upload_jobs "
+        "WHERE account_id=? AND product_id=?" + scope + " ORDER BY id",
+        params,
     ).fetchall()
     remote_ids = {str(row["remote_material_id"]) for row in rows
-                  if row["status"] == "succeeded" and row["remote_material_id"]}
+                  if row["status"] == "succeeded" and row["remote_material_id"]
+                  and (qianchuan_account_id is None or (
+                      re.fullmatch(r"\d{8,20}", row["remote_material_id"])
+                      and "搬运" not in (row["material_evaluation"] or "")
+                      and not re.search("不通过|拒绝|违规", row["review_status"] or "")
+                  ))}
     pending = [int(row["id"]) for row in rows
                if row["status"] in ("queued", "uploading", "needs_review")]
     review = [int(row["id"]) for row in rows if row["status"] == "needs_review"]
+    active = sum(row["status"] in ("queued", "uploading") for row in rows)
     return {"ok": True, "accountId": account_id, "productId": product_id,
             "uploadedUniqueCount": len(remote_ids), "pendingCount": len(pending),
-            "pendingJobIds": pending, "needsReviewJobIds": review,
+            "activePendingCount": active, "pendingJobIds": pending, "needsReviewJobIds": review,
             "successfulJobCount": sum(row["status"] == "succeeded" for row in rows)}
 
 
@@ -734,6 +749,8 @@ def _job_payload(row: sqlite3.Row) -> Dict[str, Any]:
         "reason": row["error_message"], "stage": row["failure_stage"],
         "screenshotPath": row["screenshot_path"],
         "submitAttempted": bool(row["submit_attempted"]),
+        "verificationName": row["verification_name"],
+        "verificationCheckedAt": row["verification_checked_at"],
         "autoRetryCount": int(row["auto_retry_count"]),
         "nextRetryAt": row["next_retry_at"],
         "createdAt": row["created_at"], "updatedAt": row["updated_at"],
@@ -741,7 +758,7 @@ def _job_payload(row: sqlite3.Row) -> Dict[str, Any]:
 
 
 def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = None,
-          now: Optional[datetime] = None) -> Dict[str, Any]:
+          now: Optional[datetime] = None, *, track_handoff: bool = False) -> Dict[str, Any]:
     now = now or datetime.now()
     today = today or now.date()
     connection.commit()
@@ -805,6 +822,11 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
             "UPDATE qianchuan_upload_jobs SET status = 'uploading', next_retry_at = NULL, "
             "started_at = ?, updated_at = ? "
             "WHERE id = ? AND status = 'queued'", (now_text(), now_text(), job_id),
+        )
+        verification_name = "TG-" + uuid4().hex[:24] if track_handoff else ""
+        connection.execute(
+            "UPDATE qianchuan_upload_jobs SET verification_name=?, verification_checked_at='', "
+            "submit_attempted=0 WHERE id=?", (verification_name, job_id),
         )
         _event(connection, job_id, "upload_claim", "started")
         connection.commit()
@@ -923,7 +945,74 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
         raise
 
 
-def complete(connection: sqlite3.Connection, job_id: int, remote_material_id: str) -> Dict[str, Any]:
+def mark_upload_handoff(
+    connection: sqlite3.Connection, job_id: int, verification_name: str,
+    account_id: int, qc_id: int, product_id: str, file_path: Path, advertiser_id: str,
+) -> None:
+    """Durably record the write boundary immediately before handing the file to Chrome."""
+    with connection:
+        job = _job(connection, job_id)
+        if not verification_name or Path(job["file_path"]).resolve() != file_path.resolve():
+            raise ValueError("上传任务文件不匹配，未交接视频")
+        updated = connection.execute(
+            "UPDATE qianchuan_upload_jobs SET submit_attempted=1 "
+            "WHERE id=? AND status='uploading' AND verification_name=? AND account_id=? "
+            "AND qianchuan_account_id=? AND product_id=? AND file_path=? AND submit_attempted=0 "
+            "AND EXISTS (SELECT 1 FROM account_qianchuan aq JOIN qianchuan_accounts q ON q.id=aq.qianchuan_row_id "
+            "WHERE aq.account_row_id=? AND q.id=? AND q.qc_id=?)",
+            (job_id, verification_name, account_id, qc_id, product_id, job["file_path"], account_id, qc_id, advertiser_id),
+        )
+        if updated.rowcount != 1:
+            raise ValueError("上传任务、文件或素材核验标识已变化，未交接视频")
+        _event(connection, job_id, "file_handoff", "started", details={"verificationName": verification_name})
+
+
+def signal_replacement_candidates(connection: sqlite3.Connection) -> Dict[str, Any]:
+    """为每组结果不明的上传任务发一次新素材准备信号。"""
+    if not _table_exists(connection, "post_publish_material_runs"):
+        return {"ok": True, "count": 0}
+    connection.commit()
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        rows = connection.execute(
+            """WITH candidates AS (
+                SELECT MAX(j.id) AS id FROM qianchuan_upload_jobs j
+                JOIN account_qianchuan aq ON aq.account_row_id=j.account_id AND aq.qianchuan_row_id=j.qianchuan_account_id
+                JOIN post_publish_material_runs r ON r.account_id=j.account_id AND r.product_id=j.product_id
+                JOIN publish_queue p ON p.id=r.publish_queue_id AND p.platform_status='published'
+                    AND p.id NOT IN (38,39)
+                WHERE r.updated_at<? AND j.status='needs_review'
+                AND r.status IN ('awaiting_upload','needs_fill','candidate_exhausted')
+                GROUP BY j.account_id,j.qianchuan_account_id,j.product_id
+            )
+            SELECT c.id FROM candidates c WHERE NOT EXISTS (
+                SELECT 1 FROM qianchuan_upload_events e WHERE e.job_id=c.id
+                AND e.stage='replacement_available' AND e.outcome='requested'
+            )""", (now_text(),)
+        ).fetchall()
+        for row in rows:
+            job_id = int(row["id"])
+            connection.execute("UPDATE qianchuan_upload_jobs SET updated_at=? WHERE id=?", (now_text(), job_id))
+            _event(connection, job_id, "replacement_available", "requested", "保留旧上传记录，直接准备不同的新素材")
+        connection.commit()
+        return {"ok": True, "count": len(rows)}
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def begin_upload_verification(connection: sqlite3.Connection, job_id: int, verification_name: str) -> bool:
+    with connection:
+        updated = connection.execute(
+            "UPDATE qianchuan_upload_jobs SET verification_checked_at=? "
+            "WHERE id=? AND status='needs_review' AND verification_name=? AND submit_attempted=1",
+            (now_text(), job_id, verification_name),
+        )
+    return updated.rowcount == 1
+
+
+def complete(connection: sqlite3.Connection, job_id: int, remote_material_id: str,
+             verification_name: str = "", *, verification_name_applied: bool = True) -> Dict[str, Any]:
     remote_material_id = remote_material_id.strip()
     if not remote_material_id:
         raise ValueError("未回读千川素材 ID，不能标记上传成功")
@@ -931,14 +1020,28 @@ def complete(connection: sqlite3.Connection, job_id: int, remote_material_id: st
     connection.execute("BEGIN IMMEDIATE")
     try:
         row = _job(connection, job_id)
+        if verification_name:
+            if (row["verification_name"] != verification_name or not row["submit_attempted"]
+                    or not re.fullmatch(r"\d{8,20}", remote_material_id)):
+                raise ValueError("上传核验标识或远端素材 ID 不匹配")
+            if row["status"] == "succeeded" and row["remote_material_id"] == remote_material_id:
+                connection.commit()
+                return {"ok": True, "job": _job_payload(row)}
+            if row["status"] == "needs_review" and connection.execute(
+                "SELECT 1 FROM qianchuan_upload_jobs WHERE qianchuan_account_id=? "
+                "AND remote_material_id=? AND status='succeeded' AND id<>?",
+                (row["qianchuan_account_id"], remote_material_id, job_id),
+            ).fetchone():
+                raise ValueError("远端素材 ID 已绑定其他任务，不能自动确认")
         if row["status"] not in ("uploading", "needs_review"):
             raise ValueError(f"任务状态为 {row['status']}，不能标记成功")
         timestamp = now_text()
         connection.execute(
             "UPDATE qianchuan_upload_jobs SET status = 'succeeded', remote_material_id = ?, "
-            "error_code = '', error_message = '', failure_stage = '', next_retry_at = NULL, completed_at = ?, "
-            "updated_at = ? WHERE id = ?",
-            (remote_material_id, timestamp, timestamp, job_id),
+            "material_name=?, error_code = '', error_message = '', failure_stage = '', "
+            "next_retry_at = NULL, completed_at = ?, updated_at = ? WHERE id = ?",
+            (remote_material_id, verification_name if verification_name and verification_name_applied else row["material_name"],
+             timestamp, timestamp, job_id),
         )
         count = connection.execute(
             "SELECT COUNT(DISTINCT remote_material_id) FROM qianchuan_upload_jobs WHERE account_id = ? AND product_id = ? "
@@ -978,6 +1081,11 @@ def fail(
         row = _job(connection, job_id)
         if row["status"] != "uploading":
             raise ValueError(f"任务状态为 {row['status']}，不能重复登记失败")
+        if row["verification_name"]:
+            # The browser commits this marker before selecting the file. A lost subprocess
+            # result alone cannot override that durable write boundary.
+            submit_attempted = bool(row["submit_attempted"])
+            uncertain = submit_attempted
         needs_review = bool(submit_attempted or uncertain)
         status = "needs_review" if needs_review else "failed"
         timestamp = now.isoformat(timespec="seconds")
@@ -1039,12 +1147,22 @@ def recover_interrupted(
     connection.execute("BEGIN IMMEDIATE")
     try:
         rows = connection.execute(
-            "SELECT id FROM qianchuan_upload_jobs WHERE status = 'uploading' "
+            "SELECT id, verification_name, submit_attempted FROM qianchuan_upload_jobs WHERE status = 'uploading' "
             "AND started_at IS NOT NULL AND started_at <= ? ORDER BY id",
             (cutoff.isoformat(timespec="seconds"),),
         ).fetchall()
         recovered = [int(row["id"]) for row in rows]
-        for job_id in recovered:
+        for row in rows:
+            job_id = int(row["id"])
+            if row["verification_name"] and not row["submit_attempted"]:
+                timestamp = now_text()
+                connection.execute(
+                    "UPDATE qianchuan_upload_jobs SET status='failed', error_code='UPLOAD_FAILED', "
+                    "error_message='上传进程在交接文件前中断，确认未上传', failure_stage='interrupted', "
+                    "completed_at=?, updated_at=? WHERE id=?", (timestamp, timestamp, job_id),
+                )
+                _event(connection, job_id, "interrupted", "failed", "上传进程在交接文件前中断")
+                continue
             connection.execute(
                 "UPDATE qianchuan_upload_jobs SET status = 'needs_review', "
                 "error_code = 'PROCESS_INTERRUPTED', "
@@ -1259,12 +1377,15 @@ def build_parser() -> argparse.ArgumentParser:
     progress = commands.add_parser("product-progress", help="只读查询商品上传完成与在途数量")
     progress.add_argument("--account-id", type=int, required=True)
     progress.add_argument("--product-id", required=True)
+    progress.add_argument("--qianchuan-account-id", type=int)
+    commands.add_parser("signal-replacement-candidates", help="唤醒旧上传未确认商品的已发布素材编排")
     add = commands.add_parser("enqueue", help="批量预占配额并登记上传任务")
     add.add_argument("--account-id", type=int, required=True)
     add.add_argument("--asset-ids", required=True, help="逗号分隔的素材 ID")
     add.add_argument("--qianchuan-account-id", type=int)
     lock = commands.add_parser("claim", help="原子锁定单条到期任务；禁止重复上传")
     lock.add_argument("--id", type=int, required=True)
+    lock.add_argument("--track-handoff", action="store_true")
     batch_lock = commands.add_parser("claim-batch", help="原子锁定同账号同商品 2–10 条到期任务")
     batch_lock.add_argument("--ids", required=True, help="逗号分隔的任务 ID")
     one = commands.add_parser("job", help="只读查询单条任务，供浏览器前置检查")
@@ -1272,6 +1393,8 @@ def build_parser() -> argparse.ArgumentParser:
     done = commands.add_parser("complete", help="远端 ID 回读后标记成功")
     done.add_argument("--id", type=int, required=True)
     done.add_argument("--remote-material-id", required=True)
+    done.add_argument("--verification-name", default="")
+    done.add_argument("--keep-material-name", action="store_true")
     failure = commands.add_parser("fail", help="登记失败；提交后不确定自动隔离待核查")
     failure.add_argument("--id", type=int, required=True)
     failure.add_argument("--reason", required=True)
@@ -1335,18 +1458,21 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "product-quota-remaining":
                 result = product_quota_remaining(connection, args.account_id, args.product_id)
             elif args.command == "product-progress":
-                result = product_progress(connection, args.account_id, args.product_id)
+                result = product_progress(connection, args.account_id, args.product_id, args.qianchuan_account_id)
+            elif args.command == "signal-replacement-candidates":
+                result = signal_replacement_candidates(connection)
             elif args.command == "enqueue":
                 ids = [int(value.strip()) for value in args.asset_ids.split(",") if value.strip()]
                 result = enqueue(connection, args.account_id, ids, args.qianchuan_account_id)
             elif args.command == "claim":
-                result = claim(connection, args.id)
+                result = claim(connection, args.id, track_handoff=args.track_handoff)
             elif args.command == "claim-batch":
                 result = claim_batch(connection, [int(part.strip()) for part in args.ids.split(",")])
             elif args.command == "job":
                 result = {"ok": True, "job": _job_payload(_job(connection, args.id))}
             elif args.command == "complete":
-                result = complete(connection, args.id, args.remote_material_id)
+                result = complete(connection, args.id, args.remote_material_id, args.verification_name,
+                                  verification_name_applied=not args.keep_material_name)
             elif args.command == "fail":
                 result = fail(connection, args.id, args.reason, args.stage,
                               args.screenshot_path, args.submit_attempted, args.uncertain,

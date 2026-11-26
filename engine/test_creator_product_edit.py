@@ -4,6 +4,7 @@
 import unittest
 from html import escape
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import browser_cdp
 from playwright.sync_api import sync_playwright
@@ -199,6 +200,87 @@ class CreatorProductEditDomTests(unittest.TestCase):
 
         self.assertEqual(self.page.locator("#short-title").input_value(), "")
         self.assertEqual(self.page.locator("#product-card").count(), 0)
+        self.assertEqual(self.page.evaluate("window.events"), ["add-link"])
+
+    def test_truncated_modal_title_can_only_pass_with_exact_product_link(self):
+        link_field = self._load(card_present=False)
+        browser_cdp._creator_add_link_control(self.page, link_field).click()
+        self.page.locator("#edit-modal").evaluate(
+            "(node, url) => { node.querySelector('p').textContent = '商品原标题 婴儿车睡袋推车脚套…'; "
+            "node.insertAdjacentHTML('beforeend', '<a href=\"' + url + '\">当前商品</a>'); }",
+            PRODUCT_URL,
+        )
+
+        actual_short_title = browser_cdp._fill_creator_product_short_title(
+            self.page,
+            PRODUCT_NAME,
+            expected_product_id=PRODUCT_ID,
+            expected_product_url=PRODUCT_URL,
+        )
+
+        self.assertEqual(actual_short_title, expected_short_title())
+        self.assertFalse(self.page.locator("#edit-modal").is_visible())
+
+    def test_modal_accepts_exact_product_url_in_input_value_when_title_is_truncated(self):
+        link_field = self._load(card_present=False)
+        browser_cdp._creator_add_link_control(self.page, link_field).click()
+        self.page.locator("#edit-modal").evaluate(
+            """(node, url) => {
+                node.querySelector('p').textContent = '商品原标题 婴儿车睡袋推车脚套…';
+                node.insertAdjacentHTML('beforeend', '<input id="dialog-product-url" value="' + url + '">');
+            }""",
+            PRODUCT_URL,
+        )
+
+        actual_short_title = browser_cdp._fill_creator_product_short_title(
+            self.page,
+            PRODUCT_NAME,
+            expected_product_id=PRODUCT_ID,
+            expected_product_url=PRODUCT_URL,
+        )
+
+        self.assertEqual(actual_short_title, expected_short_title())
+        self.assertFalse(self.page.locator("#edit-modal").is_visible())
+
+    def test_upload_identity_can_be_read_from_file_input_when_page_hides_filename(self):
+        with NamedTemporaryFile(suffix=".mp4") as video:
+            self.page.set_content("<input id='upload' type='file' accept='video/mp4'><video></video>")
+            self.page.locator("#upload").set_input_files(video.name)
+            matched, reason = browser_cdp._creator_upload_identity(self.page, Path(video.name))
+
+        self.assertTrue(matched)
+        self.assertIn("文件选择器", reason)
+
+    def test_upload_identity_can_be_read_from_preview_metadata(self):
+        video_path = Path("D:/videos/当前任务.mp4")
+        self.page.set_content(
+            "<video data-file-name='当前任务.mp4'></video>"
+            "<textarea aria-label='作品简介'>已上传</textarea>"
+        )
+
+        matched, reason = browser_cdp._creator_upload_identity(self.page, video_path)
+
+        self.assertTrue(matched)
+        self.assertIn("上传预览元数据", reason)
+
+    def test_modal_with_wrong_product_link_is_never_filled(self):
+        link_field = self._load(card_present=False)
+        browser_cdp._creator_add_link_control(self.page, link_field).click()
+        other_url = PRODUCT_URL.replace(PRODUCT_ID, "9999999999999999999")
+        self.page.locator("#edit-modal").evaluate(
+            "(node, url) => node.insertAdjacentHTML('beforeend', '<a href=\"' + url + '\">其他商品</a>')",
+            other_url,
+        )
+
+        with self.assertRaisesRegex(RuntimeError, "商品 ID"):
+            browser_cdp._fill_creator_product_short_title(
+                self.page,
+                PRODUCT_NAME,
+                expected_product_id=PRODUCT_ID,
+                expected_product_url=PRODUCT_URL,
+            )
+
+        self.assertEqual(self.page.locator("#short-title").input_value(), "")
         self.assertEqual(self.page.evaluate("window.events"), ["add-link"])
 
     def test_delayed_add_link_modal_does_not_open_existing_card_editor_first(self):

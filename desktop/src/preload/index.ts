@@ -70,6 +70,16 @@ const browser = {
   validateProfilePath: (options: { profileKey: string; profilePath?: string }): Promise<{ ok: boolean; path?: string; error?: string }> =>
     ipcRenderer.invoke('browser:validateProfilePath', options),
 
+  recoverHistoricalCart: (params: {
+    batchId: string
+    accountId: number
+    productId: string
+    mode: 'confirm' | 'detail'
+    downloadPath?: string
+    settings?: Record<string, unknown>
+  }): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('browser:recoverHistoricalCart', toPlainIpcPayload(params)),
+
   /** 按已保存设置在当前账号的百应选品广场执行一次选品。 */
   runBaiyingSelection: (params: {
     profileKey: string
@@ -423,8 +433,8 @@ const qianchuan = {
   apiAwemes: (advertiserId: string): Promise<Array<{ id: string; name: string }>> => ipcRenderer.invoke('qianchuan:api:awemes', advertiserId),
   apiVerifyVideo: (path: string): Promise<{ ok: boolean; path: string; bytes?: number; reason?: string }> => ipcRenderer.invoke('qianchuan:api:verifyVideo', path),
   /** 打开千川登录页；可提供绑定的抖音账号以复用百应使用的 Chrome profile */
-  openLogin: (qcId: number, options?: { accountId: number; profilePath?: string }): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }> =>
-    ipcRenderer.invoke('qianchuan:openLogin', qcId, options),
+  openLogin: (qcId: number): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }> =>
+    ipcRenderer.invoke('qianchuan:openLogin', qcId),
 
   checkLogin: (qcId: number): Promise<AccountLoginState> =>
     ipcRenderer.invoke('qianchuan:checkLogin', qcId),

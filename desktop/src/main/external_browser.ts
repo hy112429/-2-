@@ -32,10 +32,16 @@ interface BridgeSession {
     resolve: (value: Record<string, unknown>) => void
     reject: (error: Error) => void
     onProgress?: (value: ManagedBrowserProgress) => void
+    onSelectionCheckpoint?: (value: Record<string, unknown>) => void
   }>
+  stoppingSelection?: boolean
   ready: boolean
   sequence: number
   stderrTail: string
+}
+
+type ManagedBrowserCommandError = Error & {
+  bridgeResult?: Record<string, unknown>
 }
 
 interface OpenManagedBrowserOptions {
@@ -77,6 +83,14 @@ function safeProfileKey(value: string): string {
 
 function canonicalProfilePath(value: string): string {
   return resolve(value).replace(/[\\/]+$/, '').toLowerCase()
+}
+
+function bridgeCommandError(payload: Record<string, unknown>): ManagedBrowserCommandError {
+  const error = new Error(String(payload['error'] ?? '外部 Chrome 操作失败')) as ManagedBrowserCommandError
+  // 保留失败结果中的结构化字段。提交前身份不明时，上层需要据此执行一次安全的新页重试；
+  // 只保留 error 文本会让 auto_publisher 无法区分“未点击发布”与提交结果不明。
+  error.bridgeResult = payload
+  return error
 }
 
 function registerBaiyingAccount(options: OpenManagedBrowserOptions, profilePath: string): void {
@@ -241,12 +255,14 @@ function parseBridgeLine(line: string, session: BridgeSession, readyResolve: (va
   if (payload['type'] === 'fatal') {
     const error = new Error(String(payload['error'] ?? 'Playwright CDP 桥接启动失败'))
     session.ready = false
-    if (bridgeSessions.get(canonicalProfilePath(session.profilePath)) === session) {
+    if (!session.stoppingSelection && bridgeSessions.get(canonicalProfilePath(session.profilePath)) === session) {
       bridgeSessions.delete(canonicalProfilePath(session.profilePath))
     }
     readyReject(error)
-    for (const pending of session.pending.values()) pending.reject(error)
-    session.pending.clear()
+    if (!session.stoppingSelection) {
+      for (const pending of session.pending.values()) pending.reject(error)
+      session.pending.clear()
+    }
     return
   }
   if (payload['type'] === 'baiying-response') {
@@ -255,6 +271,10 @@ function parseBridgeLine(line: string, session: BridgeSession, readyResolve: (va
     if (typeof url === 'string' && typeof body === 'string') {
       captureExternalBaiyingResponse(url, body, baiyingAccountByProfilePath.get(canonicalProfilePath(session.profilePath)) ?? null)
     }
+    return
+  }
+  if (payload['type'] === 'selection-checkpoint') {
+    session.pending.get(String(payload['id'] ?? ''))?.onSelectionCheckpoint?.(payload)
     return
   }
   if (payload['type'] === 'progress') {
@@ -289,7 +309,7 @@ function parseBridgeLine(line: string, session: BridgeSession, readyResolve: (va
         'CREATOR_COVER_REQUIRED_ISOLATED'
       ].includes(String(payload['classification'] ?? '')))
     ) pending.resolve(payload)
-    else pending.reject(new Error(String(payload['error'] ?? '外部 Chrome 操作失败')))
+    else pending.reject(bridgeCommandError(payload))
   }
 }
 
@@ -332,13 +352,17 @@ async function startBridge(profilePath: string, port: number): Promise<BridgeSes
     if (!readySettled) readyReject(new Error(`无法启动 Playwright 桥接进程：${error.message}`))
   })
   child.on('exit', (code) => {
-    const error = new Error(`Playwright 桥接已退出（${code ?? '未知退出码'}）${session.stderrTail ? `：${session.stderrTail.trim().slice(-500)}` : ''}`)
-    if (!readySettled) readyReject(error)
-    for (const pending of session.pending.values()) pending.reject(error)
-    session.pending.clear()
-    if (bridgeSessions.get(canonicalProfilePath(profilePath)) === session) {
-      bridgeSessions.delete(canonicalProfilePath(profilePath))
+    const finish = (): void => {
+      const error = new Error(`Playwright 桥接已退出（${code ?? '未知退出码'}）${session.stderrTail ? `：${session.stderrTail.trim().slice(-500)}` : ''}`)
+      if (!readySettled) readyReject(error)
+      for (const pending of session.pending.values()) pending.reject(error)
+      session.pending.clear()
+      if (bridgeSessions.get(canonicalProfilePath(profilePath)) === session) {
+        bridgeSessions.delete(canonicalProfilePath(profilePath))
+      }
     }
+    if (session.stoppingSelection) child.once('close', finish)
+    else finish()
   })
   try {
     return await readyPromise
@@ -451,11 +475,30 @@ function terminateBridgeProcessTree(child: ChildProcessWithoutNullStreams): void
   killer.unref()
 }
 
+function stopTimedOutSelectionBridge(session: BridgeSession): Promise<boolean> {
+  session.stoppingSelection = true
+  return new Promise((resolvePromise) => {
+    const onClose = (): void => {
+      clearTimeout(timer)
+      resolvePromise(true)
+    }
+    const timer = setTimeout(() => {
+      session.child.removeListener('close', onClose)
+      resolvePromise(false)
+    }, 10_000)
+    // close also waits for stdout, including checkpoints written before the bridge exited.
+    session.child.once('close', onClose)
+    terminateBridgeProcessTree(session.child)
+  })
+}
+
 async function getSession(profilePath: string): Promise<BridgeSession> {
   const key = canonicalProfilePath(profilePath)
   const existing = bridgeSessions.get(key)
+  if (existing?.stoppingSelection) throw new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。')
   if (existing && existing.ready && existing.child.exitCode === null) {
     const activePort = await readActivePort(profilePath)
+    if (existing.stoppingSelection) throw new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。')
     if (activePort === existing.port) return existing
     // Chrome 被人工关闭后，桥接进程可能仍存活，但其中的 BrowserContext 已失效。
     retireSession(profilePath, existing)
@@ -533,19 +576,106 @@ function sendBridgeCommand(
   data: Record<string, unknown> = {},
   onProgress?: (progress: ManagedBrowserProgress) => void
 ): Promise<Record<string, unknown>> {
+  if (session.stoppingSelection) return Promise.reject(new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。'))
   const id = `cdp-${++bridgeSequence}`
+  const settings = data['settings'] as Record<string, unknown> | undefined
+  const poolSelection = action === 'run-selection' && data['previewOnly'] !== true &&
+    data['recoverExistingCart'] !== true && settings?._poolConsumerOnly === true && settings?._visibleSourcesOnly === true
+  const selectedIndexes = new Set(poolSelection && Array.isArray(data['selectedIndexes']) ? data['selectedIndexes'] : [])
+  const selectedProducts = new Map<string, Record<string, unknown>>()
+  if (poolSelection && Array.isArray(data['candidateSnapshot'])) {
+    for (const row of data['candidateSnapshot']) {
+      if (row && typeof row === 'object' && selectedIndexes.has(row.cardIndex) && typeof row.productId === 'string') {
+        selectedProducts.set(row.productId, row)
+      }
+    }
+  }
   return new Promise((resolvePromise, rejectPromise) => {
     const timeoutMs = action === 'run-selection' || action === 'prepare-douyin-publish' || action === 'submit-douyin-publish' || (action === 'inspect-selection' && data['includeCategoryTree'] === true)
       ? 10 * 60_000
       : 60_000
-    const timer = setTimeout(() => {
-      session.pending.delete(id)
-      rejectPromise(new Error(`Chrome 操作超时（${action}）`))
-    }, timeoutMs)
+    const started = new Set<string>()
+    const attempted = new Set<string>()
+    const results = new Map<string, Record<string, unknown>>()
+    let checkpointReady = false
+    let stopping = false
+    let timer: ReturnType<typeof setTimeout>
+    const renewTimeout = (duration: number): void => {
+      if (stopping) return
+      clearTimeout(timer)
+      timer = setTimeout(onTimeout, duration)
+    }
+    const onTimeout = (): void => {
+      const error = new Error(`Chrome 操作超时（${action}）`)
+      if (!poolSelection) {
+        session.pending.delete(id)
+        rejectPromise(error)
+        return
+      }
+      // Keep the command pending until it exits. A second command on the same bridge may have side effects.
+      if (session.pending.size !== 1) {
+        rejectPromise(new Error(`${error.message}；浏览器还有其他请求，尚未确认选品已停止`))
+        return
+      }
+      stopping = true
+      void stopTimedOutSelectionBridge(session).then((stopped) => {
+        if (!stopped || !checkpointReady) {
+          rejectPromise(new Error(`${error.message}；${stopped ? '桥接已退出，缺少逐商品检查点' : '尚未确认选品桥接退出'}`))
+          return
+        }
+        const untouched: string[] = []
+        for (const [productId, row] of selectedProducts) {
+          if (results.has(productId)) continue
+          if (attempted.has(productId) || row.cartAttempted === true) {
+            results.set(productId, {
+              productId, commodityId: row.commodityId, title: row.title,
+              cartAdded: false, cartAttempted: true,
+              status: '加车操作超时；当前商品结果未确认，已保留占用。'
+            })
+          } else {
+            untouched.push(productId)
+          }
+        }
+        resolvePromise({
+          ok: true, poolConsumerTimedOut: true, completed: [...results.values()],
+          preCartUntouchedProductIds: untouched, analysisAttemptedCount: started.size
+        })
+      }, rejectPromise)
+    }
+    timer = setTimeout(onTimeout, timeoutMs)
     session.pending.set(id, {
-      resolve: (value) => { clearTimeout(timer); resolvePromise(value) },
-      reject: (error) => { clearTimeout(timer); rejectPromise(error) },
-      onProgress
+      resolve: (value) => {
+        clearTimeout(timer)
+        if (!stopping) resolvePromise(value)
+      },
+      reject: (error) => {
+        clearTimeout(timer)
+        if (!stopping) rejectPromise(error)
+      },
+      onProgress,
+      onSelectionCheckpoint: poolSelection ? (payload) => {
+        if (payload['phase'] === 'ready') {
+          checkpointReady = true
+          return
+        }
+        const productId = payload['productId']
+        if (!checkpointReady || typeof productId !== 'string' || !selectedProducts.has(productId)) return
+        if (payload['phase'] === 'started' && !started.has(productId)) {
+          started.add(productId)
+          // The direct detail path has separate navigation and response limits.
+          renewTimeout(2 * 60_000)
+        } else if (payload['phase'] === 'attempting' && !attempted.has(productId)) {
+          attempted.add(productId)
+          renewTimeout(timeoutMs)
+        } else if (payload['phase'] === 'confirmed' || payload['phase'] === 'finished') {
+          const item = payload['item'] as Record<string, unknown> | undefined
+          if (item?.productId === productId && (results.get(productId)?.cartAdded !== true || item.cartAdded === true)) {
+            const cartAttempted = attempted.has(productId)
+            results.set(productId, cartAttempted ? { ...item, cartAttempted: true } : item)
+          }
+          if (payload['phase'] === 'finished') renewTimeout(60_000)
+        }
+      } : undefined
     })
     try {
       session.child.stdin.write(`${JSON.stringify({ id, action, ...data })}\n`)
@@ -566,8 +696,25 @@ export async function commandManagedBrowser(
 ): Promise<Record<string, unknown>> {
   const profilePath = resolveProfilePath(options)
   registerBaiyingAccount(options, profilePath)
-  const { result } = await sendManagedCommand(profilePath, action, data, onProgress)
-  return result
+  try {
+    const { result } = await sendManagedCommand(profilePath, action, data, onProgress)
+    return result
+  } catch (error) {
+    const bridgeResult = error && typeof error === 'object' &&
+      'bridgeResult' in error && error.bridgeResult && typeof error.bridgeResult === 'object'
+      ? error.bridgeResult as Record<string, unknown>
+      : null
+    const retryReason = String(bridgeResult?.retryReason ?? '')
+    const safeFreshPageRetry = action === 'submit-douyin-publish' &&
+      bridgeResult?.ok === false &&
+      bridgeResult?.retryOnFreshPage === true &&
+      bridgeResult?.submissionAttempted === false &&
+      ['CREATOR_VIDEO_IDENTITY_UNKNOWN', 'CREATOR_POST_MISSING', 'CREATOR_LAYOUT_BLOCKED'].includes(retryReason)
+    if (safeFreshPageRetry && bridgeResult) {
+      return { ...bridgeResult }
+    }
+    throw error
+  }
 }
 
 /**

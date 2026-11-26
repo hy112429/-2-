@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import qianchuan_violations as violations
+import qianchuan_browser
 from db import now_text
 
 
@@ -30,6 +31,22 @@ class ViolationSafetyTests(unittest.TestCase):
                         "VALUES (7,?,'测试素材','违规','页面判定原因','2026-11-03',1,?)",
                         (self.material_id, now_text()))
         self.db.commit()
+
+    def test_browser_material_navigation_contract_is_importable(self) -> None:
+        self.assertTrue(qianchuan_browser.MATERIAL_NAV_LABELS)
+        self.assertIn("视频库", qianchuan_browser.MATERIAL_NAV_LABELS)
+
+    def test_material_context_requires_verified_qianchuan_material_path(self) -> None:
+        class Page:
+            def __init__(self, url: str) -> None:
+                self.url = url
+
+        self.assertTrue(violations._material_context(
+            Page("https://qianchuan.jinritemai.com/material/video")))
+        self.assertFalse(violations._material_context(
+            Page("https://qianchuan.jinritemai.com/uni-creation/product")))
+        self.assertFalse(violations._material_context(
+            Page("https://example.invalid/material/video")))
 
     def test_prepare_requires_complete_recent_scan(self) -> None:
         with self.assertRaisesRegex(ValueError, "完整刷新"):

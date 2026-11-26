@@ -183,6 +183,48 @@ class QianchuanPlanTests(unittest.TestCase):
         with patch.object(plan, "usable_material_ids", side_effect=AssertionError("终态计划不应反复扫描素材")):
             self.assertEqual(plan.sync(self.connection)["created"], 0)
 
+    def test_ready_plan_ignores_upload_review_but_respects_plan_review(self) -> None:
+        qianchuan_upload.ensure_schema(self.connection)
+        plan.save_settings(self.connection, self.qc_id, 100, "my_video", True, True, True, False)
+        self.add_published("3999999999999999999", "2099-01-01T00:00:00")
+        self.assertEqual(plan.sync(self.connection)["created"], 1)
+        job_id = int(self.connection.execute("SELECT id FROM qianchuan_plan_jobs").fetchone()[0])
+        candidate = plan.plan_candidates(self.connection)["rows"][0]
+        self.assertEqual(candidate["existingPlanId"], job_id)
+        self.assertTrue(candidate["existingPlanRunnable"])
+        self.assertFalse(candidate["canCreate"])
+
+        group_id = int(self.connection.execute(
+            "INSERT INTO qianchuan_quota_groups(name,created_at) VALUES (?,?)",
+            ("隔离待核查组", db.now_text())).lastrowid)
+        self.connection.execute("""INSERT INTO qianchuan_upload_jobs
+            (asset_id,account_id,qianchuan_account_id,quota_group_id,product_id,file_path,material_name,
+             status,scheduled_date,created_at,updated_at)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (1, self.account_id, self.qc_id, group_id, "3888888888888888888",
+             "D:/isolated/review.mp4", "review.mp4", "needs_review", "2099-01-01",
+             db.now_text(), db.now_text()))
+        self.connection.commit()
+        self.assertTrue(plan.plan_candidates(self.connection)["rows"][0]["existingPlanRunnable"])
+
+        other_queue = self.add_published("3777777777777777777", "2099-01-01T00:00:00")
+        self.assertEqual(plan.sync(self.connection)["created"], 1)
+        other_job_id = int(self.connection.execute(
+            "SELECT id FROM qianchuan_plan_jobs WHERE publish_queue_id=?", (other_queue,)).fetchone()[0])
+        plan.claim(self.connection, other_job_id)
+        plan.finish(self.connection, other_job_id, "needs_review", True, reason="计划提交回执丢失")
+        candidate = next(row for row in plan.plan_candidates(self.connection)["rows"]
+                         if row["existingPlanId"] == job_id)
+        self.assertFalse(candidate["existingPlanRunnable"])
+        self.assertIn("计划提交结果待核查", candidate["reason"])
+        with self.assertRaisesRegex(ValueError, "计划提交结果待核查"):
+            plan.claim(self.connection, job_id)
+        self.cli("resolve-present", "--id", str(other_job_id), "--remote-plan-id", "1880000000000001",
+                 "--reason", "人工在千川精确确认已发布计划")
+        self.assertEqual(plan.claim(self.connection, job_id)["job"]["status"], "submitting")
+        self.assertEqual(self.connection.execute(
+            "SELECT status FROM qianchuan_upload_jobs").fetchone()[0], "needs_review")
+
     def test_plan_logs_include_upload_summary_and_remote_material_ids(self) -> None:
         qianchuan_upload.ensure_schema(self.connection)
         plan.save_settings(self.connection, self.qc_id, 100, "uploaded", True, True, True, False)

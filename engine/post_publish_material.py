@@ -217,9 +217,9 @@ def queue_pending(connection: sqlite3.Connection, queue_id: int, trigger_source:
         "(publish_queue_id, account_id, product_id, status, reason, attempt_count, trigger_source, created_at, updated_at) "
         "VALUES (?, ?, ?, 'enqueued', ?, 0, ?, ?, ?)",
         (queue_id, int(task["account_id"]), str(task["product_id"]),
-         "已登记千川待办；等待全账号抖音发布阶段完成后统一执行。", trigger_source[:80], timestamp, timestamp),
+         "已登记千川待办；仅在该商品抖音发布确认后继续素材流程。", trigger_source[:80], timestamp, timestamp),
     )
-    _record_event(connection, queue_id, 0, "enqueued", "queue", "等待全账号抖音发布阶段完成", {"trigger": trigger_source})
+    _record_event(connection, queue_id, 0, "enqueued", "queue", "等待该商品抖音发布确认", {"trigger": trigger_source})
     row = connection.execute(
         "SELECT r.*, p.product_name FROM post_publish_material_runs r "
         "JOIN publish_queue p ON p.id=r.publish_queue_id WHERE r.publish_queue_id=?", (queue_id,)
@@ -344,10 +344,11 @@ def list_runs(connection: sqlite3.Connection, limit: int = 30) -> Dict[str, Any]
 def due_runs(connection: sqlite3.Connection, limit: int = 30) -> Dict[str, Any]:
     """只恢复确实有外部进展的发布后素材编排。
 
+    ``enqueued`` 是已发布商品的待办，必须允许它按商品进入编排；
     ``awaiting_upload`` 和 ``needs_fill`` 是等待态，不是失败态。旧逻辑只要
     状态超过一分钟就再次调用 ``begin``，导致每分钟把 ``attempt_count`` 加一，
     即使上传队列和百应下载都没有任何变化也会形成重试风暴。这里要求对应的
-    上传任务或百应下载状态在本次编排之后有更新，才把任务交给 reconcile。
+    上传任务、百应下载检查点或已登记素材有新进展，才把任务交给 reconcile。
     """
     cutoff = (datetime.now() - timedelta(seconds=60)).isoformat(timespec="seconds")
     settings = _settings(connection)
@@ -363,14 +364,20 @@ def due_runs(connection: sqlite3.Connection, limit: int = 30) -> Dict[str, Any]:
         "AND NOT EXISTS (SELECT 1 FROM account_qianchuan aq2 "
         "WHERE aq2.account_row_id=a.id AND aq2.id<>aq.id))"
     )
-    has_upload_jobs = connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='qianchuan_upload_jobs'"
-    ).fetchone() is not None
+    # 下载与上传可在本次编排落库前完成，从本次开始时刻检查这些结果。
+    attempt_started = (
+        "COALESCE((SELECT MIN(e.created_at) FROM post_publish_material_events e "
+        "WHERE e.publish_queue_id=r.publish_queue_id AND e.attempt_count=r.attempt_count "
+        "AND e.status='running'),r.updated_at)"
+    )
+    upload_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qianchuan_upload_jobs)")}
+    completed_during_attempt = (f"OR (j.completed_at IS NOT NULL AND j.completed_at>={attempt_started})"
+                                if "completed_at" in upload_columns else "")
     upload_changed = (
         "EXISTS (SELECT 1 FROM qianchuan_upload_jobs j "
         "WHERE j.account_id=r.account_id AND j.product_id=r.product_id "
-        "AND j.updated_at>r.updated_at)"
-        if has_upload_jobs else "0"
+        f"AND (j.updated_at>r.updated_at {completed_during_attempt}))"
+        if {"account_id", "product_id", "updated_at"} <= upload_columns else "0"
     )
     has_cart_downloads = connection.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baiying_cart_video_downloads'"
@@ -381,16 +388,25 @@ def due_runs(connection: sqlite3.Connection, limit: int = 30) -> Dict[str, Any]:
         "AND d.updated_at>r.updated_at)"
         if has_cart_downloads else "0"
     )
+    asset_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(assets)")}
+    asset_changed = (
+        "EXISTS (SELECT 1 FROM assets a WHERE a.account_id=r.account_id "
+        "AND a.product_id=r.product_id AND a.source_type='web_download' AND a.status='ready' "
+        f"AND a.created_at>={attempt_started})"
+        if {"account_id", "product_id", "source_type", "status", "created_at"} <= asset_columns else "0"
+    )
+    stale_cutoff = (datetime.now() - timedelta(minutes=30)).isoformat(timespec="seconds")
     rows = connection.execute(
         "SELECT r.*, p.product_name FROM post_publish_material_runs r "
         "JOIN publish_queue p ON p.id=r.publish_queue_id "
-        "WHERE p.platform_status='published' AND ((r.status IN ('enqueued','awaiting_upload') "
-        f"AND {upload_changed}) "
-        f"OR (r.status='needs_fill' AND ({upload_changed} OR {cart_changed})) "
-        f"OR (r.status='candidate_exhausted' AND {upload_changed}) "
+        "WHERE p.platform_status='published' AND (r.status='enqueued' "
+        f"OR (r.status='awaiting_upload' AND ({upload_changed} OR {asset_changed})) "
+        f"OR (r.status IN ('needs_fill','candidate_exhausted') "
+        f"AND ({upload_changed} OR {cart_changed} OR {asset_changed})) "
+        "OR (r.status='running' AND r.updated_at<=?) "
         f"OR (r.status='blocked_binding' AND r.attempt_count < 2 AND {valid_binding} AND ?=1)) "
         "AND r.updated_at<=? ORDER BY r.updated_at LIMIT ?",
-        (int(settings["enabled"]), cutoff, min(max(limit, 1), 100)),
+        (stale_cutoff, int(settings["enabled"]), cutoff, min(max(limit, 1), 100)),
     ).fetchall()
     return {"ok": True, "rows": [_payload(row) for row in rows]}
 

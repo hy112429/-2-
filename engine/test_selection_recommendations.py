@@ -8,9 +8,11 @@ import browser_cdp
 
 
 def candidate(product_id, category_id, score, source, pool_rank):
+    leaf_ids = {"cat-x": "301", "cat-y": "302", "cat-z": "303", "cat-low": "304", "cat-high": "305"}
     return {
         "productId": product_id,
-        "categoryIds": ["root", "middle", category_id],
+        "categoryIds": ["1", "201", leaf_ids.get(category_id, category_id)],
+        "categoryLabel": category_id,
         "analysisScore": score,
         "poolRank": pool_rank,
         "sources": [source],
@@ -20,7 +22,19 @@ def candidate(product_id, category_id, score, source, pool_rank):
 class VisibleSourceRecommendationTests(TestCase):
     def build_result(self, candidates, target_count=2):
         source_candidates = {
-            source: [{"product_id": row["productId"]} for row in candidates if row["sources"][0] == source]
+            source: [
+                {
+                    "product_id": row["productId"],
+                    "_sourceCategory": {
+                        "categoryIds": list(row["categoryIds"]),
+                        "id": row["categoryIds"][-1],
+                        "level": len(row["categoryIds"]),
+                        "selected": True,
+                        "selectionConfirmed": True,
+                    },
+                }
+                for row in candidates if row["sources"][0] == source
+            ]
             for source in ("hotSpot", "allianceRank")
         }
         source_membership = {
@@ -32,11 +46,12 @@ class VisibleSourceRecommendationTests(TestCase):
             for source, rows in source_candidates.items()
         ]
         parser_rows = [dict(row) for row in candidates]
+        page = type("FakePage", (), {"context": object()})()
         with patch.object(browser_cdp, "_candidate_rows", return_value=(parser_rows, [], [])), \
                 patch.object(browser_cdp, "_candidate_quality_scores"), \
                 patch.object(browser_cdp, "_save_category_enrichment_report", return_value="isolated-report"):
             return browser_cdp._visible_source_candidate_result(
-                None,
+                page,
                 source_candidates,
                 source_membership,
                 source_results,
@@ -57,7 +72,7 @@ class VisibleSourceRecommendationTests(TestCase):
         self.assertEqual([
             (row["categoryId"], row["highScoreCount"], row["averageScore"])
             for row in result["recommendedCategories"]
-        ], [("cat-x", 2, 85.0), ("cat-y", 1, 100.0), ("cat-z", 1, 64.0)])
+        ], [("301", 2, 85.0), ("302", 1, 100.0), ("303", 1, 64.0)])
         self.assertEqual([row["productId"] for row in result["candidates"]], ["y-1", "x-1", "x-2", "z-1"])
 
     def test_fallback_uses_top_a67_score_not_priority_source_order(self):
@@ -69,7 +84,7 @@ class VisibleSourceRecommendationTests(TestCase):
         self.assertEqual([
             (row["categoryId"], row["highScoreCount"], row["averageScore"])
             for row in result["recommendedCategories"]
-        ], [("cat-high", 1, 60.0)])
+        ], [("305", 1, 60.0)])
 
     def test_a67_candidate_score_uses_relative_metrics_and_penalizes_missing_coverage(self):
         candidates = [

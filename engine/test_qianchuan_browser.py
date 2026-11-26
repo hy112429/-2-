@@ -177,6 +177,41 @@ class QianchuanBrowserTests(unittest.TestCase):
         self.assertEqual(set_call[1]["nodeId"], 7)
         self.assertEqual(set_call[1]["files"], ["D:\\video-large.mp4"])
 
+    def test_large_file_input_prefers_local_cdp_before_playwright(self):
+        calls = []
+
+        class Element:
+            def evaluate(self, *_args):
+                calls.append("evaluate")
+
+        class Input:
+            def set_input_files(self, *_args, **_kwargs):
+                raise AssertionError("大文件不应先走 Playwright 文件传输")
+
+            def element_handle(self):
+                return Element()
+
+        class Session:
+            def send(self, method, _params):
+                calls.append(method)
+                if method == "DOM.getDocument":
+                    return {"root": {"nodeId": 1}}
+                if method == "DOM.querySelector":
+                    return {"nodeId": 7}
+                return {}
+
+            def detach(self):
+                calls.append("detach")
+
+        page = types.SimpleNamespace(
+            context=types.SimpleNamespace(new_cdp_session=lambda _page: Session())
+        )
+        with patch.object(Path, "stat", return_value=types.SimpleNamespace(
+                st_size=qc.FILE_TRANSFER_LIMIT_BYTES + 1)):
+            method = qc._set_file_input_files(page, Input(), [Path("D:/video-large.mp4")], 5_000)
+        self.assertEqual(method, "local_cdp")
+        self.assertIn("DOM.setFileInputFiles", calls)
+
     def test_large_file_chooser_without_local_cdp_stays_uncertain(self):
         class Chooser:
             element = None

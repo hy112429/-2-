@@ -96,6 +96,7 @@ class SelectionSearchboxRecoveryTests(unittest.TestCase):
             self.assertEqual(len(page.goto_calls), 2)
             diagnostics = list((Path(temp_dir) / "diagnostics" / "selection").glob("searchbox-*.json"))
             screenshots = list((Path(temp_dir) / "diagnostics" / "selection").glob("searchbox-*.png"))
+            # recovery_retries=2 表示初次检查外再回页两次，共三份诊断。
             self.assertEqual(len(diagnostics), 3)
             self.assertEqual(len(screenshots), 3)
             payload = json.loads(diagnostics[-1].read_text(encoding="utf-8"))
@@ -196,7 +197,10 @@ class SoftFailureSourceContractTests(unittest.TestCase):
         root = Path(browser_cdp.__file__).resolve().parent.parent
         main_source = (root / "desktop/src/main/login.ts").read_text(encoding="utf-8")
         vue_source = (root / "desktop/src/renderer/src/components/SelectionSettingsView.vue").read_text(encoding="utf-8")
-        self.assertIn("item?.cartFailureClass === 'CONTROL_FAILURE' && item.cartAttempted !== true", main_source)
+        # 新逻辑只有在明确控件失败、未发出加车且该候选已安全跳过时才释放预留。
+        self.assertIn("item?.cartFailureClass === 'CONTROL_FAILURE' &&", main_source)
+        self.assertIn("item.cartAttempted !== true", main_source)
+        self.assertIn("item.skipped === true", main_source)
         self.assertIn("reason: 'control failure'", main_source)
         self.assertIn("REGISTRY_RELEASE_CONTROL_FAILURE", vue_source)
         self.assertIn("finishRegistryReservation(token, 'UNKNOWN')", main_source)

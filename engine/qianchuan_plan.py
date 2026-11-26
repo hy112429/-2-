@@ -186,6 +186,18 @@ def _upload_log_summary(db: sqlite3.Connection, account_id: int, qianchuan_accou
     }
 
 
+def account_needs_review(db: sqlite3.Connection, qianchuan_account_id: int) -> bool:
+    """Only an indeterminate paid plan blocks new plan submissions for the advertiser."""
+    return db.execute("""SELECT 1 FROM qianchuan_plan_jobs
+        WHERE qianchuan_account_id=? AND status='needs_review' LIMIT 1""",
+        (qianchuan_account_id,)).fetchone() is not None
+
+
+def _untouched_legacy_plan(row: sqlite3.Row | None) -> bool:
+    return bool(row and row["status"] == "waiting_selection" and not row["submit_attempted"]
+                and not row["remote_plan_id"] and row["schedule_state"] in ("", "cancelled"))
+
+
 def _settings(db: sqlite3.Connection, qc_id: int) -> dict[str, Any]:
     if not db.execute("SELECT 1 FROM qianchuan_accounts WHERE id=?", (qc_id,)).fetchone():
         raise ValueError("千川账户不存在")
@@ -339,11 +351,11 @@ def save_schedule(db: sqlite3.Connection, queue_id: int, qc_id: int,
         db.execute("""UPDATE qianchuan_plan_jobs SET creation_source='manual',status='ready',
             advertiser_id=?,published_video_title=?,product_name=?,
             scheduled_at=?,schedule_state='scheduled',schedule_snapshot_json=?,daily_budget_yuan=?,
-            commission_rate=?,roi_target=?,reason='已保存定时；前置条件就绪后不早于设定时间提交',updated_at=? WHERE id=?""",
+            commission_rate=?,roi_target=?,reason='已保存定时；到设定时间后自动创建并提交千川计划',updated_at=? WHERE id=?""",
             (snapshot["advertiser_id"], snapshot["published_video_title"], context["productName"],
              due_text, context["confirmationJson"], snapshot["daily_budget_yuan"], snapshot["commission_rate"],
              snapshot["roi_target"], now_text(), job_id))
-        record_event(db, job_id, "PLAN_SCHEDULE_SAVED", "schedule", "ready", "已确认千川定时提交",
+        record_event(db, job_id, "PLAN_SCHEDULE_SAVED", "schedule", "ready", "已确认到点自动创建并提交千川计划",
                      f"北京时间={due_text}; " + context["confirmationJson"])
         db.commit()
         return {"ok": True, "job": _row(db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone())}
@@ -371,6 +383,15 @@ def cancel_schedule(db: sqlite3.Connection, job_id: int) -> dict[str, Any]:
         raise
 
 
+MATERIAL_WAIT_PREFIX = "千川页面尚未允许提交，等待新增可用素材。"
+
+def material_wait_reason(row: sqlite3.Row, ids: list[str]) -> str:
+    reason = str(row["reason"] or "")
+    if reason.startswith(MATERIAL_WAIT_PREFIX) and not set(ids).difference(json.loads(row["material_ids_json"])):
+        return reason
+    return ""
+
+
 def schedule_preflight(db: sqlite3.Connection, job_id: int) -> dict[str, Any]:
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
@@ -383,21 +404,22 @@ def schedule_preflight(db: sqlite3.Connection, job_id: int) -> dict[str, Any]:
         return {"ok": True, "ready": False, "reason": reason}
     snapshot = json.loads(row["schedule_snapshot_json"])
     if datetime.fromisoformat(row["scheduled_at"]) > datetime.now(SCHEDULE_TZ):
-        reason = "素材可提前准备；尚未到设定的千川提交时间"
+        reason = "素材可提前准备；尚未到设定时间，届时自动创建并提交计划"
     elif snapshot["video_source"] != "my_video":
         account, qc_id, product = int(row["account_id"]), int(row["qianchuan_account_id"]), str(row["product_id"])
         if duplicate_material_ids(db, account, qc_id, product):
             reason = "远端素材 ID 存在重复，请先核查素材归属"
-        elif not uploads_settled(db, account, qc_id, product, int(row["publish_queue_id"])):
-            reason = "已到定时时间，等待素材上传或发布后素材处理完成"
-        elif not usable_material_ids(db, account, qc_id, product):
-            reason = "已到定时时间，等待该商品的可用已上传素材"
+        else:
+            ids = usable_material_ids(db, account, qc_id, product)
+            reason = material_wait_reason(row, ids)
+            if not reason and not ids:
+                reason = "已到定时时间，等待该商品的可用已上传素材"
     return {"ok": True, "ready": not reason, "reason": reason}
 
 
 def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
                     qianchuan_account_id: int = 0) -> dict[str, Any]:
-    """列出已发布且绑定目标千川账户的商品，并说明是否可在计划工作区手动建计划。"""
+    """列出已发布且绑定目标千川账户的商品，并说明是否可手动建计划或设定到点自动创建。"""
     has_products = db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baiying_products'"
     ).fetchone() is not None
@@ -431,6 +453,7 @@ def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
         ORDER BY p.id DESC LIMIT 500"""
     rows = db.execute(query, params).fetchall()
     result: list[dict[str, Any]] = []
+    review_by_account: dict[int, bool] = {}
     for row in rows:
         account = int(row["account_id"])
         qc_id = int(row["qianchuan_account_id"])
@@ -441,21 +464,22 @@ def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
         ids = usable_material_ids(db, account, qc_id, product_id)
         duplicate_ids = (duplicate_material_ids(db, account, qc_id, product_id)
                          if source != "my_video" else [])
-        settled = (uploads_settled(db, account, qc_id, product_id, queue_id)
-                   if source != "my_video" else True)
         try:
             rate = float(row["commission_rate"])
         except (TypeError, ValueError):
             rate = 0
         roi = round(100 / rate, 2) if 0 < rate <= 100 else 0
-        existing = db.execute("""SELECT id,status,submit_attempted,schedule_state,scheduled_at FROM qianchuan_plan_jobs
+        existing = db.execute("""SELECT id,status,submit_attempted,remote_plan_id,schedule_state,scheduled_at,
+            reason,material_ids_json FROM qianchuan_plan_jobs
             WHERE account_id=? AND qianchuan_account_id=? AND product_id=?""",
             (account, qc_id, product_id)).fetchone()
+        if qc_id not in review_by_account:
+            review_by_account[qc_id] = account_needs_review(db, qc_id)
         reason = ""
         if not re.fullmatch(r"\d{8,20}", advertiser):
             reason = "所选千川档案的广告主 ID 未填写或格式无效（需 8–20 位数字）；请核对账号管理中的千川账户档案并刷新。"
-        elif not settled:
-            reason = "素材上传或发布后素材处理尚未完成，暂不可建计划"
+        elif review_by_account[qc_id]:
+            reason = "同一千川账户存在计划提交结果待核查，请先核对远端结果"
         elif duplicate_ids:
             reason = "远端素材 ID 重复，暂不可建计划：" + ",".join(duplicate_ids[:5])
         elif source == "my_video" and not str(row["title"] or "").strip():
@@ -466,7 +490,15 @@ def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
             reason = "该账号该商品佣金率缺失或无效，暂不能计算 ROI"
         elif int(row["daily_budget_yuan"] or 0) < 50:
             reason = "请先在本页设置至少 50 元的计划日预算"
-        elif existing:
+        if not reason and existing and source != "my_video":
+            reason = material_wait_reason(existing, ids)
+        preflight_ready = not reason
+        existing_runnable = bool(preflight_ready and existing and
+            str(existing["status"] or "") == "ready" and
+            not int(existing["submit_attempted"] or 0) and
+            not str(existing["remote_plan_id"] or "") and
+            str(existing["schedule_state"] or "") in {"", "cancelled"})
+        if existing and not reason and not _untouched_legacy_plan(existing):
             reason = f"已有计划任务 #{int(existing['id'])}（{existing['status']}），请在计划列表继续处理"
         result.append({
             "publishQueueId": queue_id, "accountId": account,
@@ -478,10 +510,16 @@ def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
             "videoSource": source, "materialCount": len(ids), "remoteMaterialIds": ids,
             "existingPlanId": int(existing["id"]) if existing else 0,
             "existingPlanStatus": str(existing["status"]) if existing else "",
+            "existingPlanRunnable": existing_runnable,
+            "planReviewRequired": review_by_account[qc_id],
             "scheduleState": str(existing["schedule_state"]) if existing else "",
             "scheduledAt": str(existing["scheduled_at"]) if existing else "",
-            "canSchedule": (queue_id not in {38, 39, 42} and not existing and
-                            bool(re.fullmatch(r"\d{8,20}", advertiser)) and roi > 0 and
+            "canSchedule": (queue_id not in {38, 39, 42} and
+                            (not existing or (str(existing["status"] or "") in {"ready", "blocked"}
+                                               and not int(existing["submit_attempted"] or 0)
+                                               and not str(existing["remote_plan_id"] or "")
+                                               and str(existing["schedule_state"] or "") not in {"scheduled", "confirm_required"}))
+                            and bool(re.fullmatch(r"\d{8,20}", advertiser)) and roi > 0 and
                             int(row["daily_budget_yuan"] or 0) >= 50),
             "canCreate": not reason, "reason": reason,
         })
@@ -519,8 +557,6 @@ def create_manual_plan(db: sqlite3.Connection, publish_queue_id: int,
         raise ValueError("请先在千川计划工作区设置日预算，至少 50 元")
     if not re.fullmatch(r"\d{8,20}", advertiser):
         raise ValueError("目标千川档案的广告主 ID 未填写或格式无效（需 8–20 位数字）；请核对账号管理中的千川账户档案")
-    if source != "my_video" and not uploads_settled(db, account_id, qc_id, product_id, publish_queue_id):
-        raise ValueError("该商品的素材上传或发布后处理尚未完成")
     duplicate_ids = (duplicate_material_ids(db, account_id, qc_id, product_id)
                      if source != "my_video" else [])
     if duplicate_ids:
@@ -537,9 +573,26 @@ def create_manual_plan(db: sqlite3.Connection, publish_queue_id: int,
     if not 0 < commission_rate <= 100:
         raise ValueError("该账号该商品佣金率缺失或无效，请先同步百应商品数据")
     roi_target = round(100 / commission_rate, 2)
-    existing = db.execute("""SELECT id,status,submit_attempted FROM qianchuan_plan_jobs
+    if account_needs_review(db, qc_id):
+        raise ValueError("同一千川账户存在计划提交结果待核查，请先核对远端结果")
+    existing = db.execute("""SELECT id,status,submit_attempted,remote_plan_id,schedule_state FROM qianchuan_plan_jobs
         WHERE account_id=? AND qianchuan_account_id=? AND product_id=?""",
         (account_id, qc_id, product_id)).fetchone()
+    if _untouched_legacy_plan(existing):
+        with db:
+            job_id = int(existing["id"])
+            updated = db.execute("""UPDATE qianchuan_plan_jobs SET status='ready',creation_source='manual',
+                publish_queue_id=?,advertiser_id=?,product_name=?,published_video_title=?,daily_budget_yuan=?,
+                commission_rate=?,roi_target=?,material_ids_json=?,reason='',updated_at=?
+                WHERE id=? AND status='waiting_selection' AND submit_attempted=0 AND remote_plan_id=''
+                AND schedule_state IN ('','cancelled')""",
+                (publish_queue_id, advertiser, row["product_name"], row["title"], int(settings["daily_budget_yuan"]),
+                 commission_rate, roi_target, json.dumps(material_ids), now_text(), job_id))
+            if updated.rowcount != 1:
+                raise ValueError("历史草稿状态已改变，请刷新后继续")
+            record_event(db, job_id, "PLAN_DRAFT_RESUMED", "draft", "ready",
+                         "已接续旧待办草稿，尚未触发千川提交")
+        return {"ok": True, "job": _row(db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone())}
     if existing:
         raise ValueError(f"该商品已有计划任务 #{int(existing['id'])}（{existing['status']}），请在计划列表继续处理")
     name = f"{date.today().isoformat()}_商品全域投放_{product_id}"[:50]
@@ -599,22 +652,6 @@ def duplicate_material_ids(db: sqlite3.Connection, account_id: int, qc_id: int,
         GROUP BY remote_material_id HAVING COUNT(*)>1""",
         [qc_id, *material_ids]).fetchall()
     return sorted(str(row["remote_material_id"]) for row in duplicates)
-
-
-def uploads_settled(db: sqlite3.Connection, account_id: int, qc_id: int,
-                    product_id: str, queue_id: int) -> bool:
-    pending = db.execute("""SELECT 1 FROM qianchuan_upload_jobs
-        WHERE account_id=? AND qianchuan_account_id=? AND product_id=?
-        AND status IN ('queued','uploading','needs_review') LIMIT 1""",
-        (account_id, qc_id, product_id)).fetchone()
-    if pending:
-        return False
-    exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='post_publish_material_runs'").fetchone()
-    if exists:
-        run = db.execute("SELECT status FROM post_publish_material_runs WHERE publish_queue_id=?", (queue_id,)).fetchone()
-        if run and run["status"] not in ("completed", "candidate_exhausted"):
-            return False
-    return True
 
 
 def supplement_due_at(plan_updated_at: str, upload_completed_at: str) -> str:
@@ -749,6 +786,41 @@ def finish_supplement(db: sqlite3.Connection, supplement_id: int, status: str,
         "SELECT * FROM qianchuan_plan_supplements WHERE id=?", (supplement_id,)).fetchone())}
 
 
+def automatic_material_jobs(db: sqlite3.Connection) -> dict[str, Any]:
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='post_publish_material_runs'").fetchone():
+        return {"ok": True, "rows": []}
+    rows = db.execute("""SELECT j.id,j.account_id,j.qianchuan_account_id,j.product_id,q.qc_id advertiser_id,
+        p.id plan_id,p.status plan_status,p.reason,p.material_ids_json
+        FROM qianchuan_upload_jobs j
+        JOIN accounts a ON a.id=j.account_id AND a.status='active'
+        JOIN account_qianchuan aq ON aq.account_row_id=j.account_id AND aq.qianchuan_row_id=j.qianchuan_account_id
+        JOIN qianchuan_accounts q ON q.id=aq.qianchuan_row_id
+        JOIN qianchuan_plan_settings s ON s.qianchuan_account_id=q.id
+        LEFT JOIN qianchuan_plan_jobs p ON p.account_id=j.account_id
+          AND p.qianchuan_account_id=q.id AND p.product_id=j.product_id
+        WHERE j.status='queued' AND j.scheduled_date<=?
+        AND (j.next_retry_at IS NULL OR j.next_retry_at<=?)
+        AND s.enabled=1 AND s.video_source IN ('uploaded','both') AND s.daily_budget_yuan>=50
+        AND (p.id IS NULL OR p.schedule_state IN ('','cancelled','completed'))
+        AND EXISTS (SELECT 1 FROM post_publish_material_settings WHERE id=1 AND enabled=1)
+        AND EXISTS (SELECT 1 FROM post_publish_material_runs r JOIN publish_queue pq ON pq.id=r.publish_queue_id
+            WHERE r.account_id=j.account_id AND r.product_id=j.product_id AND pq.platform_status='published'
+            AND ((s.activated_at<>'' AND pq.published_at>s.activated_at)
+                OR (p.status='published' AND p.remote_plan_id<>'')))
+        ORDER BY j.account_id,j.id""", (date.today().isoformat(), now_text())).fetchall()
+    result: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        qc_id, account = int(row["qianchuan_account_id"]), int(row["account_id"])
+        if qc_id in result:
+            continue
+        if row["plan_status"] == "ready" and row["plan_id"]:
+            ids = usable_material_ids(db, account, qc_id, str(row["product_id"]))
+            if ids and not material_wait_reason(row, ids):
+                continue
+        result[qc_id] = dict(row)
+    return {"ok": True, "rows": list(result.values())}
+
+
 def sync(db: sqlite3.Connection) -> dict[str, Any]:
     """仅为已发布作品、已配置预算且有可识别素材的商品生成一个任务。"""
     has_baiying_products = db.execute(
@@ -791,12 +863,7 @@ def sync(db: sqlite3.Connection) -> dict[str, Any]:
                     (now_text(), account_id, qc_id, product_id))
             continue
         ids = usable_material_ids(db, account_id, qc_id, product_id)
-        if row["video_source"] == "uploaded" and not ids:
-            continue
-        if row["video_source"] == "both" and not ids:
-            continue
-        if row["video_source"] in ("uploaded", "both") and not uploads_settled(
-                db, account_id, qc_id, product_id, int(row["publish_queue_id"])):
+        if row["video_source"] in ("uploaded", "both") and not ids:
             continue
         if row["video_source"] == "my_video" and not str(row["title"] or "").strip():
             continue
@@ -848,6 +915,13 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
         row = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone()
         if not row or row["status"] != "ready":
             raise ValueError("计划任务不存在或已执行；不会重复发布")
+        if row["submit_attempted"] or row["remote_plan_id"]:
+            raise ValueError("该计划已有提交记录，不能再次提交")
+        if account_needs_review(db, int(row["qianchuan_account_id"])):
+            raise ValueError("同一千川账户存在计划提交结果待核查，请先核对远端结果")
+        if db.execute("SELECT 1 FROM qianchuan_plan_jobs WHERE qianchuan_account_id=? AND status='submitting' LIMIT 1",
+                      (row["qianchuan_account_id"],)).fetchone():
+            raise ValueError("同一千川账户已有计划正在提交")
         if expected_scheduled_at and (row["schedule_state"] != "scheduled" or row["scheduled_at"] != expected_scheduled_at):
             raise ValueError("定时已取消或改期，本次调度停止")
         if row["schedule_state"] not in {"", "cancelled"}:
@@ -883,9 +957,16 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
             raise ValueError("该账号商品佣金率已失效，请先同步计划任务")
         if current_rate != float(row["commission_rate"]) or round(100 / current_rate, 2) != float(row["roi_target"]):
             raise ValueError("商品佣金率已变化，请先同步计划任务和保本 ROI")
-        published = db.execute("SELECT platform_status FROM publish_queue WHERE id=?", (row["publish_queue_id"],)).fetchone()
+        published = db.execute("""SELECT platform_status FROM publish_queue
+            WHERE id=? AND account_id=? AND product_id=?""",
+            (row["publish_queue_id"], row["account_id"], row["product_id"])).fetchone()
         if not published or published["platform_status"] != "published":
-            raise ValueError("抖音作品未确认发布")
+            raise ValueError("抖音作品未确认发布或商品已变化")
+        binding = db.execute("""SELECT 1 FROM account_qianchuan aq JOIN qianchuan_accounts q
+            ON q.id=aq.qianchuan_row_id WHERE aq.account_row_id=? AND q.id=? AND q.qc_id=?""",
+            (row["account_id"], row["qianchuan_account_id"], row["advertiser_id"])).fetchone()
+        if not binding:
+            raise ValueError("抖音账号与千川广告主绑定已变化，未开始提交")
         account = db.execute("SELECT status FROM accounts WHERE id=?", (row["account_id"],)).fetchone()
         if not account or account["status"] != "active":
             raise ValueError("抖音账号已停用")
@@ -898,10 +979,10 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
             raise ValueError("抖音作品标题缺失，无法在计划页选择我的视频")
         if settings["video_source"] in ("uploaded", "both") and not ids:
             raise ValueError("已上传素材尚未就绪")
-        if settings["video_source"] in ("uploaded", "both") and not uploads_settled(
-                db, int(row["account_id"]), int(row["qianchuan_account_id"]),
-                str(row["product_id"]), int(row["publish_queue_id"])):
-            raise ValueError("该商品上传或自动补位仍在进行")
+        if settings["video_source"] != "my_video":
+            waiting_reason = material_wait_reason(row, ids)
+            if waiting_reason:
+                raise ValueError(waiting_reason)
         db.execute("UPDATE qianchuan_plan_jobs SET status='submitting',daily_budget_yuan=?,material_ids_json=?,reason='',updated_at=? WHERE id=?",
                    (current_budget, json.dumps(ids), now_text(), job_id))
         record_event(db, job_id, "PLAN_SUBMIT_STARTED", "submit", "submitting",
@@ -939,6 +1020,21 @@ def defer(db: sqlite3.Connection, job_id: int, reason: str) -> dict[str, Any]:
 def finish(db: sqlite3.Connection, job_id: int, status: str, submitted: bool,
            remote_id: str = "", reason: str = "", screenshot: str = "",
            selected_material_ids: list[str] | None = None) -> dict[str, Any]:
+    if status == "waiting_materials":
+        if submitted or remote_id:
+            raise ValueError("有提交记录的计划不能退回等待素材")
+        message = (MATERIAL_WAIT_PREFIX + reason)[:2000]
+        with db:
+            updated = db.execute("""UPDATE qianchuan_plan_jobs SET status='ready',reason=?,
+                screenshot_path=?,updated_at=? WHERE id=? AND status='submitting'
+                AND submit_attempted=0 AND remote_plan_id=''""",
+                (message, screenshot, now_text(), job_id))
+            if updated.rowcount != 1:
+                raise ValueError("计划任务状态已改变，禁止覆盖")
+            record_event(db, job_id, "PLAN_WAITING_MATERIALS", "pre_submit", "ready",
+                         "计划未提交，等新素材可用后再检查千川页面", message, screenshot_path=screenshot)
+        return {"ok": True, "job": _row(db.execute(
+            "SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone())}
     if status not in {"published", "needs_review", "blocked"}:
         raise ValueError("计划终态无效")
     if status == "published" and not re.fullmatch(r"\d{8,20}", remote_id):
@@ -1048,7 +1144,7 @@ def plan_log_details(db: sqlite3.Connection, job_id: int) -> dict[str, Any]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, default=Path(DEFAULT_DB_PATH))
-    parser.add_argument("command", choices=["settings", "set-settings", "sync", "candidates", "create-manual", "jobs", "logs", "claim", "finish", "defer", "recover", "retry-blocked", "resolve-present", "resolve-absent", "sync-supplements", "supplement-jobs", "claim-supplement", "finish-supplement", "schedule-context", "save-schedule", "cancel-schedule", "sync-schedules", "schedule-preflight", "pause-schedule"])
+    parser.add_argument("command", choices=["settings", "set-settings", "sync", "candidates", "create-manual", "jobs", "logs", "claim", "finish", "defer", "recover", "retry-blocked", "resolve-present", "resolve-absent", "sync-supplements", "supplement-jobs", "claim-supplement", "finish-supplement", "schedule-context", "save-schedule", "cancel-schedule", "sync-schedules", "schedule-preflight", "material-preflight", "automatic-material-jobs", "pause-schedule"])
     parser.add_argument("--scheduled-at", default="")
     parser.add_argument("--confirmation-json", default="{}")
     parser.add_argument("--expected-scheduled-at", default="")
@@ -1089,6 +1185,8 @@ def main() -> int:
                     bool(args.smart_coupon), bool(args.aigc_enabled))}
             elif args.command == "sync":
                 result = sync(db)
+            elif args.command == "automatic-material-jobs":
+                result = automatic_material_jobs(db)
             elif args.command == "sync-schedules":
                 with db:
                     result = sync_schedules(db)
@@ -1102,6 +1200,16 @@ def main() -> int:
             elif args.command == "schedule-preflight":
                 with db:
                     result = schedule_preflight(db, args.id)
+            elif args.command == "material-preflight":
+                row = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (args.id,)).fetchone()
+                reason = ""
+                if row and _settings(db, int(row["qianchuan_account_id"]))["video_source"] != "my_video":
+                    ids = usable_material_ids(db, int(row["account_id"]),
+                                              int(row["qianchuan_account_id"]), str(row["product_id"]))
+                    reason = material_wait_reason(row, ids)
+                    if not reason and not ids:
+                        reason = "等待该商品的可用已上传素材"
+                result = {"ok": True, "ready": not reason, "reason": reason}
             elif args.command == "pause-schedule":
                 db.commit()
                 db.execute("BEGIN IMMEDIATE")

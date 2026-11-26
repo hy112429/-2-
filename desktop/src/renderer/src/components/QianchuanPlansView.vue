@@ -190,7 +190,7 @@ async function saveSchedule(): Promise<void> {
     checked(await window.api.qianchuan.savePlanSchedule({ publishQueueId: dialog.snapshot.publish_queue_id,
       qianchuanAccountId: dialog.snapshot.qianchuan_account_id, scheduledAt, confirmationJson: dialog.confirmationJson }))
     scheduleDialog.value = null
-    message.value = '定时已保存：提前准备素材，到时且前置条件就绪后自动提交一次。'
+    message.value = '定时已保存：提前准备素材，到设定时间且前置条件就绪后自动创建并提交一次。'
     await refreshPlanData(false)
   } catch (error) { scheduleError.value = error instanceof Error ? error.message : String(error) }
   finally { busy.value = false }
@@ -459,13 +459,13 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
               <span><strong>{{ candidate.productName || `商品 ${candidate.productId}` }}</strong><small>{{ selectedAccountName }} · 千川广告主 {{ candidate.advertiserId }} · 商品 ID {{ candidate.productId }} · {{ candidate.videoSource === 'my_video' ? '计划页核对我的视频' : `${candidate.materialCount} 条可用已上传视频` }}</small><small v-if="candidate.remoteMaterialIds.length && candidate.videoSource !== 'my_video'">素材 ID：{{ candidate.remoteMaterialIds.join('、') }}</small><small v-if="candidate.canCreate">日预算 {{ candidate.dailyBudgetYuan }} 元 · 佣金率 {{ candidate.commissionRate }}% · 保本 ROI {{ Number(candidate.roiTarget).toFixed(2) }}</small><small v-else class="reason">{{ candidate.reason }}</small></span>
             </div>
             <div class="row-actions">
-              <button v-if="candidate.canSchedule" class="btn primary" :disabled="busy" @click="openSchedule(candidate.publishQueueId, candidate.qianchuanAccountId)">定时发布</button>
-              <span v-if="candidate.scheduleState === 'scheduled'" class="schedule-tag">已设定时，请在计划列表查看</span>
+              <button v-if="candidate.canSchedule" class="btn primary" :disabled="busy" @click="openSchedule(candidate.publishQueueId, candidate.qianchuanAccountId)">设定时间并自动创建</button>
+              <span v-if="candidate.scheduleState === 'scheduled'" class="schedule-tag">已设定自动创建时间，请在计划列表查看</span>
               <button class="btn" :disabled="busy || !candidate.canCreate" @click="createPlan(candidate)">{{ candidate.canCreate ? '生成待发布计划' : '暂不可创建' }}</button>
             </div>
           </article>
         </div>
-        <p class="hint">“生成待发布计划”仅保存手动草稿。“定时发布”确认后会提前准备素材，到设定时间且前置条件就绪时自动提交；软件需保持运行，错过时间会在下次启动且条件就绪后续做。</p>
+        <p class="hint">“生成待发布计划”仅保存手动草稿。“设定时间并自动创建”确认后会提前准备素材，到设定时间且前置条件就绪时自动创建并提交；软件需保持运行，错过时间会在下次启动且条件就绪后续做。</p>
       </section>
 
       <section class="card">
@@ -498,7 +498,7 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
     </template>
     <div v-if="scheduleDialog" class="schedule-mask" @click.self="!busy && (scheduleDialog = null)" @keydown.esc="!busy && (scheduleDialog = null)">
       <section class="schedule-dialog" role="dialog" aria-modal="true" aria-labelledby="schedule-title" tabindex="-1">
-        <h2 id="schedule-title">确认千川定时发布</h2>
+        <h2 id="schedule-title">确认千川到点自动创建计划</h2>
         <strong>{{ scheduleDialog.productName || scheduleDialog.snapshot.product_id }}</strong>
         <dl>
           <dt>商品 ID</dt><dd>{{ scheduleDialog.snapshot.product_id }}</dd>
@@ -507,8 +507,8 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
           <dt>日预算</dt><dd>{{ scheduleDialog.snapshot.daily_budget_yuan }} 元</dd>
           <dt>佣金率 / 保本 ROI</dt><dd>{{ scheduleDialog.snapshot.commission_rate }}% / {{ Number(scheduleDialog.snapshot.roi_target).toFixed(2) }}</dd>
         </dl>
-        <label class="schedule-time">提交时间（北京时间 UTC+8）<input v-model="scheduleTime" type="datetime-local" :min="scheduleMinimum" :disabled="busy" /></label>
-        <p class="hint">控成本投放。确认即授权到时自动提交上述商品的付费计划。素材会提前准备；软件关闭或条件未就绪时保留任务，恢复后续做。预算或 ROI 等设置变化时暂停并要求重新确认。</p>
+        <label class="schedule-time">自动创建时间（北京时间 UTC+8）<input v-model="scheduleTime" type="datetime-local" :min="scheduleMinimum" :disabled="busy" /></label>
+        <p class="hint">控成本投放。确认即授权到设定时间自动创建并提交上述商品的付费计划。素材会提前准备；软件关闭或条件未就绪时保留任务，恢复后续做。预算或 ROI 等设置变化时暂停并要求重新确认。</p>
         <p v-if="scheduleError" class="reason" role="alert">{{ scheduleError }}</p>
         <div class="row-actions"><button class="btn" :disabled="busy" @click="scheduleDialog = null">返回</button><button class="btn primary" :disabled="busy" @click="saveSchedule">{{ busy ? '保存中…' : '确认并保存定时' }}</button></div>
       </section>

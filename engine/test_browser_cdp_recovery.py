@@ -250,7 +250,7 @@ class FakePage:
 
 
 class FakeResponse:
-    url = "https://buyin.jinritemai.com/material_list"
+    url = "https://buyin.jinritemai.com/pc/selection/common/material_list"
 
     def __init__(self, payload, request_body=None, request=None, status=200, headers=None):
         self.payload = payload
@@ -265,7 +265,7 @@ class FakeResponse:
 
 
 class FakeMaterialRequest:
-    url = "https://buyin.jinritemai.com/material_list"
+    url = "https://buyin.jinritemai.com/pc/selection/common/material_list"
 
     def __init__(self, category_id=None):
         self.post_data_json = (
@@ -374,7 +374,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
     def test_unreadable_optional_priority_source_is_skipped_and_next_source_continues(self):
         page = MagicMock()
 
-        def read_source(_page, source_key):
+        def read_source(_page, source_key, *args, **kwargs):
             if source_key == "allianceRank":
                 raise RecoverablePrioritySourceReadError("榜单没有可识别的商品列表")
             return {"123456789"}, [{"product_id": "123456789"}], {}
@@ -624,6 +624,57 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         create.click.assert_called_once_with(timeout=5_000)
         direct.assert_called_once_with(context, new_home_page)
         old_post_page.bring_to_front.assert_not_called()
+
+    def test_baiying_parallel_library_tab_allows_only_exact_upload_transition(self):
+        library_url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL
+        upload_url = "https://creator.douyin.com/creator-micro/content/upload"
+        cases = (
+            ("official pair", [library_url], True),
+            ("unexpected host", ["https://example.invalid/dashboard/merch-picking-library"], False),
+            ("unexpected path", ["https://buyin.jinritemai.com/dashboard/other"], False),
+            ("unconfirmed new tab", ["about:blank"], False),
+            ("second creator candidate", [upload_url], False),
+            ("additional unknown tab", [library_url, "about:blank"], False),
+        )
+        for name, companion_urls, allowed in cases:
+            with self.subTest(name=name):
+                cart_page, old_post_page, old_blank, upload_page = (MagicMock() for _ in range(4))
+                cart_page.url = browser_cdp.BAIYING_SELECTION_CART_URL
+                old_post_page.url = browser_cdp.DOUYIN_CREATOR_UPLOAD_URL
+                old_blank.url = "about:blank"
+                upload_page.url = upload_url
+                cart_page.get_by_text.return_value.count.return_value = 0
+                companions = [MagicMock(url=url) for url in companion_urls]
+                for page in [cart_page, old_post_page, old_blank, upload_page, *companions]:
+                    page.is_closed.return_value = False
+
+                context = MagicMock()
+                context.pages = [cart_page, old_post_page, old_blank]
+                create = MagicMock()
+                create.click.side_effect = lambda **_: context.pages.extend([upload_page, *companions])
+                upload_page.goto.side_effect = lambda url, **_: setattr(upload_page, "url", url)
+                with (
+                    patch.object(browser_cdp, "_visible_baiying_copy_dialog", return_value=MagicMock()),
+                    patch.object(browser_cdp, "_baiying_dialog_creator_actions", return_value=[create]),
+                    patch.object(browser_cdp.time, "monotonic", side_effect=[0, 1, 2, 3, 33, 34, 35]),
+                ):
+                    if allowed:
+                        self.assertIs(browser_cdp._open_creator_from_baiying(context, cart_page), upload_page)
+                        upload_page.goto.assert_called_once_with(
+                            browser_cdp.DOUYIN_CREATOR_UPLOAD_URL, wait_until="commit", timeout=45_000
+                        )
+                        upload_page.bring_to_front.assert_called_once_with()
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "未确认本次投稿页"):
+                            browser_cdp._open_creator_from_baiying(context, cart_page)
+                        upload_page.goto.assert_not_called()
+                create.click.assert_called_once_with(timeout=5_000)
+                old_post_page.bring_to_front.assert_not_called()
+                old_blank.bring_to_front.assert_not_called()
+                upload_page.locator.assert_not_called()
+                for page in companions:
+                    page.goto.assert_not_called()
+                    page.bring_to_front.assert_not_called()
 
     def test_copied_buyin_product_link_must_match_product_id_and_trusted_host(self):
         product_id = "3836151927951982908"
@@ -962,7 +1013,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             for callback in list(page.listeners.get(event, [])):
                 callback(value)
 
-        def apply_and_dispatch(_page, _settings):
+        def apply_and_dispatch(_page, _settings, **_kwargs):
             emit("request", older_request)
             emit("request", newer_request)
             emit("response", FakeResponse(newer_payload, request=newer_request))
@@ -1136,7 +1187,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             "level1": ["root"], "level2": ["second"], "level3": ["leaf"]
         }}
 
-        def emit_network_error(_page, _settings):
+        def emit_network_error(_page, _settings, **_kwargs):
             intermediate = FakeResponse(
                 {"data": {"summary_promotions": [{
                     "product_id": "must-not-be-consumed",
@@ -1181,7 +1232,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             clock[0] += 2.0
             return clock[0]
 
-        def apply_and_emit(page, _settings):
+        def apply_and_emit(page, _settings, **_kwargs):
             response = FakeResponse(stale, {"filters": [{"key": "MendelCid", "value": {"value": ["other"]}}]})
             for callback in page.listeners.get("response", []):
                 callback(response)
@@ -1246,7 +1297,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             clock[0] += 2.0
             return clock[0]
 
-        def apply_after_keyword_sync(target_page, _settings):
+        def apply_after_keyword_sync(target_page, _settings, **_kwargs):
             self.assertEqual(target_page.search_input.value, "")
             return []
 
@@ -1413,11 +1464,13 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             {"cardIndex": 0, "productId": "product-a", "title": "商品A", "sourceKey": "allianceRank"},
             {"cardIndex": 1, "productId": "product-b", "title": "商品B", "sourceKey": "allianceRank"},
         ]
-        with patch.object(browser_cdp, "_candidate_needs_detail_enrichment", return_value=False), \
+        with patch.object(browser_cdp, "_capture_candidate_detail", return_value=({"synthetic": True}, "")) as detail, \
+                patch.object(browser_cdp, "_apply_detail_metrics"), \
                 patch.object(browser_cdp, "_evaluate_candidate_thresholds", return_value=[]), \
                 patch.object(browser_cdp, "_candidate_quality_scores"), \
                 patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")), \
-                patch.object(browser_cdp, "_locate_candidate_card", side_effect=CandidateCartSkip("product-a", "商品已不可加车")), \
+                patch.object(browser_cdp, "_locate_candidate_card",
+                             side_effect=CandidateCartSkip("product-a", "商品已不可加车")) as locate_card, \
                 patch.object(browser_cdp, "execute_selected_candidates", return_value=[{
                     "productId": "product-b", "cartAdded": True
                 }]) as refill:
@@ -1426,8 +1479,15 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 analyze_before_cart=True, max_selected_products=1,
             )
 
+        detail.assert_called_once()
+        self.assertEqual(detail.call_args.args[2]["productId"], "product-a")
+        locate_card.assert_called_once()
+        self.assertEqual(locate_card.call_args.args[1]["productId"], "product-a")
         self.assertTrue(result[0]["skipped"])
+        self.assertFalse(result[0]["cartAttempted"])
         self.assertEqual(result[1]["productId"], "product-b")
+        self.assertTrue(result[1]["cartAdded"])
+        refill.assert_called_once()
         self.assertEqual(refill.call_args.args[3], [1])
         self.assertEqual(refill.call_args.kwargs["max_selected_products"], 1)
 
@@ -1436,8 +1496,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             {"cardIndex": 0, "productId": "product-a", "title": "商品A", "sourceKey": "allianceRank"},
             {"cardIndex": 1, "productId": "product-b", "title": "商品B", "sourceKey": "allianceRank"},
         ]
-        with patch.object(browser_cdp, "_candidate_needs_detail_enrichment", return_value=False), \
-                patch.object(browser_cdp, "_evaluate_candidate_thresholds", return_value=[]), \
+        with patch.object(browser_cdp, "_evaluate_candidate_thresholds", return_value=[]), \
                 patch.object(browser_cdp, "_candidate_quality_scores"), \
                 patch.object(browser_cdp, "_visible_baiying_prompt", return_value=(
                     "manual_verification", "请完成验证"
@@ -1457,8 +1516,10 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         ]
         card = MagicMock()
         card.inner_text.return_value = "商品A 加选品车"
-        card.locator.return_value.first.count.return_value = 1
-        with patch.object(browser_cdp, "_candidate_needs_detail_enrichment", return_value=False), \
+        add_button = card.locator.return_value.first
+        add_button.count.return_value = 1
+        with patch.object(browser_cdp, "_capture_candidate_detail", return_value=({"synthetic": True}, "")) as detail, \
+                patch.object(browser_cdp, "_apply_detail_metrics"), \
                 patch.object(browser_cdp, "_evaluate_candidate_thresholds", return_value=[]), \
                 patch.object(browser_cdp, "_candidate_quality_scores"), \
                 patch.object(browser_cdp, "_is_alliance_direct_cart_row", return_value=False), \
@@ -1474,9 +1535,20 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 analyze_before_cart=True, max_selected_products=1,
             )
 
+        detail.assert_called_once()
+        self.assertEqual(detail.call_args.args[2]["productId"], "product-a")
+        add_button.click.assert_called_once()
+        self.assertEqual(result[0]["productId"], "product-a")
+        self.assertTrue(result[0]["cartAttempted"])
         self.assertTrue(result[0]["confirmedCartRejection"])
+        self.assertTrue(result[0]["skipped"])
         self.assertFalse(result[0]["cartAdded"])
+        self.assertIn("无库存", result[0]["cartStatus"])
+        refill.assert_called_once()
         self.assertEqual(refill.call_args.args[3], [1])
+        self.assertEqual(refill.call_args.kwargs["max_selected_products"], 1)
+        self.assertEqual(result[1]["productId"], "product-b")
+        self.assertTrue(result[1]["cartAdded"])
 
     def test_invoice_prompt_clicks_add_cart_once_and_keeps_eligibility_warning(self):
         page = FakePage({})
@@ -2860,7 +2932,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             "product_id": "final-product", "base_model": {"product_info": {"name": "最终列表商品"}}
         }]}}
 
-        def apply_and_emit(page, _settings):
+        def apply_and_emit(page, _settings, **_kwargs):
             for response in (FakeResponse(intermediate), FakeResponse(final)):
                 for callback in page.listeners.get("response", []):
                     callback(response)

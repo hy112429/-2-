@@ -19,6 +19,10 @@ interface WorkflowCandidate {
   productId: string
   productName: string
   canCreate: boolean
+  existingPlanId?: number
+  existingPlanStatus?: string
+  existingPlanRunnable?: boolean
+  planReviewRequired?: boolean
   reason?: string
   materialCount?: number
   dailyBudgetYuan?: number
@@ -127,10 +131,17 @@ async function runWorkflow(): Promise<void> {
   workflowMessage.value = ''
   workflowProgress.value = '正在核对已发布商品、千川账户和计划配置…'
   const createdQueueIds = new Set<number>()
-  const startedQianchuanBrowserIds = new Set<number>()
+  const resumablePlanIds = new Set<number>()
   const blocked: string[] = []
+  const blockedProducts = new Set<string>()
   const scheduledProducts = new Set<string>()
   let publishedCount = 0
+  const blockCandidate = (binding: WorkflowBinding, candidate: WorkflowCandidate, reason: string): void => {
+    const key = `${candidate.qianchuanAccountId}:${candidate.productId}`
+    if (blockedProducts.has(key)) return
+    blockedProducts.add(key)
+    blocked.push(`${binding.account_name} / ${candidate.productName || candidate.productId}：${reason}`)
+  }
   try {
     const targetResult = checked(await window.api.qianchuan.uploadTargets())
     const bindings = rows<WorkflowBinding>(targetResult)
@@ -162,16 +173,12 @@ async function runWorkflow(): Promise<void> {
       const candidates = rows<WorkflowCandidate>(candidateResult).filter(matchesProduct)
       const jobs = rows<WorkflowJob>(checked(await window.api.qianchuan.uploadJobs(binding.account_id)))
       for (const candidate of candidates) {
-        if (candidate.scheduleState) {
+        if (candidate.scheduleState && candidate.scheduleState !== 'cancelled') {
           scheduledProducts.add(`${candidate.qianchuanAccountId}:${candidate.productId}`)
           continue
         }
         const productJobs = jobs.filter((job) => job.productId === candidate.productId &&
           Number(job.qianchuanAccountId) === Number(binding.qianchuan_account_id))
-        if (productJobs.some((job) => job.status === 'needs_review')) {
-          blocked.push(`${binding.account_name} / ${candidate.productName || candidate.productId}：有待核查上传任务`)
-          continue
-        }
         const run = runs.find((item) => item.publishQueueId === candidate.publishQueueId)
         const hasActiveOrCompletedJob = productJobs.some((job) => ['queued', 'uploading', 'succeeded'].includes(job.status))
         if (!hasActiveOrCompletedJob && (!run || retryableDownloadStatuses.has(run.status))) {
@@ -180,12 +187,16 @@ async function runWorkflow(): Promise<void> {
       }
     }
 
-    // 下载编排是异步的；循环复用现有 Step17 上传锁，直到计划资格出现或发现需要人工核查。
     const deadline = Date.now() + 10 * 60 * 1000
-    let lastReadyCount = -1
+    const attemptedPlanIds = new Set<number>()
+    const attemptedUploadIds = new Set<number>()
+    const pausedUploadProducts = new Set<string>()
+    const materialWaits = new Map<number, string>()
     let pendingAtExit = 0
     while (Date.now() < deadline) {
       const readyCandidates: WorkflowCandidate[] = []
+      let nextUpload: { binding: WorkflowBinding; candidate: WorkflowCandidate; job: WorkflowJob } | undefined
+      resumablePlanIds.clear()
       let pending = 0
       const currentRuns = needsUploadedVideos
         ? rows<WorkflowRun>(checked(await window.api.qianchuan.postPublishRuns())) : []
@@ -197,73 +208,48 @@ async function runWorkflow(): Promise<void> {
         const jobs = usesUploadedVideo
           ? rows<WorkflowJob>(checked(await window.api.qianchuan.uploadJobs(binding.account_id))) : []
         for (const candidate of candidates) {
-          if (candidate.scheduleState) {
+          if (candidate.scheduleState && candidate.scheduleState !== 'cancelled') {
             scheduledProducts.add(`${candidate.qianchuanAccountId}:${candidate.productId}`)
             continue
           }
-          if (createdQueueIds.has(candidate.publishQueueId)) continue
-          const productJobs = jobs.filter((job) => job.productId === candidate.productId && Number(job.qianchuanAccountId) === qcId)
-          const reviewJob = usesUploadedVideo ? productJobs.find((job) => job.status === 'needs_review') : undefined
-          if (reviewJob) {
-            if (!blocked.some((item) => item.includes(candidate.productId))) {
-              blocked.push(`${binding.account_name} / ${candidate.productName || candidate.productId}：任务 #${reviewJob.id} 待核查`)
-            }
+          const alreadyPublished = candidate.existingPlanStatus === 'published'
+          if (!alreadyPublished && attemptedPlanIds.has(Number(candidate.existingPlanId))) continue
+          if (candidate.planReviewRequired) {
+            blockCandidate(binding, candidate, candidate.reason || '同一广告主有计划提交结果待核查')
             continue
           }
-          const dueJobs = productJobs.filter((job) => usesUploadedVideo && job.status === 'queued' &&
+          if (candidate.existingPlanRunnable && Number(candidate.existingPlanId) > 0) {
+            resumablePlanIds.add(Number(candidate.existingPlanId))
+            continue
+          }
+          if (candidate.canCreate) {
+            readyCandidates.push(candidate)
+            continue
+          }
+          const productJobs = jobs.filter((job) => job.productId === candidate.productId && Number(job.qianchuanAccountId) === qcId)
+          const productKey = `${candidate.qianchuanAccountId}:${candidate.productId}`
+          const dueJob = productJobs.find((job) => !pausedUploadProducts.has(productKey) &&
+            job.status === 'queued' && !attemptedUploadIds.has(job.id) &&
             (!job.scheduledDate || job.scheduledDate <= today()) &&
             (!job.nextRetryAt || job.nextRetryAt <= new Date().toLocaleString('sv-SE').replace(' ', 'T')))
-          if (dueJobs.length) {
-            pending += dueJobs.length
-            if (!startedQianchuanBrowserIds.has(qcId)) {
-              workflowProgress.value = `正在启动 ${binding.account_name} 的千川专属浏览器…`
-              const browser = await window.api.qianchuan.openLogin(qcId)
-              if (!browser.ok) {
-                throw new Error(`${binding.account_name} 千川浏览器启动失败：${browser.error ?? '浏览器未确认启动'}`)
-              }
-              startedQianchuanBrowserIds.add(qcId)
-            }
-            for (const job of dueJobs) {
-              workflowProgress.value = `正在计划页为 ${binding.account_name} 上传视频任务 #${job.id}…`
-              const result = await window.api.qianchuan.runUpload(job.id)
-              const uploadStatus = String(result.status ?? '')
-              const uploadError = String(result.error ?? '上传器未返回成功状态')
-              if (uploadStatus === 'needs_review' || result.manualActionRequired === true) {
-                const reason = `${binding.account_name} / ${candidate.productName || candidate.productId}：任务 #${job.id} 上传结果待人工核查：${uploadError}`
-                blocked.push(reason)
-                throw new Error(reason)
-              }
-              if (result.ok === false && !['deferred', 'retry_wait'].includes(uploadStatus)) {
-                const reason = `${binding.account_name} / ${candidate.productName || candidate.productId}：任务 #${job.id} 上传未启动：${uploadError}`
-                blocked.push(reason)
-                throw new Error(reason)
-              }
-            }
+          if (dueJob && !nextUpload) nextUpload = { binding, candidate, job: dueJob }
+          if (productJobs.some((job) => ['queued', 'uploading'].includes(job.status))) {
+            pending += 1
+            continue
           }
-          if (candidate.canCreate) readyCandidates.push(candidate)
-          else if (usesUploadedVideo && productJobs.some((job) => ['queued', 'uploading'].includes(job.status))) pending += 1
-          else {
-            const currentRun = currentRuns.find((item) => item.publishQueueId === candidate.publishQueueId)
-            const terminalDownload = usesUploadedVideo && currentRun &&
-              ['candidate_exhausted', 'skipped_no_video', 'failed_query', 'failed_download'].includes(currentRun.status)
-            if (terminalDownload) {
-              if (!blocked.some((item) => item.includes(candidate.productId))) {
-                blocked.push(`${binding.account_name} / ${candidate.productName || candidate.productId}：${currentRun.reason || '自动下载未得到可用素材'}`)
-              }
-            } else if (candidate.reason && !/素材上传|可用.*素材|处理尚未完成|待核查/.test(candidate.reason)) {
-              if (!blocked.some((item) => item.includes(candidate.productId))) {
-                blocked.push(`${binding.account_name} / ${candidate.productName || candidate.productId}：${candidate.reason}`)
-              }
-            } else if (usesUploadedVideo && !candidate.reason?.includes('待核查')) pending += 1
-          }
+          if (alreadyPublished) continue
+          const currentRun = currentRuns.find((item) => item.publishQueueId === candidate.publishQueueId)
+          const terminalDownload = usesUploadedVideo && currentRun &&
+            ['candidate_exhausted', 'skipped_no_video', 'failed_query', 'failed_download'].includes(currentRun.status)
+          if (terminalDownload) {
+            blockCandidate(binding, candidate, currentRun.reason || '自动下载未得到可用素材')
+          } else if (candidate.reason && !/等待新增可用素材|可用.*素材|待核查/.test(candidate.reason)) {
+            blockCandidate(binding, candidate, candidate.reason)
+          } else if (usesUploadedVideo && !candidate.reason?.includes('待核查')) pending += 1
         }
       }
-      const uniqueReady = [...new Map(readyCandidates.map((item) => [item.publishQueueId, item])).values()]
-      if (uniqueReady.length !== lastReadyCount) {
-        lastReadyCount = uniqueReady.length
-        workflowProgress.value = `已有 ${uniqueReady.length} 个商品具备建计划条件…`
-      }
-      for (const candidate of uniqueReady) {
+
+      for (const candidate of readyCandidates) {
         if (createdQueueIds.has(candidate.publishQueueId)) continue
         try {
           workflowProgress.value = `正在为 ${candidate.productName || candidate.productId} 创建本机待发布计划…`
@@ -271,56 +257,95 @@ async function runWorkflow(): Promise<void> {
             publishQueueId: candidate.publishQueueId,
             qianchuanAccountId: candidate.qianchuanAccountId
           }))
-          const job = result.job as Record<string, unknown> | undefined
-          const id = Number(job?.id)
+          const id = Number((result.job as Record<string, unknown> | undefined)?.id)
           if (Number.isSafeInteger(id) && id > 0) {
             createdQueueIds.add(candidate.publishQueueId)
+            resumablePlanIds.add(id)
           }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
           if (!/已有计划任务/.test(message)) blocked.push(`${candidate.productName || candidate.productId}：${message}`)
         }
       }
+
       pendingAtExit = pending
+      const plans: WorkflowPlanJob[] = []
+      if (resumablePlanIds.size) {
+        for (let offset = 0; ; offset += 200) {
+          const planResult = checked(await window.api.qianchuan.planJobs({ status: 'ready', offset, limit: 200 }))
+          const page = rows<WorkflowPlanJob>(planResult)
+          plans.push(...page.filter((job) =>
+            (!job.schedule_state || job.schedule_state === 'cancelled') && resumablePlanIds.has(job.id)))
+          if (page.length < 200) break
+        }
+      }
+      plans.sort((left, right) =>
+        bindings.findIndex((binding) => binding.account_id === left.account_id && Number(binding.qianchuan_account_id) === left.qianchuan_account_id) -
+        bindings.findIndex((binding) => binding.account_id === right.account_id && Number(binding.qianchuan_account_id) === right.qianchuan_account_id) || left.id - right.id)
+      if (plans.length) {
+        const summary = plans.map((job) => `${job.product_name || job.product_id}：预算 ${job.daily_budget_yuan} 元，保本 ROI ${Number(job.roi_target).toFixed(2)}`).join('\n')
+        workflowProgress.value = '正在确认千川计划预算和 ROI…'
+        if (!window.confirm(`以下商品已具备计划发布条件：\n\n${summary}\n\n确认预算和 ROI 后现在发布？`)) {
+          workflowProgress.value = ''
+          workflowMessage.value = `已保留 ${plans.length} 个待发布计划，已暂停在预算确认前。`
+          return
+        }
+        for (const plan of plans) {
+          attemptedPlanIds.add(plan.id)
+          workflowProgress.value = `正在商品全域投放页发布 ${plan.product_name || plan.product_id}…`
+          const result = await window.api.qianchuan.runPlan(plan.id, plan.daily_budget_yuan)
+          const outcome = result.job as Record<string, unknown> | undefined
+          if (result.ok === false || outcome?.status !== 'published' || !/^\d{8,20}$/.test(String(outcome.remote_plan_id ?? ''))) {
+            const reason = `${plan.product_name || plan.product_id}：${String(result.error ?? outcome?.reason ?? '尚未回读到唯一千川计划 ID')}`
+            if (outcome?.status === 'ready' && /^千川页面尚未允许提交，等待新增可用素材/.test(String(outcome.reason ?? ''))) {
+              attemptedPlanIds.delete(plan.id)
+              materialWaits.set(plan.id, reason)
+            } else blocked.push(reason)
+          } else {
+            materialWaits.delete(plan.id)
+            publishedCount += 1
+          }
+        }
+        continue
+      }
+
+      if (nextUpload) {
+        const { binding, candidate, job } = nextUpload
+        attemptedUploadIds.add(job.id)
+        workflowProgress.value = `正在计划页为 ${binding.account_name} 上传视频任务 #${job.id}…`
+        const result = await window.api.qianchuan.runUpload(job.id)
+        const uploadStatus = String(result.status ?? '')
+        const uploadError = String(result.error ?? '上传器未返回成功状态')
+        if (result.manualActionRequired === true || (result.ok === false &&
+          !['retry_wait', 'needs_review', 'deferred', 'queued'].includes(uploadStatus))) {
+          throw new Error(`${binding.account_name} / ${candidate.productName || candidate.productId}：任务 #${job.id} ${uploadError}`)
+        }
+        if (['deferred', 'queued'].includes(uploadStatus)) {
+          pausedUploadProducts.add(`${candidate.qianchuanAccountId}:${candidate.productId}`)
+        }
+        // 上传一条后立即重新查看计划资格，让同商品的计划先于余量执行。
+        continue
+      }
+
       if (pending === 0) break
+      workflowProgress.value = `正在等待 ${pending} 个商品的可用素材…`
       await sleep(5000)
     }
 
-    const planResult = checked(await window.api.qianchuan.planJobs({ limit: 200 }))
-    const plans = rows<WorkflowPlanJob>(planResult).filter((job) => job.status === 'ready' &&
-      !job.schedule_state &&
-      createdQueueIds.has(job.publish_queue_id) &&
-      bindings.some((binding) => binding.account_id === job.account_id &&
-        Number(binding.qianchuan_account_id) === job.qianchuan_account_id) &&
-      (!productSearch.value.trim() || job.product_id.includes(productSearch.value.trim())))
-    if (!plans.length) {
-      workflowProgress.value = ''
-      workflowMessage.value = blocked.length
-        ? `流程已停止，需先处理：${blocked.slice(0, 3).join('；')}${blocked.length > 3 ? `；另有 ${blocked.length - 3} 项` : ''}`
-        : scheduledProducts.size
-          ? `${scheduledProducts.size} 个商品已有定时或保留草稿，本次按其已保存安排处理；请在计划列表查看时间和状态。`
-          : '当前没有可安全提交的计划；素材或我的视频尚未就绪时，请先查看具体账号的任务状态。'
-      return
-    }
-    if (pendingAtExit > 0) blocked.push(`另有 ${pendingAtExit} 个素材任务仍在处理，本次只提交已就绪计划`)
-    const summary = plans.map((job) => `${job.product_name || job.product_id}：预算 ${job.daily_budget_yuan} 元，保本 ROI ${Number(job.roi_target).toFixed(2)}`).join('\n')
-    workflowProgress.value = '正在确认千川计划预算和 ROI…'
-    if (!window.confirm(`以下商品已具备计划发布条件：\n\n${summary}\n\n确认预算和 ROI 后现在发布？`)) {
-      workflowMessage.value = `已创建 ${plans.length} 个待发布计划，已暂停在预算确认前。`
-      return
-    }
-    for (const plan of plans) {
-      workflowProgress.value = `正在商品全域投放页发布 ${plan.product_name || plan.product_id}…`
-      const result = await window.api.qianchuan.runPlan(plan.id, plan.daily_budget_yuan)
-      const outcome = result.job as Record<string, unknown> | undefined
-      if (result.ok === false || outcome?.status !== 'published' || !/^\d{8,20}$/.test(String(outcome.remote_plan_id ?? ''))) {
-        blocked.push(`${plan.product_name || plan.product_id}：${String(result.error ?? outcome?.reason ?? '尚未回读到唯一千川计划 ID')}`)
-      } else publishedCount += 1
-    }
     workflowProgress.value = ''
-    workflowMessage.value = blocked.length
-      ? `已发布 ${publishedCount}/${plans.length} 个计划；${blocked.slice(0, 3).join('；')}`
-      : `已回读 ${publishedCount} 个千川计划 ID，计划发布完成。`
+    blocked.push(...materialWaits.values())
+    if (pendingAtExit) blocked.push(`另有 ${pendingAtExit} 个商品仍在准备素材`)
+    if (attemptedPlanIds.size || publishedCount) {
+      workflowMessage.value = blocked.length
+        ? `已发布 ${publishedCount} 个计划；${blocked.slice(0, 3).join('；')}`
+        : `已回读 ${publishedCount} 个千川计划 ID，计划发布完成。`
+    } else {
+      workflowMessage.value = blocked.length
+        ? blocked.slice(0, 3).join('；')
+        : scheduledProducts.size
+          ? `${scheduledProducts.size} 个商品已有定时或保留草稿；请在计划列表查看时间和状态。`
+          : '当前没有可提交的计划，请查看素材状态。'
+    }
   } catch (error) {
     workflowProgress.value = ''
     workflowMessage.value = error instanceof Error ? error.message : String(error)

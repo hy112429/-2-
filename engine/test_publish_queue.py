@@ -275,6 +275,43 @@ class PublishQueueTests(unittest.TestCase):
         self.assertEqual(row["platform_error"], warning)
         self.assertIsNone(row["published_at"])
 
+    def test_submit_start_uses_savepoint_after_schema_migration_transaction(self) -> None:
+        added = publish_queue.add_task(
+            self.connection, 1, "product-a", str(self.video_a), "A 事务发布",
+            "A 测试商品", self.planned_at(), "scheduled",
+        )
+        publish_queue.start_upload(self.connection, added["id"])
+        publish_queue.finish_upload(self.connection, added["id"], "uploaded_waiting_publish")
+        self.connection.commit()
+
+        # CLI 在每条命令开头先 ensure_schema；其增量写入会留下外层事务。
+        publish_queue.ensure_schema(self.connection)
+        self.assertTrue(self.connection.in_transaction)
+        started = publish_queue.start_publish(self.connection, added["id"])
+
+        self.assertTrue(started["ok"])
+        self.assertEqual(started["id"], added["id"])
+        row = self.connection.execute(
+            "SELECT platform_status FROM publish_queue WHERE id = ?", (added["id"],)
+        ).fetchone()
+        self.assertEqual(row["platform_status"], "submitting")
+
+    def test_resume_upload_uses_savepoint_after_schema_migration_transaction(self) -> None:
+        added = publish_queue.add_task(
+            self.connection, 1, "product-a", str(self.video_a), "A 恢复事务",
+            "A 测试商品", self.planned_at(), "scheduled",
+        )
+        publish_queue.start_upload(self.connection, added["id"])
+        publish_queue.finish_upload(self.connection, added["id"], "needs_review", "待核对")
+        self.connection.commit()
+
+        publish_queue.ensure_schema(self.connection)
+        self.assertTrue(self.connection.in_transaction)
+        resumed = publish_queue.resume_upload(self.connection, added["id"])
+
+        self.assertTrue(resumed["resumeExistingUploadOnly"])
+        self.assertEqual(resumed["platformStatus"], "uploading")
+
     def test_uncertain_upload_requires_explicit_reset_before_retry(self) -> None:
         added = publish_queue.add_task(
             self.connection, 1, "product-a", str(self.video_a), "A 视频",

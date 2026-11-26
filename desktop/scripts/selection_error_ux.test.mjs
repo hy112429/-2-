@@ -102,12 +102,24 @@ test('选品通知、进度和结果绑定映射文案，冷却后有恢复入�
 })
 
 test('账号级验证失败写入 failed 后交给串行调度器，候选预览失败可排除单账号', () => {
+  const preflightStart = settingsView.indexOf('let switchFailure = loginFailures.get(account.id)')
   const accountPreflight = settingsView.slice(
-    settingsView.indexOf('const switchFailure = accountSwitchFailures.get(account.id)'),
-    settingsView.indexOf('const contextError = contextErrors.get(account.id)')
+    preflightStart,
+    settingsView.indexOf("code: 'INFO_ACCOUNT_STARTED'", preflightStart)
   )
-  assert.match(accountPreflight, /state: 'failed', stage: 'account_preflight'/)
+  assert.match(accountPreflight, /const retried = await checkLoginTargets\(\[target\], false\)/)
+  assert.match(accountPreflight, /state: 'failed', stage: task.stage \|\| 'account_preflight', error: switchFailure.reason/)
   assert.match(accountPreflight, /throw new Error\(switchFailure.reason\)/)
+
+  const outcomeStart = settingsView.indexOf('const accountUnavailable = isSelectionAccountUnavailable(classification)', preflightStart)
+  const outcomeEnd = settingsView.indexOf('if (browserCloseFailure)', outcomeStart)
+  const failureHandling = settingsView.slice(outcomeStart, outcomeEnd)
+  assert.match(failureHandling, /state: accountUnavailable \? 'failed' : 'needs_retry'/)
+  assert.match(failureHandling, /accountFailure = null/)
+  assert.match(failureHandling, /continueBatch: true/)
+  assert.match(failureHandling, /await window.api.browser.closeAccount\(/)
+  assert.match(settingsView, /account.state === 'failed' && !requiresManualAccountRecovery\(account\)/)
+  assert.match(settingsView, /!isAutomaticRecovery \|\| !requiresManualAccountRecovery\(account\)/)
 
   const candidateFailover = settingsView.slice(
     settingsView.indexOf('async function prepareBatchCandidatePlans('),

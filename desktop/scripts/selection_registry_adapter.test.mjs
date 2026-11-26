@@ -54,14 +54,15 @@ test('预占候选带完整商品与类目，开始和结束沿用同一令牌',
     { productId: 'p-2', leafCategoryId: 'c-2' }
   ], 1)
   assert.equal(result.mode, 'local')
-  assert.deepEqual(result.reserved.map((item) => item.token), ['token-1'])
+  const tokens = result.reserved.map((item) => item.token)
+  assert.deepEqual(tokens, ['local:token-1'])
   assert.deepEqual(calls[0].args.slice(2), [
     'reserve', '--account-key', 'local:42', '--request-id', 'request-1',
     '--items-json', '[{"productId":"p-2","leafCategoryId":"c-2"}]', '--max-reserved', '1'
   ])
   reset({ ok: true })
-  await registry.beginRegistryReservation('token-1')
-  await registry.finishRegistryReservation('token-1', 'ADDED')
+  await registry.beginRegistryReservation(tokens[0])
+  await registry.finishRegistryReservation(tokens[0], 'ADDED')
   assert.deepEqual(calls.map((call) => call.args.slice(2)), [
     ['begin', '--token', 'token-1'],
     ['finish', '--token', 'token-1', '--outcome', 'ADDED']

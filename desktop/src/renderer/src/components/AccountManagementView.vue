@@ -86,7 +86,6 @@ const stats = ref<StatsRow | null>(null)
 const accounts = ref<AccountRow[]>([])
 const groups = ref<GroupRow[]>([])
 const qcs = ref<QcRow[]>([])
-const qcBrowserAccountSelections = reactive<Record<number, number>>({})
 const selected = ref<Set<number>>(new Set())
 const accountPage = ref(1)
 const accountPageSize = ref(10)
@@ -241,14 +240,7 @@ async function loadGroups(): Promise<void> {
 
 async function loadQcs(): Promise<void> {
   const data = await runCli(['--db', DB_PATH, 'qianchuan-list'])
-  const rows = (data.qianchuan_accounts ?? []) as QcRow[]
-  for (const row of rows) {
-    const boundIds = row.bound_account_ids ?? []
-    if (!boundIds.includes(qcBrowserAccountSelections[row.id])) {
-      qcBrowserAccountSelections[row.id] = boundIds[0] ?? 0
-    }
-  }
-  qcs.value = rows
+  qcs.value = (data.qianchuan_accounts ?? []) as QcRow[]
 }
 
 async function loadAll(): Promise<void> {
@@ -674,34 +666,12 @@ function copyText(text: string): void {
   )
 }
 
-/** 从绑定页按抖音账号 profile 打开千川，与该账号的百应共用同一 Chrome 窗口和登录资料。 */
-async function openQcLogin(row: QcRow, requestedAccountId?: number): Promise<void> {
+async function openQcLogin(row: QcRow): Promise<void> {
   await withBusy(async () => {
-    const boundAccountIds = row.bound_account_ids ?? []
-    const accountId = requestedAccountId ?? qcBrowserAccountSelections[row.id] ?? boundAccountIds[0]
-    if (!accountId || !boundAccountIds.includes(accountId)) {
-      throw new Error('请先把千川账户绑定到抖音账号，再从账号绑定页打开千川。')
-    }
-    const account = accounts.value.find((item) => item.id === accountId)
-    if (!account) throw new Error('找不到绑定的抖音账号，请刷新账号绑定页面后重试。')
-    const profilePath = await getAccountBrowserProfilePath(accountId)
-    const r = await window.api.qianchuan.openLogin(row.id, { accountId, profilePath })
-    if (!r.ok) throw new Error(r.error ?? '打开千川登录失败')
-    const name = row.qc_name || row.qc_id || `档案 #${row.id}`
-    setNotice(`已在「${account.name}」的百应浏览器中打开千川「${name}」。两者共用同一个浏览器窗口和登录资料；请在网页确认右上角广告主 ID 是 ${row.qc_id || '目标账户'}。`)
+    const result = await window.api.qianchuan.openLogin(row.id)
+    if (!result.ok) throw new Error(result.error ?? '打开共享千川浏览器失败')
+    setNotice('已打开共享千川浏览器。用可管理子广告主的千川账号登录一次，任务会按绑定的广告主 ID 切换。')
   })
-}
-
-function boundAccountsForQc(row: QcRow): AccountRow[] {
-  return (row.bound_account_ids ?? [])
-    .map((id) => accounts.value.find((account) => account.id === id))
-    .filter((account): account is AccountRow => Boolean(account))
-}
-
-function qcBrowserAccountId(row: QcRow): number | undefined {
-  const bound = boundAccountsForQc(row)
-  const selectedId = qcBrowserAccountSelections[row.id]
-  return bound.some((account) => account.id === selectedId) ? selectedId : bound[0]?.id
 }
 
 async function checkQcLogin(row: QcRow): Promise<void> {
@@ -1029,7 +999,7 @@ function toggleSelectBind(id: number): void {
               </td>
               <td class="ops">
                 <button type="button" class="btn mini" :disabled="busy" @click="openJingxuan(row)">打开百应</button>
-                <button v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" type="button" class="btn mini" :disabled="busy" :title="`千川广告主 ID：${qc.qc_id || '未填写'}；使用「${row.name}」的百应浏览器`" @click="openQcLogin(qc, row.id)">打开千川·{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }}</button>
+                <button v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" type="button" class="btn mini" :disabled="busy" :title="`千川广告主 ID：${qc.qc_id || '未填写'}`" @click="openQcLogin(qc)">打开千川·{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }}</button>
                 <button v-if="boundQianchuanAccounts(row).length === 0" type="button" class="btn mini" @click="openQianchuanBindings">绑定千川</button>
                 <button type="button" class="btn mini" :disabled="busy" @click="openBrowser(row)">抖音主站</button>
                 <button type="button" class="btn mini" :disabled="busy" @click="openCreatorCenter(row)">打开创作者中心</button>
@@ -1076,7 +1046,7 @@ function toggleSelectBind(id: number): void {
               <template v-if="boundQianchuanAccounts(row).length">
                 <div v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" class="account-qc-entry">
                   <span :title="`千川广告主 ID：${qc.qc_id || '未填写'}`">{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }} · {{ qcLoginLabel(qc) }}</span>
-                  <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(qc, row.id)">打开千川</button>
+                  <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(qc)">打开千川</button>
                 </div>
               </template>
               <template v-else>
@@ -1203,10 +1173,7 @@ function toggleSelectBind(id: number): void {
               <td class="muted">{{ row.last_check ? new Date(row.last_check).toLocaleString('zh-CN') : '—' }}</td>
               <td>{{ row.remark ?? '—' }}</td>
               <td class="ops">
-                <select v-if="boundAccountsForQc(row).length > 1" v-model.number="qcBrowserAccountSelections[row.id]" class="mini-select" :disabled="busy" aria-label="选择共用百应浏览器的抖音账号">
-                  <option v-for="account in boundAccountsForQc(row)" :key="account.id" :value="account.id">共用：{{ account.name }}</option>
-                </select>
-                <button type="button" class="btn mini" :disabled="busy || !qcBrowserAccountId(row)" :title="qcBrowserAccountId(row) ? '在所选抖音账号的百应浏览器中打开千川' : '请先绑定抖音账号'" @click="openQcLogin(row, qcBrowserAccountId(row))">{{ qcBrowserAccountId(row) ? '在百应浏览器打开' : '先绑定抖音账号' }}</button>
+                <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(row)">打开共享千川</button>
                 <button type="button" class="btn mini" @click="checkQcLogin(row)">查内置缓存</button>
                 <button type="button" class="btn mini" @click="openBindPanel(row)">绑定账号</button>
                 <button type="button" class="btn mini" @click="qcForm.id = row.id; qcForm.qc_name = row.qc_name ?? ''; qcForm.qc_id = row.qc_id ?? ''; qcForm.subject = row.subject ?? ''; qcForm.remark = row.remark ?? ''; showQcForm = true">编辑</button>
@@ -1224,13 +1191,7 @@ function toggleSelectBind(id: number): void {
           <div class="compact-head"><strong>{{ row.qc_name || '未命名千川账户' }}</strong><span class="tag" :class="qcLoginConfirmed(row) ? 'ok' : 'muted'">{{ qcLoginLabel(row) }}</span></div>
           <div class="compact-summary"><span>千川 ID：{{ row.qc_id || '—' }}</span><span>绑定 {{ row.bind_count }} 个账号</span><span>{{ row.subject || '未填写主体' }}</span></div>
           <div class="compact-actions">
-            <label v-if="boundAccountsForQc(row).length > 1" class="qc-browser-account-picker">
-              <span>共用百应账号</span>
-              <select v-model.number="qcBrowserAccountSelections[row.id]" class="mini-select" :disabled="busy">
-                <option v-for="account in boundAccountsForQc(row)" :key="account.id" :value="account.id">{{ account.name }}</option>
-              </select>
-            </label>
-            <button type="button" class="btn mini primary" :disabled="busy || !qcBrowserAccountId(row)" @click="openQcLogin(row, qcBrowserAccountId(row))">{{ qcBrowserAccountId(row) ? '在百应浏览器打开千川' : '先绑定抖音账号' }}</button>
+            <button type="button" class="btn mini primary" :disabled="busy" @click="openQcLogin(row)">打开共享千川</button>
             <button type="button" class="btn mini" @click="openBindPanel(row)">绑定账号</button>
             <button type="button" class="btn mini" @click="qcForm.id = row.id; qcForm.qc_name = row.qc_name ?? ''; qcForm.qc_id = row.qc_id ?? ''; qcForm.subject = row.subject ?? ''; qcForm.remark = row.remark ?? ''; showQcForm = true">编辑</button>
           </div>
@@ -1653,7 +1614,6 @@ function toggleSelectBind(id: number): void {
 .account-login-entry > span, .account-qc-entry span { overflow-wrap: anywhere; }
 .account-qc-entry { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px; width: 100%; }
 .account-qc-entry + .account-qc-entry { border-top: 1px solid var(--border); padding-top: 6px; }
-.qc-browser-account-picker { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 12px; }
 .compact-actions { flex-wrap: wrap; }
 .compact-details { margin-top: 9px; border-top: 1px solid var(--border); padding-top: 8px; }
 .compact-details summary { color: var(--brand); cursor: pointer; font-size: 12px; }

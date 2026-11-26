@@ -550,6 +550,28 @@ def finish(connection: sqlite3.Connection, token: str, outcome: str) -> dict[str
     return {"ok": True, "state": target}
 
 
+def historical_cart_has_local_lock(connection: sqlite3.Connection, account_id: int, product_id: str) -> bool:
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='selection_local_registry'"
+    ).fetchone():
+        return False
+    return connection.execute(
+        "SELECT 1 FROM selection_local_registry WHERE account_key=? AND product_id=? "
+        "AND state IN ('UNCERTAIN','COMMITTED')",
+        (f"local:{account_id}", product_id),
+    ).fetchone() is not None
+
+
+def settle_historical_cart(connection: sqlite3.Connection, account_id: int, product_id: str) -> None:
+    if not historical_cart_has_local_lock(connection, account_id, product_id):
+        raise ValueError("旧加车任务没有可确认归属的本机占用")
+    connection.execute(
+        "UPDATE selection_local_registry SET state='COMMITTED', sync_state='PENDING', "
+        "sync_conflict='', updated_at=? WHERE account_key=? AND product_id=? AND state='UNCERTAIN'",
+        (now_text(), f"local:{account_id}", product_id),
+    )
+
+
 def sync_export(connection: sqlite3.Connection, limit: int = 500, account_key: Optional[str] = None) -> dict[str, Any]:
     where = "sync_state='PENDING' AND account_key LIKE 'local:%'"
     parameters: list[Any] = []

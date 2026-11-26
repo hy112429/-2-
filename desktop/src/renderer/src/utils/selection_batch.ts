@@ -6,6 +6,19 @@ export interface SelectionBatchAccount {
   status: string
 }
 
+export const CANDIDATE_POOL_START_PERCENT = 80
+
+export function hasBatchCandidatePoolReachedThreshold(validCount: number, target: number): boolean {
+  return Number.isInteger(validCount) && Number.isInteger(target) && target > 0 &&
+    validCount * 100 >= target * CANDIDATE_POOL_START_PERCENT
+}
+
+export function hasPreparedBatchVideo(item: Record<string, unknown>): boolean {
+  return item.batchVideoReady === true && item.cartAdded === true && item.skipped !== true &&
+    item.videoProcessingFailed !== true && item.publishQueueUnknown !== true &&
+    typeof item.video9x16 === 'string' && item.video9x16.trim().length > 0
+}
+
 export type SelectionAccountState = '排队中' | '执行中' | '完成' | '部分完成' | '失败' | '未执行'
 
 export interface SelectionAccountResult {
@@ -87,11 +100,6 @@ export interface RecoverySettingsDiff {
   changedContextFields: Array<{ accountId: number; fields: string[] }>
 }
 
-export type RecoverySettingsChangeDecision =
-  | 'unchanged'
-  | 'auto_continue_current_saved_settings'
-  | 'manual_confirmation'
-
 function stableJson(value: unknown): string {
   if (Array.isArray(value)) return '[' + value.map(stableJson).join(',') + ']'
   if (value && typeof value === 'object') {
@@ -146,13 +154,17 @@ export function compareRecoverySettings(
   }
 }
 
-/** 自动冷却恢复采用数据库当前保存设置；手动恢复保留原确认流程。 */
-export function decideRecoverySettingsChange(
-  isAutomaticRecovery: boolean,
-  settingsChanged: boolean
-): RecoverySettingsChangeDecision {
-  if (!settingsChanged) return 'unchanged'
-  return isAutomaticRecovery ? 'auto_continue_current_saved_settings' : 'manual_confirmation'
+export function applyVisibleCategorySelection(
+  current: readonly string[],
+  visible: readonly string[],
+  action: 'all' | 'invert' | 'clear'
+): string[] {
+  const selected = new Set(current)
+  for (const id of new Set(visible)) {
+    if (action === 'clear' || (action === 'invert' && selected.has(id))) selected.delete(id)
+    else selected.add(id)
+  }
+  return [...selected]
 }
 
 export interface SelectionBatchFinalAccount {
@@ -443,23 +455,44 @@ export function resolveRecoveryCategorySelection(
 export function getSelectionRecoveryMode(
   stage: string,
   hasCandidateCheckpoint: boolean,
-  completed: readonly Record<string, unknown>[]
+  completed: readonly Record<string, unknown>[],
+  publishTarget = 0
 ): { resumeAfterCart: boolean; resumeCart: boolean } {
   const hasCartFailure = completed.some((item) => item.cartAdded !== true && item.skipped !== true)
   const hasConfirmedCart = completed.some((item) => item.cartAdded === true)
   const isAfterCartStage = stage === 'quota_cart' || stage === 'video_pending'
+  const publishedCount = completed.filter((item) => item.skipped !== true && item.cartAdded === true &&
+    item.publishQueueStatus === 'published').length
+  const hasUnprocessedCart = completed.some((item) => item.skipped !== true && item.cartAdded === true &&
+    item.videoProcessingFailed !== true && item.publishQueueUnknown !== true &&
+    (typeof item.video9x16 !== 'string' || !item.publishQueueTaskId))
+  const hasPendingPublication = completed.some((item) => item.skipped !== true && item.cartAdded === true &&
+    !item.publishQueueError &&
+    ['scheduled', 'awaiting_confirmation', 'queued', 'publishing'].includes(String(item.publishQueueStatus ?? '')))
+  const needsPublishReplacement = stage === 'video_pending' && hasCandidateCheckpoint &&
+    publishTarget > 0 && publishedCount < publishTarget && !hasUnprocessedCart && !hasPendingPublication
   return {
-    resumeAfterCart: isAfterCartStage && hasConfirmedCart && !hasCartFailure,
+    resumeAfterCart: (isAfterCartStage && hasConfirmedCart && !hasCartFailure && !needsPublishReplacement) ||
+      (stage === 'candidate_refilling' && hasConfirmedCart && hasUnprocessedCart),
     resumeCart: hasCandidateCheckpoint && (
-      stage === 'cart_pending' || (isAfterCartStage && hasCartFailure)
+      stage === 'cart_pending' || (isAfterCartStage && hasCartFailure) || needsPublishReplacement
     )
   }
 }
 
-/** 百应可恢复的 11001 和登录失效保留检查点；验证码、断连等人工闸门仍停止本账号。 */
+export const MAX_SELECTION_REFILL_ROUNDS = 5
+
+/** 首轮逐账号结束后，对仍缺发布回执的账号安排有界补齐。 */
+export function selectionRefillDelayMinutes(round: number): number | null {
+  if (!Number.isInteger(round) || round < 1 || round > MAX_SELECTION_REFILL_ROUNDS) return null
+  return [1, 2, 4, 8, 15][round - 1]
+}
+
+/** 仅百应频控、暂时性网络错误或原因未确认的 11001 进入自动续跑；账号级阻塞由串行调度器处理。 */
 export function getSelectionErrorRecoveryState(reason: string): 'needs_retry' | 'failed' {
-  return ['BAIYING_RATE_LIMIT', 'BAIYING_NETWORK_ERROR', 'BAIYING_11001_UNCONFIRMED',
-    'ACCOUNT_SWITCH_LOGIN'].includes(classifySelectionError(reason) ?? '')
+  return ['BAIYING_RATE_LIMIT', 'BAIYING_NETWORK_ERROR', 'BAIYING_11001_UNCONFIRMED'].includes(
+    classifySelectionError(reason) ?? ''
+  )
     ? 'needs_retry'
     : 'failed'
 }

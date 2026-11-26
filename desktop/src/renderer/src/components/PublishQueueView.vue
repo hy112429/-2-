@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
+import { hasPreparedBatchVideo } from '../utils/selection_batch'
 
 const props = defineProps<{ productDraft?: { accountId: number; productId: string; title: string; sourceUrl: string } | null }>()
 const emit = defineEmits<{ (event: 'product-draft-consumed'): void }>()
@@ -36,6 +37,25 @@ interface QueueRow {
   updated_at: string
 }
 
+type TaskStatus = 'running' | 'waiting' | 'attention' | 'done'
+
+interface SelectionBatchSnapshot {
+  state: string
+  payload: { manualPause?: { active?: boolean } }
+  accounts: Array<{
+    accountId: number
+    state: string
+    sourcePoolState?: { firstSelectionPassFinished?: boolean; refillRetryAt?: string } | null
+    completed?: Array<Record<string, unknown>> | null
+  }>
+}
+
+interface TaskPresentation {
+  status: TaskStatus
+  reason: string
+  time?: string
+}
+
 interface PublishEvent {
   id: number
   stage: string
@@ -67,6 +87,10 @@ interface PublishForm {
 const DB_PATH = 'D:\\software\\投广客户端\\data\\ad_client.db'
 const accounts = ref<QueueAccount[]>([])
 const rows = ref<QueueRow[]>([])
+const selectionBatch = ref<SelectionBatchSnapshot | null>(null)
+const selectionBatchReadFailed = ref(false)
+const taskReadAt = ref(Date.now())
+let readingSelectionBatch = false
 const products = ref<SelectedProductOption[]>([])
 const loading = ref(false)
 const saving = ref(false)
@@ -132,16 +156,112 @@ const form = computed(() => forms[activeAccountId.value] ?? createForm())
 const accountTabs = computed(() => accounts.value)
 const activeAccount = computed(() => accountTabs.value.find((account) => account.id === activeAccountId.value) ?? null)
 const accountRows = computed(() => rows.value.filter((row) => row.account_id === activeAccountId.value))
+const taskFilters: ReadonlyArray<{ key: TaskStatus | 'all'; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'running', label: '执行中' },
+  { key: 'waiting', label: '等待中' },
+  { key: 'attention', label: '需要处理' },
+  { key: 'done', label: '已结束' }
+]
+const taskFilter = ref<TaskStatus | 'all'>('all')
+const queuePresentations = computed(() => new Map(accountRows.value.map((row) => [row.id, presentQueueTask(row)])))
+
+function presentQueueTask(row: QueueRow): TaskPresentation {
+  if (row.platform_status === 'published') return { status: 'done', reason: '' }
+  const progress = progressForRow(row)
+  if (progress?.state === 'running') return { status: 'running', reason: '' }
+  if (row.platform_status === 'needs_review' || row.platform_status === 'submission_uncertain' ||
+      row.platform_status === 'uploading' || row.platform_status === 'submitting') {
+    return { status: 'attention', reason: row.platform_error ? '' : '请先核对平台结果' }
+  }
+  if (row.platform_status === 'submitted_review') return { status: 'waiting', reason: '等待抖音平台审核' }
+  if (row.status === 'cancelled') return { status: 'done', reason: '' }
+  if (row.platform_status === 'isolated' || row.platform_error) return { status: 'attention', reason: '' }
+  if (activeAccount.value?.status !== 'active') return { status: 'attention', reason: '账号已停用' }
+  if (row.status === 'awaiting_confirmation') return { status: 'attention', reason: '' }
+  if (row.platform_status === 'uploaded_waiting_publish') {
+    return { status: 'attention', reason: row.auto_publish && manualReviewActive.value ? '等待人工复核' : '' }
+  }
+  if (!row.auto_publish) return { status: 'attention', reason: '等待手动上传视频' }
+  if (!autoPublishEnabled.value) return { status: 'waiting', reason: '自动发布已暂停' }
+  if (Date.parse(row.schedule_at) > taskReadAt.value) {
+    return { status: 'waiting', reason: '等待排期时间' }
+  }
+  return { status: 'waiting', reason: '等待自动发布调度' }
+}
+
+const preparedTasks = computed(() => {
+  const batch = selectionBatch.value
+  const account = batch?.accounts.find((item) => item.accountId === activeAccountId.value)
+  if (!batch || !account) return []
+  const queuePaths = new Set(accountRows.value
+    .filter((row) => row.status !== 'cancelled')
+    .map((row) => publishFileKey(row.product_id, row.video_path)))
+  const queueIds = new Set(accountRows.value.map((row) => row.id))
+  const enabledIds = new Set(accounts.value.filter((item) => item.status === 'active').map((item) => item.id))
+  const selecting = batch.accounts.some((item) => enabledIds.has(item.accountId) &&
+    item.state !== 'completed' && item.sourcePoolState?.firstSelectionPassFinished !== true)
+  const paused = batch.payload.manualPause?.active === true
+  const retryAt = account.sourcePoolState?.refillRetryAt
+  const showRetryAt = !paused && !selecting && account.state === 'needs_retry' &&
+    batch.state === 'needs_retry' && Boolean(retryAt && Date.parse(retryAt) > taskReadAt.value)
+  const presentation: TaskPresentation = paused
+    ? { status: 'attention', reason: '选品批次已暂停，等待继续选品' }
+    : !enabledIds.has(account.accountId)
+      ? { status: 'attention', reason: '账号已停用' }
+      : account.state === 'failed'
+        ? { status: 'attention', reason: '账号需处理，原因见选品记录' }
+        : { status: 'waiting', reason: selecting ? '等待全批首轮选品结束' : '等待进入本批发布队列' }
+  if (showRetryAt && retryAt && presentation.status === 'waiting') {
+    presentation.time = new Date(retryAt).toLocaleString('zh-CN', { hour12: false })
+  }
+  const items = []
+  for (const item of account.completed ?? []) {
+    if (!hasPreparedBatchVideo(item)) continue
+    const productId = String(item.productId ?? '')
+    const videoPath = String(item.video9x16)
+    const key = publishFileKey(productId, videoPath)
+    if (!productId || queueIds.has(Number(item.publishQueueTaskId)) || queuePaths.has(key)) continue
+    queuePaths.add(key)
+    items.push({ key, productId, title: String(item.title || '商品名称未保存'), videoName: videoPath.split(/[\\/]/).pop(), presentation })
+  }
+  return items
+})
+
+function publishFileKey(productId: string, videoPath: string): string {
+  return JSON.stringify([productId, videoPath.replaceAll('/', '\\').toLowerCase()])
+}
+
+const taskCounts = computed(() => {
+  const counts = { all: accountRows.value.length + preparedTasks.value.length, running: 0, waiting: 0, attention: 0, done: 0 }
+  for (const { status } of queuePresentations.value.values()) counts[status] += 1
+  for (const { presentation } of preparedTasks.value) counts[presentation.status] += 1
+  return counts
+})
+const filteredQueueRows = computed(() => taskFilter.value === 'all' ? accountRows.value :
+  accountRows.value.filter((row) => queuePresentations.value.get(row.id)?.status === taskFilter.value))
+const filteredPreparedTasks = computed(() => taskFilter.value === 'all' ? preparedTasks.value :
+  preparedTasks.value.filter((item) => item.presentation.status === taskFilter.value))
 const accountPageSize = 30
 const accountPage = ref(1)
-const accountPageCount = computed(() => Math.max(1, Math.ceil(accountRows.value.length / accountPageSize)))
+const accountPageCount = computed(() => Math.max(1, Math.ceil(taskCounts.value[taskFilter.value] / accountPageSize)))
+const pageStart = computed(() => (accountPage.value - 1) * accountPageSize)
+const visiblePreparedTasks = computed(() => filteredPreparedTasks.value.slice(pageStart.value, pageStart.value + accountPageSize))
 const visibleAccountRows = computed(() => {
-  const start = (accountPage.value - 1) * accountPageSize
-  return accountRows.value.slice(start, start + accountPageSize)
+  const preparedCount = filteredPreparedTasks.value.length
+  return filteredQueueRows.value.slice(Math.max(0, pageStart.value - preparedCount),
+    Math.max(0, pageStart.value + accountPageSize - preparedCount))
 })
-watch(accountRows, () => {
+watch(accountPageCount, () => {
   if (accountPage.value > accountPageCount.value) accountPage.value = accountPageCount.value
 })
+
+function selectTaskFilter(filter: TaskStatus | 'all'): void {
+  if (filter === taskFilter.value) return
+  taskFilter.value = filter
+  accountPage.value = 1
+  selectedRetryIds.value = []
+}
 
 function setAccountPage(page: number): void {
   accountPage.value = Math.max(1, Math.min(accountPageCount.value, page))
@@ -267,13 +387,34 @@ function runCli(args: string[], timeoutMs = 30_000, script = 'publish_queue.py')
   })
 }
 
+async function refreshSelectionBatch(): Promise<void> {
+  if (readingSelectionBatch) return
+  readingSelectionBatch = true
+  try {
+    const result = await runCli(['batch', 'latest'], 8_000, 'selection_recovery.py')
+    const batch = result.batch as SelectionBatchSnapshot | null | undefined
+    if (batch !== null && (!batch?.payload || !Array.isArray(batch.accounts))) {
+      throw new Error('读取选品批次检查点失败')
+    }
+    selectionBatch.value = batch ?? null
+    selectionBatchReadFailed.value = false
+  } catch {
+    selectionBatch.value = null
+    selectionBatchReadFailed.value = true
+  } finally {
+    readingSelectionBatch = false
+  }
+}
+
 async function refreshList(preserveDraft: boolean): Promise<void> {
   loading.value = true
+  void refreshSelectionBatch()
   try {
     const result = await runCli(['list'])
     const publishSettings = await runCli(['auto-settings', 'get'])
     accounts.value = (result.accounts ?? []) as QueueAccount[]
     rows.value = (result.rows ?? []) as QueueRow[]
+    taskReadAt.value = Date.now()
     products.value = (result.products ?? []) as SelectedProductOption[]
     autoPublishEnabled.value = publishSettings.autoPublishEnabled === true
     manualReviewActive.value = publishSettings.manualReviewEnabled === true
@@ -1134,7 +1275,7 @@ onUnmounted(() => {
     <header class="page-head">
       <div>
         <h1>发布进度</h1>
-        <p>查看商品发布状态，需要处理的任务会显示在记录中</p>
+        <p>查看各账号的发布任务、当前步骤和等待原因</p>
       </div>
       <div class="head-actions">
         <label class="account-picker">账号
@@ -1276,21 +1417,42 @@ onUnmounted(() => {
       <div class="card list-card">
         <div class="card-title">
           <h2>{{ activeAccount.name }}发布记录</h2>
-          <span>{{ accountRows.length }} 条记录</span>
+          <span>{{ taskCounts[taskFilter] }} 条任务</span>
           <button v-if="selectedRetryIds.length" class="button" :disabled="busyId !== null" @click="retrySelected">批量重试已勾选（{{ selectedRetryIds.length }}）</button>
         </div>
+        <div class="queue-filters" role="group" aria-label="发布任务状态">
+          <button v-for="filter in taskFilters" :key="filter.key" type="button" class="button"
+            :aria-pressed="taskFilter === filter.key" @click="selectTaskFilter(filter.key)">
+            {{ filter.label }} <span>{{ taskCounts[filter.key] }}</span>
+          </button>
+        </div>
+        <p v-if="selectionBatchReadFailed" class="queue-read-warning">本轮无法读取选品检查点，待入队视频暂不可查看。可点击「刷新队列」重新读取。</p>
         <nav v-if="accountPageCount > 1" class="queue-pagination" aria-label="发布记录分页">
           <span>第 {{ accountPage }} / {{ accountPageCount }} 页 · 每页 {{ accountPageSize }} 条</span>
           <button class="button" :disabled="accountPage <= 1" @click="setAccountPage(accountPage - 1)">上一页</button>
           <button class="button" :disabled="accountPage >= accountPageCount" @click="setAccountPage(accountPage + 1)">下一页</button>
         </nav>
-        <div v-if="accountRows.length === 0" class="empty">暂无发布记录。点击上方“新建计划”添加。</div>
+        <div v-if="!taskCounts[taskFilter]" class="empty">{{ loading ? '正在读取发布任务…' : taskFilter === 'all' ? '暂无发布任务' : '当前状态下暂无任务' }}</div>
         <div v-else class="table-wrap">
           <table>
             <thead>
               <tr><th>重试</th><th>计划时间</th><th>商品与视频</th><th>状态</th><th>操作</th></tr>
             </thead>
             <tbody>
+              <tr v-for="item in visiblePreparedTasks" :key="item.key">
+                <td></td>
+                <td class="date-cell">未排期</td>
+                <td class="id-cell">
+                  <b :title="item.title">{{ item.title }}</b>
+                  <small>商品 ID {{ item.productId }} · {{ item.videoName }}</small>
+                </td>
+                <td class="platform-cell">
+                  <span class="badge">视频已备好</span>
+                  <small>{{ item.presentation.reason }}</small>
+                  <small v-if="item.presentation.time">账号原定补齐 {{ item.presentation.time }}</small>
+                </td>
+                <td class="muted">尚未入队</td>
+              </tr>
               <tr v-for="row in visibleAccountRows" :key="row.id" :class="{ cancelled: row.status === 'cancelled' }">
                 <td><input v-if="canRetryManually(row)" v-model="selectedRetryIds" type="checkbox" :value="row.id" :aria-label="`选择重试任务 #${row.id}`"></td>
                 <td class="date-cell">{{ formatSchedule(row.schedule_at) }}</td>
@@ -1307,6 +1469,9 @@ onUnmounted(() => {
                     <small v-if="typeof progressForRow(row)?.percent === 'number'">当前阶段 {{ progressForRow(row)?.percent }}%</small>
                     <small v-if="progressForRow(row)?.message">{{ progressForRow(row)?.message }}</small>
                   </div>
+                  <small v-if="queuePresentations.get(row.id)?.reason">
+                    {{ queuePresentations.get(row.id)?.reason }}
+                  </small>
                   <small v-if="row.platform_error" class="error-preview" :title="row.platform_error">{{ row.platform_error }}</small>
                 </td>
                 <td class="actions">
@@ -1429,6 +1594,10 @@ onUnmounted(() => {
 .form-card { scroll-margin-top: 90px; }
 .card-title { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
 .card-title h2 { margin: 0; font-size: 16px; }
+.queue-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+.queue-filters .button[aria-pressed="true"] { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); }
+.queue-filters span { margin-left: 3px; color: var(--text-muted); }
+.queue-read-warning { margin: 0 0 9px; color: var(--text-muted); font-size: 12px; }
 .queue-pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; margin: 0 0 9px; color: var(--text-muted); font-size: 12px; }
 .form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 16px; }
 label { display: flex; flex-direction: column; gap: 5px; color: var(--text-muted); font-size: 12px; }

@@ -1126,7 +1126,13 @@ def finish_upload(
 
 def start_publish(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
     """原子锁定已上传的投稿，避免重复点击造成重复提交。"""
-    connection.execute("BEGIN IMMEDIATE")
+    # ``main`` 先调用 ensure_schema；该函数可能已经留下迁移写事务。
+    # 有外层事务时用保存点，避免 ``BEGIN IMMEDIATE`` 触发嵌套事务错误。
+    outer_transaction = connection.in_transaction
+    if outer_transaction:
+        connection.execute("SAVEPOINT publish_queue_submit")
+    else:
+        connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute(
             "SELECT q.*, a.name AS account_name FROM publish_queue q "
@@ -1157,7 +1163,10 @@ def start_publish(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
         if cursor.rowcount != 1:
             raise ValueError("任务状态已变化，请刷新队列后重试")
         record_publish_event(connection, task_id, "抖音发布", "started")
-        connection.commit()
+        if outer_transaction:
+            connection.execute("RELEASE SAVEPOINT publish_queue_submit")
+        else:
+            connection.commit()
         return {
             "ok": True,
             "id": task_id,
@@ -1170,7 +1179,11 @@ def start_publish(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
             "description": str(row["description"]),
         }
     except Exception:
-        connection.rollback()
+        if outer_transaction:
+            connection.execute("ROLLBACK TO SAVEPOINT publish_queue_submit")
+            connection.execute("RELEASE SAVEPOINT publish_queue_submit")
+        else:
+            connection.rollback()
         raise
 
 
@@ -1254,6 +1267,22 @@ def mark_published(connection: sqlite3.Connection, task_id: int) -> Dict[str, An
     if not row:
         raise ValueError("队列任务不存在")
     if row["platform_status"] == "published":
+        has_event = connection.execute(
+            "SELECT 1 FROM publish_queue_events WHERE task_id = ? AND stage = ? AND outcome = ? LIMIT 1",
+            (task_id, "抖音发布", "published"),
+        ).fetchone()
+        if not has_event:
+            record_publish_event(
+                connection,
+                task_id,
+                "抖音发布",
+                "published",
+                "队列状态已是 published，补齐发布审计事件",
+            )
+            return {
+                "ok": True, "id": task_id, "platformStatus": "published",
+                "alreadyMarked": True, "auditEventAdded": True,
+            }
         return {"ok": True, "id": task_id, "platformStatus": "published", "alreadyMarked": True}
     if row["platform_status"] not in {"uploaded_waiting_publish", "submission_uncertain", "submitting"}:
         raise ValueError("只有已上传待发布或结果待核对的任务可以记录为已发布")
@@ -1263,6 +1292,7 @@ def mark_published(connection: sqlite3.Connection, task_id: int) -> Dict[str, An
         "platform_updated_at = ?, published_at = ?, updated_at = ? WHERE id = ?",
         (timestamp, timestamp, timestamp, task_id),
     )
+    record_publish_event(connection, task_id, "抖音发布", "published")
     return {"ok": True, "id": task_id, "platformStatus": "published"}
 
 
@@ -1287,7 +1317,11 @@ def reset_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]
 
 def resume_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
     """恢复已有投稿页流程；只允许 needs_review -> uploading，不重新传视频。"""
-    connection.execute("BEGIN IMMEDIATE")
+    outer_transaction = connection.in_transaction
+    if outer_transaction:
+        connection.execute("SAVEPOINT publish_queue_resume_upload")
+    else:
+        connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute(
             "SELECT id, account_id, status, platform_status FROM publish_queue "
@@ -1305,7 +1339,10 @@ def resume_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
             "platform_updated_at = ?, updated_at = ? WHERE id = ?",
             (timestamp, timestamp, task_id),
         )
-        connection.commit()
+        if outer_transaction:
+            connection.execute("RELEASE SAVEPOINT publish_queue_resume_upload")
+        else:
+            connection.commit()
         return {
             "ok": True,
             "id": task_id,
@@ -1314,7 +1351,11 @@ def resume_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
             "resumeExistingUploadOnly": True,
         }
     except Exception:
-        connection.rollback()
+        if outer_transaction:
+            connection.execute("ROLLBACK TO SAVEPOINT publish_queue_resume_upload")
+            connection.execute("RELEASE SAVEPOINT publish_queue_resume_upload")
+        else:
+            connection.rollback()
         raise
 
 

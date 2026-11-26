@@ -65,7 +65,7 @@ let currentProgress: AutoPublishProgressPayload = {
 }
 
 function broadcastProgress(patch: Partial<AutoPublishProgressPayload>): void {
-  currentProgress = { ...currentProgress, ...patch, updatedAt: new Date().toISOString() }
+  currentProgress = { ...currentProgress, classification: undefined, ...patch, updatedAt: new Date().toISOString() }
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send('publish:autoProgress', currentProgress)
@@ -79,6 +79,39 @@ export function getAutoPublisherProgress(): AutoPublishProgressPayload {
 
 function asRecord(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' ? value as Record<string, unknown> : {}
+}
+
+function shouldRetryCreatorPublishOnFreshPage(
+  result: Record<string, unknown>,
+  queueId: number,
+  accountId: number,
+  productId: string
+): boolean {
+  return result.retryOnFreshPage === true &&
+    ['CREATOR_VIDEO_IDENTITY_UNKNOWN', 'CREATOR_POST_MISSING', 'CREATOR_LAYOUT_BLOCKED'].includes(String(result.retryReason ?? '')) &&
+    readCreatorPublishFailure(result, queueId, accountId, productId).confirmedNotSubmitted
+}
+
+function readCreatorPublishFailure(value: unknown, queueId: number, accountId: number, productId: string) {
+  const outcome = asRecord(value)
+  const result = asRecord(outcome.bridgeResult ?? outcome)
+  const belongsToTask = result.queueId === queueId && result.accountId === accountId && result.productId === productId
+  const confirmedNotSubmitted = belongsToTask && result.ok === false && result.submissionAttempted === false
+  return {
+    confirmedNotSubmitted,
+    layoutBlocked: confirmedNotSubmitted && result.classification === 'CREATOR_LAYOUT_BLOCKED',
+    screenshotPath: belongsToTask && typeof result.screenshotPath === 'string' ? result.screenshotPath : ''
+  }
+}
+
+/** 只在队列检查点确认保存后，允许上层据明确的布局失败换号。 */
+function freshPageFailureClassification(
+  failure: ReturnType<typeof readCreatorPublishFailure>,
+  checkpointSaved: boolean
+): string | undefined {
+  if (!checkpointSaved) return 'CREATOR_FRESH_CHECKPOINT_FAILED'
+  if (!failure.confirmedNotSubmitted) return 'CREATOR_FRESH_SUBMISSION_UNCERTAIN'
+  return failure.layoutBlocked ? 'CREATOR_LAYOUT_BLOCKED' : undefined
 }
 
 async function runQueueCommand(...args: string[]): Promise<Record<string, unknown>> {
@@ -122,6 +155,8 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
   let submissionMayHaveBeenAttempted = false
   let submissionAttemptKnown = false
   let submissionStarted = false
+  let failedSubmissionResult: Record<string, unknown> | undefined
+  let retriedOnFreshPage = false
   let preparedScreenshotPath = ''
   let stage = immediate ? '校验马上发布任务' : '读取到期自动发布任务'
   const reportStage = (nextStage: string, extra: Partial<AutoPublishProgressPayload> = {}): void => {
@@ -342,7 +377,7 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       throw new Error('发布提交锁定回执与当前任务或账号不匹配；任务已转待核查')
     }
     reportStage('提交抖音发布', { message: '只提交已准备的投稿，不重新上传或关联商品' })
-    const submitted = await commandManagedBrowser('submit-douyin-publish', {
+    let submitted = await commandManagedBrowser('submit-douyin-publish', {
       accountId: task.account_id,
       queueId: task.id,
       productId: String(submitStarted.productId ?? task.product_id),
@@ -357,7 +392,6 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       profileKey: `account-${task.account_id}`,
       profilePath
     }, (progress: ManagedBrowserProgress) => {
-      finalSubmitStageReached = finalSubmitStageReached || progress.stage === '最终发布提交完成'
       reportStage(progress.stage, {
         message: progress.message ?? '',
         percent: progress.percent,
@@ -366,19 +400,69 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
         total: progress.total
       })
     })
-    preparedScreenshotPath = typeof submitted.screenshotPath === 'string' ? submitted.screenshotPath : preparedScreenshotPath
-    if (typeof submitted.submissionAttempted === 'boolean') {
-      submissionMayHaveBeenAttempted = submitted.submissionAttempted
-      submissionAttemptKnown = true
+    if (shouldRetryCreatorPublishOnFreshPage(submitted, task.id, task.account_id, task.product_id)) {
+      await writeSchedulerDiagnostic('creator_fresh_page_retry', {
+        queueId: task.id,
+        accountId: task.account_id,
+        productId: task.product_id,
+        reason: String(submitted.retryReason ?? 'CREATOR_VIDEO_IDENTITY_UNKNOWN'),
+        submissionAttempted: false,
+        policy: 'one_in_run_before_queue_checkpoint'
+      })
+      reportStage('新开投稿页重试发布', {
+        message: '旧投稿页未点击发布；正在同账号新开页面重新上传并核对'
+      })
+      retriedOnFreshPage = true
+      preparedScreenshotPath = ''
+      submitted = await commandManagedBrowser('prepare-douyin-publish', {
+        accountId: task.account_id,
+        queueId: task.id,
+        productId: String(submitStarted.productId ?? task.product_id),
+        productName: String(submitStarted.productName ?? task.product_name),
+        productUrl: String(submitStarted.productUrl ?? task.product_url),
+        videoPath: String(submitStarted.videoPath ?? task.video_path),
+        description: String(submitStarted.description ?? task.description ?? task.product_name),
+        selectionSettingsDbPath: getClientPaths().databasePath,
+        autoPublish: true,
+        publishMode: 'submit',
+        forceFreshPage: true,
+        preserveExistingDraft: false
+      }, {
+        profileKey: `account-${task.account_id}`,
+        profilePath
+      }, (progress: ManagedBrowserProgress) => {
+        reportStage(`新页重试：${progress.stage}`, {
+          message: progress.message ?? '',
+          percent: progress.percent,
+          indeterminate: progress.indeterminate,
+          index: progress.index,
+          total: progress.total
+        })
+      })
     }
-    if (submitted.ok !== true) throw new Error(String(submitted.error ?? '创作者中心未确认最终发布提交'))
-    submissionMayHaveBeenAttempted = true
-    submissionAttemptKnown = true
+    if (submitted.ok !== true) {
+      failedSubmissionResult = submitted
+      throw new Error(String(submitted.error ?? '创作者中心未确认最终发布提交'))
+    }
     const platformStatus = String(submitted.platformStatus ?? '')
-    if (Number(submitted.accountId) !== task.account_id || Number(submitted.queueId) !== task.id ||
-        String(submitted.productId ?? '') !== task.product_id ||
-        !['published', 'submitted_review'].includes(platformStatus)) {
-      throw new Error('平台回执与当前发布任务不一致；任务转待核查')
+    const receiptMismatches: string[] = []
+    if (Number(submitted.accountId) !== task.account_id) receiptMismatches.push('账号 ID')
+    if (Number(submitted.queueId) !== task.id) receiptMismatches.push('队列任务 ID')
+    if (String(submitted.productId ?? '') !== task.product_id) receiptMismatches.push('商品 ID')
+    if (!['published', 'submitted_review'].includes(platformStatus)) receiptMismatches.push('平台状态')
+    if (receiptMismatches.length > 0) {
+      await writeSchedulerDiagnostic('platform_receipt_mismatch', {
+        queueId: task.id,
+        accountId: task.account_id,
+        productId: task.product_id,
+        expectedPlatformStatus: ['published', 'submitted_review'],
+        receivedAccountId: submitted.accountId ?? null,
+        receivedQueueId: submitted.queueId ?? null,
+        receivedProductId: submitted.productId ?? null,
+        receivedPlatformStatus: platformStatus,
+        mismatches: receiptMismatches
+      })
+      throw new Error(`平台回执字段不一致（${receiptMismatches.join('、')}）；任务转待核查`)
     }
 
     reportStage('保存平台发布回执', { message: `平台状态：${platformStatus}` })
@@ -403,40 +487,24 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
     console.info(`[自动发布] 任务 #${task.id} 已保存平台状态：${platformStatus}`)
   } catch (error) {
     const message = `${stage}失败：${error instanceof Error ? error.message : String(error)}`
-    if (task) {
-      broadcastProgress({
-        state: 'failed',
-        queueId: task.id,
-        accountId: task.account_id,
-        productName: task.product_name,
-        stage: `${stage}失败`,
-        message,
-        percent: undefined,
-        indeterminate: false,
-        error: message
-      })
-    } else if (requestedQueueId !== undefined) {
-      broadcastProgress({
-        state: 'failed',
-        queueId: requestedQueueId,
-        stage: `${stage}失败`,
-        message,
-        percent: undefined,
-        indeterminate: false,
-        error: message
-      })
-    }
+    const submitFailure = task && submissionStarted
+      ? readCreatorPublishFailure(failedSubmissionResult ?? error, task.id, task.account_id, task.product_id)
+      : undefined
+    const freshFailure = retriedOnFreshPage ? submitFailure : undefined
+    if (submitFailure?.screenshotPath) preparedScreenshotPath = submitFailure.screenshotPath
     if (task) {
       try {
         if (submissionStarted) {
-          const failureStatus = submissionMayHaveBeenAttempted || (finalSubmitStageReached && !submissionAttemptKnown)
-            ? 'submission_uncertain'
-            : 'uploaded_waiting_publish'
+          // A timeout can lose both progress and the final result. Only a matching negative receipt reopens submission.
+          const failureStatus = submitFailure?.confirmedNotSubmitted
+            ? 'uploaded_waiting_publish'
+            : 'submission_uncertain'
           const checkpoint = await runQueueCommand(
             'submit-finish', '--id', String(task.id), '--status', failureStatus, '--error', message,
             ...(typeof preparedScreenshotPath === 'string' && preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : [])
           )
-          failureCheckpointSaved = checkpoint.ok === true && checkpoint.platformStatus === failureStatus
+          failureCheckpointSaved = checkpoint.ok === true && checkpoint.id === task.id &&
+            checkpoint.platformStatus === failureStatus
         } else if (!failureCheckpointSaved && uploadStarted) {
           const failureStatus = submissionMayHaveBeenAttempted || (finalSubmitStageReached && !submissionAttemptKnown)
             ? 'submission_uncertain'
@@ -455,6 +523,20 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       } catch (writeError) {
         console.error(`[自动发布] 任务 #${task.id} 检查点写入失败：${String(writeError)}`)
       }
+    }
+    if (task || requestedQueueId !== undefined) {
+      broadcastProgress({
+        state: 'failed',
+        queueId: task?.id ?? requestedQueueId,
+        accountId: task?.account_id,
+        productName: task?.product_name,
+        stage: `${stage}失败`,
+        message: freshFailure && !failureCheckpointSaved ? `${message}；队列检查点未确认保存` : message,
+        percent: undefined,
+        indeterminate: false,
+        error: message,
+        classification: freshFailure && freshPageFailureClassification(freshFailure, failureCheckpointSaved)
+      })
     }
     // 单项任务已隔离时继续调度；只有队列级故障或隔离检查点无法落库时暂停，防止原任务被重复执行。
     if (!immediate && (!task || !failureCheckpointSaved)) {
@@ -598,9 +680,10 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
   let route = ''
   let stage = '读取单条重发检查点'
   let finalSubmitStageReached = false
-  let submissionMayHaveBeenAttempted = false
-  let submissionAttemptKnown = false
+  let publishDuringPreparation = false
   let checkpointSaved = false
+  let failedSubmissionResult: Record<string, unknown> | undefined
+  let retriedOnFreshPage = false
   const reportStage = (nextStage: string, message = ''): void => {
     stage = nextStage
     broadcastProgress({
@@ -658,8 +741,8 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     }
 
     if (route === 'submit') {
-      reportStage('核对已有投稿并提交', '只核验当前投稿，不重新上传或关联商品')
-      const submitted = await commandManagedBrowser('submit-douyin-publish', {
+      reportStage('自动核对投稿并提交', '优先提交已有投稿；页面不存在或身份不明时自动新开页面重试')
+      let submitted = await commandManagedBrowser('submit-douyin-publish', {
         accountId: task.accountId, queueId, productId: task.productId,
         productName: task.productName, productUrl: task.productUrl,
         videoPath: task.videoPath, description: task.description,
@@ -668,11 +751,36 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
       }, { profileKey: `account-${task.accountId}`, profilePath }, (progress) => {
         reportStage(`手动重发：${progress.stage}`, progress.message ?? '')
       })
-      screenshotPath = typeof submitted.screenshotPath === 'string' ? submitted.screenshotPath : ''
-      if (typeof submitted.submissionAttempted === 'boolean') {
-        submissionMayHaveBeenAttempted = submitted.submissionAttempted
-        submissionAttemptKnown = true
+      if (shouldRetryCreatorPublishOnFreshPage(submitted, queueId, task.accountId, task.productId)) {
+        await writeSchedulerDiagnostic('creator_fresh_page_retry_manual_route', {
+          queueId,
+          accountId: task.accountId,
+          productId: task.productId,
+          reason: String(submitted.retryReason ?? 'CREATOR_POST_MISSING'),
+          submissionAttempted: false,
+          policy: 'manual_route_uses_automatic_fresh_page_recovery'
+        })
+        reportStage('新开投稿页自动重试', '旧投稿页未点击发布；正在同账号重新上传并核对当前任务')
+        retriedOnFreshPage = true
+        screenshotPath = ''
+        submitted = await commandManagedBrowser('prepare-douyin-publish', {
+          accountId: task.accountId,
+          queueId,
+          productId: task.productId,
+          productName: task.productName,
+          productUrl: task.productUrl,
+          videoPath: task.videoPath,
+          description: task.description,
+          selectionSettingsDbPath: getClientPaths().databasePath,
+          autoPublish: true,
+          publishMode: 'submit',
+          forceFreshPage: true,
+          preserveExistingDraft: false
+        }, { profileKey: `account-${task.accountId}`, profilePath }, (progress) => {
+          reportStage(`新页重试：${progress.stage}`, progress.message ?? '')
+        })
       }
+      screenshotPath = readCreatorPublishFailure(submitted, queueId, task.accountId, task.productId).screenshotPath
       if (submitted.isolated === true &&
           submitted.classification === 'CREATOR_COVER_REQUIRED_ISOLATED' &&
           Number(submitted.queueId) === queueId &&
@@ -690,8 +798,10 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
         console.warn(`[手动重发] 任务 #${queueId} 提交阶段再次隔离：${warning}`)
         return
       }
-      if (submitted.ok !== true) throw new Error(String(submitted.error ?? '抖音未确认最终提交'))
-      submissionMayHaveBeenAttempted = true
+      if (submitted.ok !== true) {
+        failedSubmissionResult = submitted
+        throw new Error(String(submitted.error ?? '抖音未确认最终提交'))
+      }
       const platformStatus = String(submitted.platformStatus ?? '')
       if (Number(submitted.accountId) !== task.accountId || Number(submitted.queueId) !== queueId ||
           String(submitted.productId ?? '') !== task.productId ||
@@ -716,22 +826,19 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
 
     reportStage(route === 'resume_upload' ? '恢复已有投稿' : '核实无草稿后重新上传',
       route === 'resume_upload' ? '先核对现有视频，不重新选择文件' : '已获人工确认无草稿，开始新的上传尝试')
+    publishDuringPreparation = task.autoPublish && !manualReviewEnabled
     const prepared = await commandManagedBrowser('prepare-douyin-publish', {
       accountId: task.accountId, queueId, productId: task.productId,
       productName: task.productName, productUrl: task.productUrl,
       videoPath: task.videoPath, description: task.description,
       selectionSettingsDbPath: getClientPaths().databasePath,
-      autoPublish: task.autoPublish && !manualReviewEnabled, resumeAfterUpload: route === 'resume_upload',
+      autoPublish: publishDuringPreparation, resumeAfterUpload: route === 'resume_upload',
       preserveExistingDraft: true
     }, { profileKey: `account-${task.accountId}`, profilePath }, (progress) => {
       if (progress.stage === '提交抖音发布') finalSubmitStageReached = true
       reportStage(`手动重发：${progress.stage}`, progress.message ?? '')
     })
     screenshotPath = typeof prepared.screenshotPath === 'string' ? prepared.screenshotPath : ''
-    if (typeof prepared.submissionAttempted === 'boolean') {
-      submissionMayHaveBeenAttempted = prepared.submissionAttempted
-      submissionAttemptKnown = true
-    }
     if (prepared.isolated === true &&
         ['PUBLISH_VERIFY_OTHER_ROW_ISOLATED', 'CREATOR_COVER_REQUIRED_ISOLATED'].includes(String(prepared.classification ?? '')) &&
         String(prepared.productId ?? '') === task.productId) {
@@ -748,7 +855,10 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
       console.warn(`[手动重发] 任务 #${queueId} 上传阶段再次隔离：${warning}`)
       return
     }
-    if (prepared.ok !== true) throw new Error(String(prepared.error ?? '恢复投稿未完成'))
+    if (prepared.ok !== true) {
+      failedSubmissionResult = prepared
+      throw new Error(String(prepared.error ?? '恢复投稿未完成'))
+    }
     const platformStatus = String(prepared.platformStatus ?? '')
     const heldForReview = platformStatus === 'uploaded_waiting_publish' && prepared.manualPublishRequired === true
     if (Number(prepared.accountId) !== task.accountId || String(prepared.productId ?? '') !== task.productId ||
@@ -757,7 +867,9 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
           : (platformStatus !== 'uploaded_waiting_publish' || prepared.manualPublishRequired !== true))) {
       throw new Error('平台回执与本条重发任务或原自动发布设置不一致；请核查')
     }
-    if (task.autoPublish && !manualReviewEnabled && !heldForReview) submissionMayHaveBeenAttempted = true
+    if (heldForReview && prepared.queueId === queueId && prepared.submissionAttempted === false) {
+      publishDuringPreparation = false
+    }
     reportStage('保存手动重发检查点', `平台状态：${platformStatus}`)
     const finished = await runQueueCommand(
       'upload-finish', '--id', String(queueId), '--status', platformStatus,
@@ -778,6 +890,11 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     console.info(`[手动重发] 任务 #${queueId} 已保存平台状态：${platformStatus}`)
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
+    const submitFailure = task && (route === 'submit' || publishDuringPreparation || finalSubmitStageReached)
+      ? readCreatorPublishFailure(failedSubmissionResult ?? error, queueId, task.accountId, task.productId)
+      : undefined
+    const freshFailure = retriedOnFreshPage ? submitFailure : undefined
+    if (submitFailure?.screenshotPath) screenshotPath = submitFailure.screenshotPath
     const missingPost = (route === 'resume_upload' &&
       /没有找到(?:本账号)?现有(?:的)?创作者中心视频页|未能确认已有视频预览/.test(reason)) ||
       (route === 'submit' && /没有找到本账号现有的创作者中心投稿页/.test(reason))
@@ -785,14 +902,14 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     if (route && !checkpointSaved) {
       try {
         if (route === 'submit') {
-          const failureStatus = submissionMayHaveBeenAttempted ? 'submission_uncertain' : 'uploaded_waiting_publish'
+          const failureStatus = submitFailure?.confirmedNotSubmitted ? 'uploaded_waiting_publish' : 'submission_uncertain'
           const saved = await runQueueCommand(
             'submit-finish', '--id', String(queueId), '--status', failureStatus, '--error', message,
             ...(screenshotPath ? ['--screenshot-path', screenshotPath] : [])
           )
-          checkpointSaved = saved.ok === true
+          checkpointSaved = saved.ok === true && saved.id === queueId && saved.platformStatus === failureStatus
         } else if (route === 'resume_upload' || route === 'upload_new') {
-          const failureStatus = submissionMayHaveBeenAttempted || (finalSubmitStageReached && !submissionAttemptKnown)
+          const failureStatus = submitFailure && !submitFailure.confirmedNotSubmitted
             ? 'submission_uncertain'
             : finalSubmitStageReached ? 'uploaded_waiting_publish' : 'needs_review'
           const saved = await runQueueCommand(
@@ -805,13 +922,17 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
         console.error(`[手动重发] 任务 #${queueId} 失败检查点无法保存：${String(writeError)}`)
       }
     }
+    const canConfirmNoDraft = !freshFailure && missingPost && checkpointSaved &&
+      (!submitFailure || submitFailure.confirmedNotSubmitted)
     broadcastProgress({
       state: 'failed', queueId, accountId: task?.accountId, productName: task?.productName,
       stage: `${stage}失败`,
       message: checkpointSaved || !route ? message : `${message}；失败检查点保存失败，请先核对队列状态`,
       error: message, percent: undefined, indeterminate: false,
-      classification: missingPost && checkpointSaved ? 'MANUAL_RETRY_EXISTING_POST_NOT_FOUND' : undefined,
-      canConfirmNoDraft: missingPost && checkpointSaved
+      classification: freshFailure
+        ? freshPageFailureClassification(freshFailure, checkpointSaved)
+        : canConfirmNoDraft ? 'MANUAL_RETRY_EXISTING_POST_NOT_FOUND' : undefined,
+      canConfirmNoDraft
     })
     console.error(`[手动重发] 任务 #${queueId} 失败：${message}`)
   }

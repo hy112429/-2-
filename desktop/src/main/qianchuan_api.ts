@@ -248,7 +248,10 @@ export async function resolveAuthorizedAweme(
 
 /** 只收集 HTTPS 直链，并在达到本轮额度后停止分页。 */
 export async function queryPlayableVideos(
-  params: { advertiserId: string; productId: string; awemeId: string; maxVideos: number; maxPages?: number }
+  params: {
+    advertiserId: string; productId: string; awemeId: string; maxVideos: number
+    maxPages?: number; excludedVideoIds?: ReadonlySet<string>
+  }
 ): Promise<Video[]> {
   const maxVideos = Math.max(0, Math.min(Math.trunc(params.maxVideos), 3))
   if (!maxVideos) return []
@@ -267,6 +270,7 @@ export async function queryPlayableVideos(
       try { parsed = new URL(video.url) } catch { continue }
       if (parsed.protocol !== 'https:' || parsed.username || parsed.password) continue
       const key = video.videoId || video.awemeItemId || parsed.toString()
+      if (params.excludedVideoIds?.has(video.videoId) || params.excludedVideoIds?.has(video.awemeItemId)) continue
       if (!found.has(key)) found.set(key, video)
       if (found.size >= maxVideos) break
     }

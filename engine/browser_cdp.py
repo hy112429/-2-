@@ -23,7 +23,10 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from playwright.sync_api import Browser, BrowserContext, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+from playwright.sync_api import (
+    Browser, BrowserContext, Error as PlaywrightError, Page,
+    TimeoutError as PlaywrightTimeoutError, sync_playwright,
+)
 
 try:
     import jieba.posseg as jieba_posseg
@@ -66,6 +69,7 @@ ALLOWED_OPEN_HOSTS = (
 DOUYIN_CREATOR_UPLOAD_URL = "https://creator.douyin.com/creator-micro/content/post/video?enter_from=publish_page"
 DOUYIN_CREATOR_POST_PATH = "/creator-micro/content/post/video"
 BAIYING_SELECTION_CART_URL = "https://buyin.jinritemai.com/dashboard/merch-picking-cart"
+BAIYING_CART_QUERY_PATH = "/selection_cart_pc_api/card/m_get_card"
 BAIYING_SELECTION_LIBRARY_URL = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
 BAIYING_LOGIN_CHECK_URL = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
 SEARCHBOX_RECOVERY_RETRIES = 2
@@ -233,6 +237,7 @@ MATERIAL_LIST_CACHE_TTL_SECONDS = 15 * 60
 MATERIAL_LIST_CACHE_MAX_ENTRIES = 256
 BAIYING_RATE_LIMIT_COOLDOWN_SECONDS = 60
 DETAIL_ANALYSIS_TIMEOUT_SECONDS = 45
+BAIYING_DECISION_DETAIL_ATTEMPT_TIMEOUT_MS = 15_000
 DETAIL_CATEGORY_READ_TIMEOUT_SECONDS = 12
 DETAIL_ANALYSIS_INTERVAL_MS = 1_000
 DETAIL_PAYLOAD_CACHE_TTL_SECONDS = 10 * 60
@@ -284,6 +289,11 @@ _PROFILE_RATE_LIMIT_UNTIL = 0.0
 
 class RecoverablePrioritySourceReadError(RuntimeError):
     """来源页未能读到列表结构；按本轮候选策略安全跳过该来源。"""
+
+
+class BaiyingCollectorPageBlocked(RuntimeError):
+    def __init__(self, message: str) -> None:
+        super().__init__(f"BAIYING_COLLECTOR_PAGE_BLOCKED：{message}")
 
 
 class CandidateDetailClickBlockedError(RuntimeError):
@@ -1148,6 +1158,69 @@ def _creator_card_short_title(card_text: str) -> str:
     return match.group(1).strip() if match else ""
 
 
+def _creator_product_dialog_identity(
+    dialog: Any,
+    product_id: str = "",
+    product_url: str = "",
+    product_name: str = "",
+) -> tuple[bool, str]:
+    """从商品编辑弹窗自身核对当前商品，优先使用精确 ID/链接。"""
+    try:
+        metadata = dialog.evaluate("""el => {
+            const text = String(el.innerText || '').replace(/\\s+/g, ' ').trim();
+            const hrefs = Array.from(el.querySelectorAll('a[href]'))
+                .map(link => String(link.href || '')).filter(Boolean);
+            const values = Array.from(el.querySelectorAll('input, textarea, [contenteditable="true"]'))
+                .map(node => String(node.value || node.textContent || '').trim()).filter(Boolean);
+            const attributes = Array.from(el.querySelectorAll('*')).flatMap(node =>
+                ['data-product-id', 'data-productid', 'data-item-id', 'data-goods-id', 'data-id', 'data-url', 'data-href']
+                    .map(name => String(node.getAttribute?.(name) || '')).filter(Boolean)
+            );
+            return {text, hrefs, values, attributes};
+        }""")
+    except Exception as error:
+        return False, f"商品编辑弹窗身份字段读取失败：{type(error).__name__}"
+    if not isinstance(metadata, dict):
+        return False, "商品编辑弹窗身份字段为空"
+
+    dialog_text = " ".join(str(metadata.get("text") or "").split())
+    hrefs = [str(value).strip() for value in metadata.get("hrefs", []) if str(value).strip()]
+    values = [str(value).strip() for value in metadata.get("values", []) if str(value).strip()]
+    attributes = [str(value).strip() for value in metadata.get("attributes", []) if str(value).strip()]
+    expected_id = str(product_id or "").strip()
+    expected_url = str(product_url or "").strip()
+    if expected_id:
+        href_product_ids = sorted({
+            value for href in hrefs
+            for value in re.findall(r"(?<!\d)\d{8,20}(?!\d)", href)
+        })
+        if href_product_ids and expected_id not in href_product_ids:
+            return False, f"弹窗链接商品 ID 与当前任务不一致；弹窗链接商品 ID={','.join(href_product_ids[:3])}"
+        identity_urls = [*hrefs, *values, *attributes]
+        if expected_url and any(_product_url_matches_product(value, expected_id) for value in identity_urls):
+            return True, "弹窗内链接包含当前商品 ID"
+        identity_values = [dialog_text, *attributes, *hrefs, *values]
+        if any(re.search(rf"(?<!\d){re.escape(expected_id)}(?!\d)", value) for value in identity_values):
+            return True, "弹窗身份字段包含当前商品 ID"
+        visible_ids = sorted({
+            value for source in identity_values
+            for value in re.findall(r"(?<!\d)\d{8,20}(?!\d)", source)
+        })
+        if visible_ids:
+            return False, f"弹窗身份字段未包含当前商品 ID；弹窗可见商品 ID={','.join(visible_ids[:3])}"
+
+    expected_name = " ".join(str(product_name or "").split())
+    if expected_name and expected_name in dialog_text:
+        return True, "弹窗原标题包含当前商品名称"
+
+    visible_ids = sorted({
+        value for source in (dialog_text, *attributes, *hrefs, *values)
+        for value in re.findall(r"(?<!\d)\d{8,20}(?!\d)", source)
+    })
+    suffix = f"；弹窗可见商品 ID={','.join(visible_ids[:3])}" if visible_ids else "；弹窗未暴露商品 ID"
+    return False, f"弹窗原标题或商品 ID 与当前任务不一致{suffix}"
+
+
 def _creator_product_edit_modal(page: Page) -> Optional[Any]:
     """只识别当前可见的“编辑商品”弹窗，避免误填投稿页的其他输入框。"""
     for selector in (".semi-modal", "[role='dialog']"):
@@ -1172,6 +1245,8 @@ def _fill_creator_product_short_title(
     description: str = "",
     expected_short_title: Optional[str] = None,
     banned_words: Sequence[str] = (),
+    expected_product_id: str = "",
+    expected_product_url: str = "",
 ) -> str:
     # 新版页面点击“添加链接”就先弹必填短标题；旧版则先显示卡片，再点“编辑”。
     # 两种入口都先确认当前弹窗的原标题，完成后才允许核验商品关联。
@@ -1205,10 +1280,14 @@ def _fill_creator_product_short_title(
     if dialog is None:
         raise RuntimeError("添加链接后没有出现当前商品的编辑弹窗或可编辑商品卡片；未点击发布")
 
-    expected_name = " ".join(product_name.strip().split())
-    dialog_text = " ".join((dialog.inner_text(timeout=2_000) or "").split())
-    if not expected_name or expected_name not in dialog_text:
-        raise RuntimeError("编辑商品弹窗的原标题与当前队列商品不一致；未填写短标题或点击发布")
+    identity_ok, identity_reason = _creator_product_dialog_identity(
+        dialog,
+        expected_product_id,
+        expected_product_url,
+        product_name,
+    )
+    if not identity_ok:
+        raise RuntimeError(f"{identity_reason}；未填写短标题或点击发布")
     field = _creator_product_short_title_field(dialog)
     if field is None:
         raise RuntimeError("商品编辑框中没有唯一识别到“商品短标题”；未点击发布")
@@ -1464,7 +1543,9 @@ def _click_unique_visible_text(page: Page, text: str, description: str, timeout_
     return matches[0]
 
 
-def _baiying_cart_page(context: BrowserContext) -> Page:
+def _baiying_cart_page(
+    context: BrowserContext, *, bring_to_front: bool = True, navigation_timeout_ms: int = 60_000
+) -> Page:
     page = next((
         candidate for candidate in reversed(context.pages)
         if not candidate.is_closed()
@@ -1472,11 +1553,16 @@ def _baiying_cart_page(context: BrowserContext) -> Page:
         and urlparse(candidate.url).path.rstrip("/") == "/dashboard/merch-picking-cart"
     ), None)
     if page is None:
-        page = _tracked_new_page(context, "baiying_cart")
-        page.goto(BAIYING_SELECTION_CART_URL, wait_until="domcontentloaded", timeout=60_000)
+        browser = context.browser
+        if isinstance(browser, Browser):
+            page = _create_background_page(context, browser)
+        else:
+            page = _tracked_new_page(context, "baiying_cart")
+        page.goto(BAIYING_SELECTION_CART_URL, wait_until="domcontentloaded", timeout=navigation_timeout_ms)
     else:
         _track_reused_page(context, "baiying_cart")
-    page.bring_to_front()
+    if bring_to_front:
+        page.bring_to_front()
     try:
         body = page.locator("body").inner_text(timeout=5_000)
     except Exception:
@@ -1637,8 +1723,14 @@ def _baiying_row_snapshot(page: Page, max_rows: int = 2) -> str:
     return "未找到可见商品行（所有已知行选择器均为 0）"
 
 
-def _locate_baiying_product_row(page: Page, product_id: str, product_title: str) -> tuple[Any, str]:
-    """百应已按商品 ID 查询；优先识别 ID/标题行，页面身份线索缺失时信任查询结果行。"""
+def _locate_baiying_product_row(
+    page: Page,
+    product_id: str,
+    product_title: str,
+    *,
+    require_exact_product_id: bool = False,
+) -> tuple[Any, str]:
+    """百应已按商品 ID 查询；回读场景可强制要求行内暴露同一商品 ID。"""
     diagnostics: list[str] = []
     sampled_visible_rows = False
     fallback_row: Optional[Dict[str, Any]] = None
@@ -1707,6 +1799,11 @@ def _locate_baiying_product_row(page: Page, product_id: str, product_title: str)
         try:
             selected = _select_baiying_product_row(visible_rows)
         except RuntimeError as error:
+            if require_exact_product_id and not any(row.get("matchesProductId") for row in visible_rows):
+                raise WrongBaiyingProductRow(
+                    product_id,
+                    "选品车查询结果未暴露与目标一致的商品 ID；未按标题或单行回退确认",
+                ) from error
             if not any(row.get("matchesProductId") for row in visible_rows):
                 actionable_rows = [row for row in visible_rows
                                    if len(_visible_exact_text(row["locator"], "去带货")) == 1]
@@ -1739,6 +1836,11 @@ def _locate_baiying_product_row(page: Page, product_id: str, product_title: str)
                 f"候选行样本={row_samples}"
             ) from error
 
+        if require_exact_product_id and not selected.get("matchesProductId"):
+            raise WrongBaiyingProductRow(
+                product_id,
+                "选品车查询结果仅匹配商品标题，未暴露与目标一致的商品 ID；拒绝按标题确认加车",
+            )
         selected_ids = _row_identity_product_ids(
             selected.get("domIdentityHints") if "domIdentityHints" in selected else selected.get("identityHints")
         )
@@ -1755,11 +1857,171 @@ def _locate_baiying_product_row(page: Page, product_id: str, product_title: str)
         return selected["locator"], f"按{identity}命中 1 行；候选行数 {len(visible_rows)}；rowKey={row_key}"
 
     if fallback_row is not None:
+        if require_exact_product_id:
+            raise WrongBaiyingProductRow(
+                product_id,
+                "选品车查询结果未暴露目标商品 ID；拒绝采用无 ID 的首行回退",
+            )
         row_key = str(fallback_row.get("rowKey") or "未提供")[:48]
         return fallback_row["locator"], (
             f"按商品 ID 查询后采用百应当前结果行；不再要求页面重复暴露商品 ID；rowKey={row_key}"
         )
     raise RuntimeError("百应按商品 ID 查询后没有可操作的结果行；诊断：" + "；".join(diagnostics[:3]))
+
+
+def _baiying_cart_query_matches(request: Any, product_id: str) -> bool:
+    url = urlparse(request.url)
+    if (
+        url.scheme != "https"
+        or url.hostname != "buyin.jinritemai.com"
+        or url.path != BAIYING_CART_QUERY_PATH
+        or request.method != "POST"
+    ):
+        return False
+    body = _request_post_body(request)
+    keyword = body.get("key_word") if isinstance(body, dict) else None
+    return type(keyword) in (str, int) and str(keyword) == product_id
+
+
+def _baiying_cart_response_match_count(response: Any, product_id: str) -> int:
+    if not response.ok:
+        raise RuntimeError(f"选品车查询失败（HTTP {response.status}）")
+    try:
+        payload = response.json()
+    except Exception as error:
+        raise RuntimeError("选品车查询响应不是可读取的 JSON") from error
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if type(code) not in (int, str) or code not in (0, "0"):
+        code_text = str(code) if isinstance(code, (int, str)) else ""
+        code_label = code_text if re.fullmatch(r"-?\d{1,12}", code_text) else "未知"
+        raise RuntimeError(f"选品车查询未成功（百应业务码 {code_label}）")
+    data = payload.get("data")
+    groups = data.get("cart_view_card") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        raise RuntimeError("选品车查询响应缺少商品列表")
+    matches = 0
+    for group in groups:
+        cards = group.get("cards") if isinstance(group, dict) else None
+        if not isinstance(cards, list):
+            raise RuntimeError("选品车查询响应中的商品列表结构无法识别")
+        for card in cards:
+            product = card.get("product_card") if isinstance(card, dict) else None
+            item_id = product.get("product_id") if isinstance(product, dict) else None
+            if type(item_id) not in (str, int) or not re.fullmatch(r"\d{8,20}", str(item_id)):
+                raise RuntimeError("选品车查询响应中的商品记录缺少可核对的商品 ID")
+            if str(item_id) == product_id:
+                matches += 1
+    return matches
+
+
+def _confirm_baiying_cart_product(
+    context: BrowserContext,
+    product_id: str,
+    product_title: str,
+    progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    *,
+    single_query: bool = False,
+) -> tuple[Page, str]:
+    """在同一账号的百应选品车中按精确商品 ID回读加车结果。
+
+    该查询只用于加车后的结果确认，不回到选品广场，也不会再次点击加车。
+    回读失败时由调用方保留 ``cartAttempted``，避免把未知结果释放后重复操作。
+    """
+    expected_id = str(product_id or "").strip()
+    if not re.fullmatch(r"\d{8,20}", expected_id):
+        raise RuntimeError("加车回读缺少有效商品 ID；未确认结果")
+    cart_page = (
+        _baiying_cart_page(context, bring_to_front=False, navigation_timeout_ms=12_000)
+        if single_query else _baiying_cart_page(context, bring_to_front=False)
+    )
+    search_field: Optional[Any] = None
+    search_error: Optional[Exception] = None
+    deadline = time.monotonic() + (5 if single_query else 10)
+    while time.monotonic() < deadline:
+        try:
+            search_field = _baiying_product_search_field(cart_page, expected_id)
+            break
+        except RuntimeError as error:
+            search_error = error
+            cart_page.wait_for_timeout(250)
+    if search_field is None:
+        raise RuntimeError(str(search_error or "选品车搜索框等待超时；未确认加车结果")) from search_error
+    attempts = 1 if single_query else 2
+    last_reason = ""
+    for query_attempt in range(1, attempts + 1):
+        if query_attempt > 1:
+            _report_operation_progress(
+                progress,
+                "百应选品车回读重查中",
+                index=1,
+                total=1,
+                message=f"商品 ID {expected_id} 首次回读未确认，正在对同一商品只读重查一次",
+                product_id=product_id,
+                product_title=product_title,
+            )
+            cart_page.wait_for_timeout(450)
+        if cart_page.is_closed() or cart_page.url.split("?", 1)[0].rstrip("/") != BAIYING_SELECTION_CART_URL:
+            raise RuntimeError("百应选品车已关闭或离开选品车页面；未确认加车结果")
+        prompt_kind, prompt_text = _visible_baiying_prompt(cart_page)
+        if prompt_kind:
+            raise RuntimeError(f"百应选品车查询前出现平台提示：{_safe_diagnostic_text(prompt_text, 250)}")
+        search_field.fill(expected_id, timeout=5_000)
+        if (search_field.input_value(timeout=2_000) or "").strip() != expected_id:
+            raise RuntimeError("选品车商品 ID 搜索条件没有准确填入；未确认加车结果")
+        query_buttons = _visible_exact_text(cart_page, "查询")
+        if len(query_buttons) != 1:
+            raise RuntimeError("选品车中没有唯一识别到商品查询按钮；未确认加车结果")
+
+        # 记录新发出的请求并等待其响应体完成，排除上一轮仍在途的响应。
+        issued_requests: set[Any] = set()
+
+        def record_query(request: Any) -> None:
+            if _baiying_cart_query_matches(request, expected_id):
+                issued_requests.add(request)
+
+        cart_page.on("request", record_query)
+        try:
+            with cart_page.expect_event(
+                "requestfinished", predicate=lambda request: request in issued_requests, timeout=8_000,
+            ) as pending_query:
+                try:
+                    query_buttons[0].click(timeout=4_000)
+                except Exception as error:
+                    raise RuntimeError(
+                        f"选品车商品查询按钮点击失败：{_safe_diagnostic_text(error, 320)}"
+                    ) from error
+            response = pending_query.value.response()
+        except PlaywrightTimeoutError:
+            last_reason = "等待本次商品 ID 对应的选品车查询响应超时"
+            continue
+        finally:
+            cart_page.remove_listener("request", record_query)
+
+        if response is None:
+            last_reason = "本次选品车查询没有返回响应"
+            continue
+        matches = _baiying_cart_response_match_count(response, expected_id)
+        if matches > 1:
+            raise RuntimeError(f"选品车查询响应中目标商品 ID 匹配 {matches} 条；无法唯一确认")
+        if matches == 0:
+            last_reason = "本次选品车查询响应未返回目标商品 ID"
+            continue
+        _report_operation_progress(
+            progress,
+            "百应选品车回读完成",
+            index=query_attempt,
+            total=attempts,
+            percent=100,
+            message=f"同账号选品车已唯一确认商品 ID {expected_id}",
+            product_id=product_id,
+            product_title=product_title,
+        )
+        return cart_page, f"选品车查询响应唯一命中精确商品 ID {expected_id}"
+
+    raise RuntimeError(
+        f"同账号选品车未能唯一确认商品 ID {expected_id}；未把本商品计为成功，也未释放待核查结果。"
+        f"最后回读信息：{last_reason}"
+    )
 
 
 def _copy_baiying_product_link(
@@ -2048,7 +2310,8 @@ def _baiying_dialog_creator_actions(dialog: Any) -> list[Any]:
 
 def _open_creator_directly(context: BrowserContext, page: Optional[Page] = None) -> Page:
     """复制链接已按商品 ID 核验后，使用同账号浏览器打开官方投稿地址。"""
-    page = page or context.new_page()
+    # 新页必须进入生命周期统计；调用方用这个入口时表示不能继续复用可能残留旧稿的页面。
+    page = page or _tracked_new_page(context, "creator_fresh")
     try:
         page.goto(DOUYIN_CREATOR_UPLOAD_URL, wait_until="commit", timeout=45_000)
     except Exception as error:
@@ -2129,10 +2392,23 @@ def _open_creator_from_baiying(
             and not _is_creator_publish_page(page.url)
             and not any(marker in page.url.lower() for marker in ("/login", "/passport/"))
         ]
-        if len(creator_intermediate) == 1 and len(new_pages) + len(changed_pages) == 1:
-            _report_operation_progress(
-                progress, "打开创作者中心投稿页", message="已到创作者中心，正在进入视频投稿页"
-            )
+        only_creator_transition = len(new_pages) + len(changed_pages) == 1
+        creator_with_library = False
+        if len(new_pages) == 2 and not changed_pages:
+            library_url = urlparse(BAIYING_SELECTION_LIBRARY_URL)
+            observed_routes = {
+                (url.scheme, url.netloc.lower(), url.path.rstrip("/"))
+                for url in (urlparse(page.url) for page in new_pages)
+            }
+            # 百应可同时打开选品库和创作中间页，两张新页必须都与已知路由匹配。
+            creator_with_library = observed_routes == {
+                ("https", "creator.douyin.com", "/creator-micro/content/upload"),
+                (library_url.scheme, library_url.netloc, library_url.path),
+            }
+        if len(creator_intermediate) == 1 and (only_creator_transition or creator_with_library):
+            message = ("已确认创作中间页和同时打开的百应选品库，正在进入视频投稿页"
+                       if creator_with_library else "已到创作者中心，正在进入视频投稿页")
+            _report_operation_progress(progress, "打开创作者中心投稿页", message=message)
             return _open_creator_directly(context, creator_intermediate[0])
         if new_pages or changed_pages or not dialog_still_visible:
             observed = [urlparse(page.url).path[:80] for page in [*new_pages, *changed_pages]]
@@ -2385,6 +2661,27 @@ class PublishSubmissionError(RuntimeError):
         self.submission_attempted = submission_attempted
 
 
+class CreatorVideoIdentityUnknown(PublishSubmissionError):
+    """提交前无法确认当前投稿就是队列视频；允许上层自动新开页重试一次。"""
+
+    retry_on_fresh_page = True
+    retry_reason = "CREATOR_VIDEO_IDENTITY_UNKNOWN"
+
+
+class CreatorPostMissing(PublishSubmissionError):
+    """没有可复用的旧投稿页；可安全转为同账号新页完整重试。"""
+
+    retry_on_fresh_page = True
+    retry_reason = "CREATOR_POST_MISSING"
+
+
+class CreatorLayoutBlocked(PublishSubmissionError):
+    """最终发布按钮被创作者中心布局覆盖；未确认点击前允许安全恢复。"""
+
+    retry_on_fresh_page = True
+    retry_reason = "CREATOR_LAYOUT_BLOCKED"
+
+
 class CreatorCoverRequirementBlocked(PublishSubmissionError):
     """平台明确因缺少封面阻止提交；隔离当前任务并以弱提示留痕。"""
 
@@ -2416,6 +2713,110 @@ def _creator_cover_requirement_blocked(text: str) -> bool:
         "未设置封面",
         "需要设置封面",
     ))
+
+
+def _creator_publish_hit_test(button: Any, blank_point: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """读取发布按钮命中情况，并在已知侧栏遮挡时寻找可安全点击的空白处。"""
+    try:
+        raw = button.evaluate(r"""(element, requestedPoint) => {
+          const siderSelector = '.douyin-creator-master-layout-sider, aside[class*="sider-"]';
+          const interactiveSelector = [
+            'button', 'a', 'input', 'textarea', 'select', 'label', 'summary', 'iframe',
+            'video', 'audio', 'canvas', 'header', 'nav', 'footer', '[tabindex]',
+            '[contenteditable]:not([contenteditable="false"])', '[onclick]', '[aria-haspopup]',
+            '[role]:not([role="main"]):not([role="region"]):not([role="presentation"]):not([role="none"])'
+          ].join(',');
+          const rect = element.getBoundingClientRect();
+          const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+          if (!top) return {probeError: '发布按钮中心点不在可点击视口内'};
+          if (top === element || element.contains(top)) return {blocked: false};
+          const sider = top.closest(siderSelector);
+          const result = {
+            blocked: true,
+            topTag: top.tagName.toLowerCase(),
+            topClass: String(top.className || '').slice(0, 180),
+            knownSider: Boolean(sider),
+            safePoint: null
+          };
+          if (!sider) return result;
+
+          const bounds = sider.getBoundingClientRect();
+          const isSafeBlank = ({x, y}) => {
+            if (x < 4 || y < 4 || x >= innerWidth - 4 || y >= innerHeight - 4) return false;
+            if (x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom) return false;
+            const hit = document.elementFromPoint(x, y);
+            if (!hit || !hit.matches('div, main, section, article, body, html') ||
+                hit.closest(siderSelector) || hit.closest(interactiveSelector)) return false;
+            if ([...hit.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim())) return false;
+            for (let node = hit; node; node = node.parentElement) {
+              if (node.onclick || node.onpointerdown || node.onmousedown ||
+                  ['pointer', 'text'].includes(getComputedStyle(node).cursor)) return false;
+            }
+            return true;
+          };
+          if (requestedPoint) {
+            if (isSafeBlank(requestedPoint)) result.safePoint = requestedPoint;
+            return result;
+          }
+          for (const xRatio of [.78, .88, .94, .68, .58, .46, .34, .22]) {
+            for (const yRatio of [.52, .62, .42, .72, .32, .82, .22, .88]) {
+              const point = {x: Math.round(innerWidth * xRatio), y: Math.round(innerHeight * yRatio)};
+              if (isSafeBlank(point)) {
+                result.safePoint = point;
+                return result;
+              }
+            }
+          }
+          return result;
+        }""", blank_point, timeout=1_000)
+        return raw if isinstance(raw, dict) else {"probeError": "发布按钮命中检测未返回对象"}
+    except Exception as error:
+        return {"probeError": _safe_diagnostic_text(error, 240)}
+
+
+def _creator_dismiss_blocking_sider(page: Page, button: Any) -> None:
+    """已知侧栏覆盖时只点击一次经验证的侧栏外空白区，再核对发布按钮。"""
+    hit = _creator_publish_hit_test(button)
+    if hit.get("probeError"):
+        raise CreatorLayoutBlocked(f"发布按钮命中检测失败；未点击发布。原因：{hit['probeError']}", False)
+    if hit.get("blocked") is not True:
+        return
+    if not hit.get("knownSider"):
+        blocker = hit.get("topClass") or hit.get("topTag")
+        raise CreatorLayoutBlocked(
+            f"发布按钮被未知页面覆盖层拦截；未点击发布。覆盖层={_safe_diagnostic_text(blocker, 180)}",
+            False,
+        )
+    point = hit.get("safePoint")
+    if not isinstance(point, dict):
+        raise CreatorLayoutBlocked("创作者中心侧栏遮挡发布按钮，未找到可安全点击的空白处；未点击发布", False)
+    try:
+        page.mouse.move(point["x"], point["y"])
+        checked = _creator_publish_hit_test(button, point)
+        if not checked.get("probeError") and checked.get("blocked") is False:
+            return
+        if checked.get("safePoint") != point:
+            raise CreatorLayoutBlocked("鼠标移动后侧栏外的空白处发生变化；未点击发布", False)
+        page.mouse.click(point["x"], point["y"])
+        deadline = time.monotonic() + 1.5
+        while True:
+            checked = _creator_publish_hit_test(button)
+            if not checked.get("probeError") and checked.get("blocked") is False:
+                return
+            if time.monotonic() >= deadline:
+                break
+            page.wait_for_timeout(100)
+    except CreatorLayoutBlocked:
+        raise
+    except Exception as error:
+        raise CreatorLayoutBlocked(
+            f"点击侧栏外空白处或复查按钮时失败；未点击发布。原因：{_safe_diagnostic_text(error, 240)}", False
+        ) from error
+    if checked.get("probeError"):
+        raise CreatorLayoutBlocked(
+            f"点击侧栏外空白处后无法复查发布按钮；未点击发布。原因：{checked['probeError']}", False
+        )
+    raise CreatorLayoutBlocked("点击侧栏外空白处后，发布按钮仍被覆盖；未点击发布", False)
 
 
 def _publish_creator_post(
@@ -2451,15 +2852,19 @@ def _publish_creator_post(
         initial_text = " ".join((page.locator("body").inner_text(timeout=1_000) or "").split())
     except Exception:
         initial_text = ""
+    _creator_dismiss_blocking_sider(page, publish_buttons.first)
+    bound_upload = getattr(page, "_touguang_creator_upload_file", None)
+    if isinstance(bound_upload, tuple):
+        _require_creator_bound_upload(page, bound_upload[0])
     try:
-        # 点击调用本身发生超时也视为可能已提交，禁止自动再次点击。
         publish_buttons.first.click(timeout=10_000)
     except Exception as error:
+        # 一旦调用真实点击，事后的页面命中情况不能证明平台没收到点击。
         raise PublishSubmissionError(f"点击最终发布按钮时结果不确定：{error}", True) from error
 
     try:
         deadline = time.monotonic() + 60
-        confirmation_clicked = False
+        confirmation_attempted = False
         latest_text = ""
         success_markers = ("发布成功", "作品已发布", "作品发布成功", "发布完成")
         submitted_markers = ("提交成功", "作品已提交", "已提交审核", "提交审核中", "作品审核中")
@@ -2472,13 +2877,20 @@ def _publish_creator_post(
                     if not _is_visible(dialog):
                         continue
                     dialog_text = " ".join((dialog.inner_text(timeout=500) or "").split())
-                    if "确认发布" in dialog_text and not confirmation_clicked:
+                    if "确认发布" in dialog_text and not confirmation_attempted:
                         confirm = dialog.get_by_role("button", name="确认发布", exact=True)
                         if confirm.count() == 1 and confirm.first.is_enabled():
-                            confirm.first.click(timeout=5_000)
-                            confirmation_clicked = True
+                            confirmation_attempted = True
+                            try:
+                                confirm.first.click(timeout=5_000)
+                            except Exception as error:
+                                raise PublishSubmissionError(
+                                    f"点击“确认发布”后结果不确定：{_safe_diagnostic_text(error, 300)}", True
+                                ) from error
                             break
                 latest_text = " ".join((page.locator("body").inner_text(timeout=1000) or "").split())
+            except PublishSubmissionError:
+                raise
             except Exception:
                 latest_text = ""
             if any(marker in latest_text and marker not in initial_text for marker in submitted_markers):
@@ -2508,6 +2920,149 @@ def _publish_creator_post(
         raise PublishSubmissionError(str(error), True) from error
 
 
+def _creator_upload_identity(page: Page, video_path: Path) -> tuple[bool, str]:
+    """在当前投稿页回读本次上传文件身份，不把预览存在误当成目标视频。"""
+    expected_name = video_path.name
+    try:
+        body = page.locator("body").inner_text(timeout=1500)
+    except Exception:
+        body = ""
+    compact = " ".join(str(body or "").split())
+    if expected_name and expected_name in compact:
+        return True, "页面文本包含队列视频文件名"
+
+    try:
+        input_names = page.locator("input[type='file']").evaluate_all(
+            """nodes => nodes.flatMap(node => Array.from(node.files || []).map(file => String(file.name || '')))
+                .filter(Boolean)"""
+        )
+        if expected_name and any(str(value) == expected_name for value in input_names or []):
+            return True, "文件选择器回读包含队列视频文件名"
+    except Exception:
+        pass
+
+    try:
+        metadata = page.evaluate("""() => {
+            const nodes = [
+                ...document.querySelectorAll('video'),
+                ...document.querySelectorAll('[data-file-name],[data-filename],[data-uploaded-file-name]')
+            ];
+            const values = [];
+            for (const node of nodes) {
+                for (const name of ['data-file-name', 'data-filename', 'data-uploaded-file-name', 'aria-label', 'title']) {
+                    const value = String(node.getAttribute?.(name) || '').trim();
+                    if (value) values.push(value);
+                }
+            }
+            return Array.from(new Set(values));
+        }""")
+        if expected_name and any(str(value) == expected_name for value in metadata or []):
+            return True, "上传预览元数据包含队列视频文件名"
+    except Exception:
+        pass
+    return False, "页面文本、文件选择器和上传预览元数据均未回读队列视频文件名"
+
+
+CreatorUploadFile = tuple[int, Optional[int], str, Path]
+
+
+def _bind_creator_upload_file(page: Page, file_input: Any, upload_file: CreatorUploadFile) -> None:
+    video_path = upload_file[3]
+    file_stat = video_path.stat()
+    token = os.urandom(16).hex()
+    # 路径只保存在本机桥接；网页只观察已选择文件及预览是否被替换。
+    setattr(page, "_touguang_creator_upload_file", None)
+    file_input.evaluate("""(input, {token, name, size}) => {
+      const key = '__touguangCreatorUploadFile';
+      window[key]?.stop();
+      const root = document.documentElement;
+      const previewSources = () => new Set(Array.from(document.querySelectorAll('video'), video =>
+        video.srcObject || (video.getAttribute('src') && video.src) || video.currentSrc
+      ).filter(Boolean));
+      const previousSources = previewSources();
+      const listener = new AbortController();
+      let selectedFile = null;
+      let replaced = false;
+      let preview = null;
+      const observeFile = event => {
+        const target = event.target;
+        if (!(target instanceof HTMLInputElement) || target.type !== 'file') return;
+        const files = Array.from(target.files || []);
+        const isVideoInput = target === input || /video|[.]mp4/i.test(target.accept) ||
+          files.some(file => file.type.startsWith('video/') || /[.]mp4$/i.test(file.name));
+        if (!isVideoInput) return;
+        const [file] = files;
+        if (selectedFile) {
+          if (files.length !== 1 || file !== selectedFile) replaced = true;
+        } else if (target === input && files.length === 1 && file.name === name && file.size === size) {
+          selectedFile = file;
+        } else {
+          replaced = true;
+        }
+      };
+      for (const eventName of ['input', 'change']) {
+        window.addEventListener(eventName, observeFile, {capture: true, signal: listener.signal});
+      }
+      window[key] = {
+        token,
+        stop: () => listener.abort(),
+        confirm: () => {
+          const sources = previewSources();
+          if (root !== document.documentElement || !selectedFile || replaced || sources.size !== 1) return false;
+          const source = sources.values().next().value;
+          if (previousSources.has(source)) return false;
+          preview = source;
+          return true;
+        },
+        matches: () => {
+          const sources = previewSources();
+          return root === document.documentElement && !replaced && preview !== null &&
+            sources.size === 1 && sources.has(preview);
+        }
+      };
+    }""", {"token": token, "name": video_path.name, "size": file_stat.st_size})
+    setattr(page, "_touguang_creator_upload_file", (upload_file, token, file_stat.st_size, file_stat.st_mtime_ns))
+
+
+def _creator_bound_upload_matches(page: Page, upload_file: CreatorUploadFile, *, confirm: bool = False) -> bool:
+    record = getattr(page, "_touguang_creator_upload_file", None)
+    if not isinstance(record, tuple) or record[0] != upload_file:
+        return False
+    _, token, size, mtime = record
+    try:
+        file_stat = upload_file[3].stat()
+        if (file_stat.st_size, file_stat.st_mtime_ns) != (size, mtime):
+            return False
+        return page.evaluate("""({token, confirm}) => {
+          const record = window.__touguangCreatorUploadFile;
+          return record?.token === token && (confirm ? record.confirm() : record.matches());
+        }""", {"token": token, "confirm": confirm}) is True
+    except (OSError, PlaywrightError):
+        # 文件或投稿页已失效时，交给发布队列现有的未提交恢复流程。
+        return False
+
+
+def _require_creator_bound_upload(page: Page, upload_file: CreatorUploadFile) -> None:
+    if not _creator_bound_upload_matches(page, upload_file):
+        raise CreatorVideoIdentityUnknown(
+            "当前投稿页未能确认队列对应的已选文件名、路径及视频预览；未点击发布", False
+        )
+
+
+def _creator_page_for_uploaded_file(context: BrowserContext, upload_file: CreatorUploadFile) -> Page:
+    pages = [page for page in context.pages if not page.is_closed() and _is_creator_publish_page(page.url)]
+    if not pages:
+        raise CreatorPostMissing(
+            "没有找到本账号现有的创作者中心投稿页；未点击发布，允许同账号新开页面重新上传", False
+        )
+    matched = [page for page in pages if _creator_bound_upload_matches(page, upload_file)]
+    if len(matched) != 1:
+        raise CreatorVideoIdentityUnknown(
+            "当前账号没有唯一匹配任务文件名和路径的有效投稿页；未点击发布", False
+        )
+    return matched[0]
+
+
 def _creator_upload_complete(page: Page, video_path: Path) -> tuple[bool, str]:
     try:
         body = page.locator("body").inner_text(timeout=1500)
@@ -2533,7 +3088,7 @@ def _creator_upload_complete(page: Page, video_path: Path) -> tuple[bool, str]:
     except Exception:
         pass
     has_completion_text = any(marker in compact for marker in ("上传完成", "上传成功", "发布设置", "发布作品"))
-    has_file_name = video_path.name in compact
+    has_file_name, _ = _creator_upload_identity(page, video_path)
     has_description_field = _creator_description_field(page) is not None
     if has_video_preview and not has_progress and (has_completion_text or has_file_name or has_description_field):
         return True, compact[:800]
@@ -4114,6 +4669,11 @@ def prepare_douyin_publish(
     account_id = command.get("accountId")
     if isinstance(account_id, bool) or not isinstance(account_id, int) or account_id < 1:
         raise RuntimeError("创作者中心账号 ID 无效")
+    queue_id = command.get("queueId")
+    if queue_id is not None and (
+        isinstance(queue_id, bool) or not isinstance(queue_id, int) or queue_id < 1
+    ):
+        raise RuntimeError("发布队列任务 ID 无效")
     product_id = str(command.get("productId") or "").strip()
     product_name = str(command.get("productName") or "").strip()
     product_url = str(command.get("productUrl") or "").strip()
@@ -4139,22 +4699,28 @@ def prepare_douyin_publish(
     video_path = Path(str(command.get("videoPath") or "")).expanduser().resolve(strict=True)
     if not video_path.is_file() or video_path.suffix.lower() != ".mp4":
         raise RuntimeError("视频路径不是有效的 MP4 文件，未执行上传")
+    upload_file: CreatorUploadFile = (account_id, queue_id, product_id, video_path)
     resume_after_upload = command.get("resumeAfterUpload") is True
+    force_fresh_page = command.get("forceFreshPage") is True
+    if force_fresh_page and resume_after_upload:
+        raise RuntimeError("新页重试不能同时恢复旧投稿；未执行")
 
     resume_page: Optional[Page] = None
     if resume_after_upload:
         _report_operation_progress(progress, "核验已有投稿页面", message="检查是否存在可安全恢复的投稿")
-        resume_page = next((
-            candidate for candidate in reversed(context.pages)
-            if not candidate.is_closed() and _is_creator_publish_page(candidate.url)
-        ), None)
-        if resume_page is None:
-            raise RuntimeError("恢复投稿前没有找到现有创作者中心视频页；为避免重复上传，未执行")
+        try:
+            resume_page = _creator_page_for_uploaded_file(context, upload_file)
+        except CreatorPostMissing as error:
+            # 手动恢复入口使用这条提示开放“确认无草稿”的操作。
+            raise CreatorPostMissing(
+                "恢复投稿前没有找到现有的创作者中心视频页；为避免重复上传，未执行", False
+            ) from error
         existing_upload_complete, existing_snapshot = _creator_upload_complete(resume_page, video_path)
         if not existing_upload_complete:
-            raise RuntimeError(
+            raise PublishSubmissionError(
                 "当前创作者中心页面未能确认已有视频预览；为避免重复上传，未继续。"
-                + (f" 页面提示：{existing_snapshot[:180]}" if existing_snapshot else "")
+                + (f" 页面提示：{existing_snapshot[:180]}" if existing_snapshot else ""),
+                False,
             )
 
     _report_operation_progress(progress, "核验百应商品并复制链接", message=f"商品：{product_name}", product_id=product_id, product_title=product_name)
@@ -4171,7 +4737,15 @@ def prepare_douyin_publish(
         page.bring_to_front()
     else:
         _report_operation_progress(progress, "打开创作者中心投稿页", message="百应商品链接已确认，正在进入投稿流程")
-        page = _open_creator_from_baiying(context, cart_page, progress)
+        if force_fresh_page:
+            _report_operation_progress(
+                progress,
+                "新开创作者中心投稿页",
+                message="当前旧投稿页无法确认队列视频；未提交，正在使用同账号新页重新上传",
+            )
+            page = _open_creator_directly(context)
+        else:
+            page = _open_creator_from_baiying(context, cart_page, progress)
 
     login_url = page.url.lower()
     if any(marker in login_url for marker in ("/login", "/passport/")):
@@ -4219,6 +4793,7 @@ def prepare_douyin_publish(
             raise RuntimeError("已打开创作者中心，但没有识别到唯一的视频上传控件；未选择文件")
 
         # 这是本次唯一的文件上传动作。恢复现有投稿时不会重新选择或上传文件。
+        _bind_creator_upload_file(page, file_input, upload_file)
         file_input.set_input_files(str(video_path), timeout=30_000)
         _report_operation_progress(progress, "视频已提交，等待平台上传", message="创作者中心正在处理视频；未检测到真实百分比时显示动态进度")
     page.bring_to_front()
@@ -4294,6 +4869,11 @@ def prepare_douyin_publish(
             + (f" 页面提示：{excerpt}" if excerpt else "")
         )
 
+    if not resume_after_upload and not _creator_bound_upload_matches(page, upload_file, confirm=True):
+        _report_operation_progress(
+            progress, "视频身份待核对", message="上传进度已完成，原投稿页的文件和预览尚未建立可复用记录"
+        )
+
     # 当前用户闸门要求完全跳过封面；视频已稳定上传后继续现行挂车和发布核验。
     cover_selection = _creator_skip_product_covers(progress)
 
@@ -4321,7 +4901,13 @@ def prepare_douyin_publish(
         _report_operation_progress(progress, "填写商品短标题", message="平台要求先完成商品编辑，再确认购物车关联")
         try:
             product_short_title = _fill_creator_product_short_title(
-                page, product_name, description, expected_product_short_title, banned_words,
+                page,
+                product_name,
+                description,
+                expected_product_short_title,
+                banned_words,
+                expected_product_id=product_id,
+                expected_product_url=copied_product_url,
             )
         except Exception as error:
             raise RuntimeError(f"视频已上传，但商品短标题编辑未完成；已停止，未点击发布。原因：{error}") from error
@@ -4359,10 +4945,12 @@ def prepare_douyin_publish(
     if auto_publish:
         publish_page_url = page.url
         publish_page_title = page.title()
+        _require_creator_bound_upload(page, upload_file)
         platform_status, publish_snapshot = _publish_creator_post(page, progress)
         _report_operation_progress(progress, "发布流程完成", percent=100, message="抖音已返回最终平台回执")
         return {
             "ok": True,
+            **({"queueId": int(queue_id)} if isinstance(queue_id, int) else {}),
             "published": platform_status == "published",
             "platformStatus": platform_status,
             "accountId": int(account_id),
@@ -4387,6 +4975,7 @@ def prepare_douyin_publish(
     _report_operation_progress(progress, "上传准备完成，等待人工发布", percent=100, message="视频和商品已准备完成；最终发布仍由用户确认")
     return {
         "ok": True,
+        **({"queueId": int(queue_id)} if isinstance(queue_id, int) else {}),
         "published": False,
         "platformStatus": "uploaded_waiting_publish",
         "accountId": int(account_id),
@@ -4420,7 +5009,7 @@ def submit_douyin_publish(
     command: Dict[str, Any],
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
-    """只提交已有上传检查点对应的投稿，不导航、不上传、不重新关联商品。"""
+    """只提交已有上传检查点对应的投稿；身份不明时返回新页重试信号，不点击发布。"""
     account_id = command.get("accountId")
     queue_id = command.get("queueId")
     if isinstance(account_id, bool) or not isinstance(account_id, int) or account_id < 1:
@@ -4443,12 +5032,8 @@ def submit_douyin_publish(
     if not video_path.is_file() or video_path.suffix.lower() != ".mp4":
         raise RuntimeError("发布任务对应的本地 MP4 不可用，未点击发布")
 
-    page = next((
-        candidate for candidate in reversed(context.pages)
-        if not candidate.is_closed() and _is_creator_publish_page(candidate.url)
-    ), None)
-    if page is None:
-        raise RuntimeError("没有找到本账号现有的创作者中心投稿页；未新建页面或点击发布")
+    upload_file: CreatorUploadFile = (account_id, queue_id, product_id, video_path)
+    page = _creator_page_for_uploaded_file(context, upload_file)
     page.bring_to_front()
     _report_operation_progress(progress, "核对待发布作品", message="不重新上传视频；正在核对当前投稿与队列商品")
 
@@ -4475,10 +5060,6 @@ def submit_douyin_publish(
             "当前投稿页未能确认视频上传完成；未点击发布。"
             + (f" 页面提示：{upload_snapshot[:180]}" if upload_snapshot else "")
         )
-    body_text = " ".join((page.locator("body").inner_text(timeout=1500) or "").split())
-    if video_path.name not in body_text:
-        raise RuntimeError("当前投稿页未显示队列对应的视频文件名；为防止发错作品，未点击发布")
-
     product_field = _creator_product_link_field(page)
     product_context = _creator_cart_link_context(product_field) if product_field is not None else ""
     if not isinstance(product_context, dict) or not _creator_cart_context_matches_product(
@@ -4500,6 +5081,7 @@ def submit_douyin_publish(
         raise RuntimeError("人工复核已开启，已停在最终发布前；请在发布队列人工检查后点击发布")
     publish_page_url = page.url
     publish_page_title = page.title()
+    _require_creator_bound_upload(page, upload_file)
     return_status, snapshot = _publish_creator_post(page, progress)
     _report_operation_progress(progress, "最终发布提交完成", percent=100, message="抖音已返回平台提交回执")
     return {
@@ -4651,20 +5233,53 @@ def run_watch(profile_path: Path) -> int:
                             emit({"type": "result", "id": command_id, **result})
                         except Exception as error:
                             emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
+                    elif action == "run-selection" and command.get("historicalCartRecheck") is True:
+                        try:
+                            product_id = str(command.get("productId") or "")
+                            _, evidence = _confirm_baiying_cart_product(
+                                context, product_id, str(command.get("title") or ""), single_query=True
+                            )
+                            emit({"type": "result", "id": command_id, "ok": True, "confirmed": True,
+                                  "accountId": command.get("accountId"), "productId": product_id, "evidence": evidence})
+                        except Exception as error:
+                            emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
+                    elif action == "run-selection" and command.get("historicalCartDetail") is True:
+                        try:
+                            candidate = command.get("historicalCartCandidate")
+                            if not isinstance(candidate, dict) or not (
+                                candidate.get("cartAdded") is True and candidate.get("historicalCartConfirmed") is True
+                            ):
+                                raise ValueError("旧商品详情恢复需要已回核确认的加车检查点")
+                            report_progress = lambda payload: emit({"type": "progress", "id": command_id, **payload})
+                            completed, _, _ = _execute_pool_consumer_candidates(
+                                context, [{**candidate, "cardIndex": 0}], [0], str(command["downloadPath"]),
+                                command["settings"], 1, report_progress
+                            )
+                            emit({"type": "result", "id": command_id, "ok": True, "completed": completed})
+                        except Exception as error:
+                            emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
                     elif action == "run-selection":
                         page = None
                         close_selection_page = False
                         try:
                             report_progress = lambda payload: emit({"type": "progress", "id": command_id, **payload})
-                            _report_operation_progress(report_progress, "正在连接百应选品页", message="等待托管页面就绪")
-                            page = find_selection_page(context, attached, browser=browser, progress=report_progress)
-                            if page is None:
-                                raise RuntimeError(
-                                    f"准备百应选品页面失败：托管页面等待 {SELECTION_PAGE_READY_TIMEOUT_MS // 1000} 秒后，"
-                                    "仍未检测到商品类目及带货/商品信息筛选项。请确认托管 Chrome 已登录百应，"
-                                    "并能正常打开选品广场后重试。"
+                            if not _can_open_saved_pool_directly(command):
+                                _report_operation_progress(report_progress, "正在连接百应选品页", message="等待托管页面就绪")
+                                settings = command.get("settings")
+                                page = find_selection_page(
+                                    context, attached, browser=browser, progress=report_progress,
+                                    collector_preflight=isinstance(settings, dict) and settings.get("_candidatePoolCollectOnly") is True,
                                 )
-                            result = run_selection_command(page, context, command, report_progress)
+                                if page is None:
+                                    raise RuntimeError(
+                                        f"准备百应选品页面失败：托管页面等待 {SELECTION_PAGE_READY_TIMEOUT_MS // 1000} 秒后，"
+                                        "仍未检测到商品类目及带货/商品信息筛选项。请确认托管 Chrome 已登录百应，"
+                                        "并能正常打开选品广场后重试。"
+                                    )
+                            result = run_selection_command(
+                                page, context, command, report_progress,
+                                checkpoint=lambda payload: emit({"type": "selection-checkpoint", "id": command_id, **payload}),
+                            )
                             completed_rows = result.get("completed")
                             close_selection_page = result.get("ok") is True and not any(
                                 isinstance(item, dict) and item.get("manualAction")
@@ -4706,7 +5321,13 @@ def run_watch(profile_path: Path) -> int:
                                 "productId": str(command.get("productId") or ""),
                                 "warning": error.warning,
                             } if isinstance(error, CreatorCoverRequirementBlocked) else {})),
-                                **({"submissionAttempted": error.submission_attempted} if isinstance(error, PublishSubmissionError) else {}),
+                                **({
+                                    "submissionAttempted": error.submission_attempted,
+                                    "queueId": command.get("queueId"),
+                                    "accountId": command.get("accountId"),
+                                    "productId": str(command.get("productId") or ""),
+                                } if isinstance(error, PublishSubmissionError) else {}),
+                                **({"classification": error.retry_reason} if isinstance(error, CreatorLayoutBlocked) else {}),
                             })
                     elif action == "submit-douyin-publish":
                         try:
@@ -4729,7 +5350,16 @@ def run_watch(profile_path: Path) -> int:
                                     "productId": str(command.get("productId") or ""),
                                     "warning": error.warning,
                                 } if isinstance(error, CreatorCoverRequirementBlocked) else {}),
-                                **({"submissionAttempted": error.submission_attempted} if isinstance(error, PublishSubmissionError) else {}),
+                                **({
+                                    "retryOnFreshPage": True,
+                                    "retryReason": error.retry_reason,
+                                } if isinstance(error, (CreatorVideoIdentityUnknown, CreatorPostMissing, CreatorLayoutBlocked)) else {}),
+                                **({
+                                    "submissionAttempted": error.submission_attempted,
+                                    "queueId": command.get("queueId"),
+                                    "accountId": command.get("accountId"),
+                                    "productId": str(command.get("productId") or ""),
+                                } if isinstance(error, PublishSubmissionError) else {}),
                             })
                     elif action == "open-douyin-creator":
                         try:
@@ -4793,11 +5423,13 @@ def wait_for_selection_page_ready(
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     progress_stage: str = "等待百应选品页就绪",
     progress_context: str = "等待商品类目及带货/商品信息筛选项",
+    collector_preflight: bool = False,
 ) -> bool:
     """等待百应选品页完成筛选区渲染；不点击控件、不重载页面。"""
     timeout_seconds = max(1, math.ceil(timeout_ms / 1000))
     started_at = time.monotonic()
     last_progress_at = started_at - 1.0
+    last_account_check_at = started_at - 1.0
     predicate = """() => {
       const roots = document.querySelectorAll('.merch-filter-cate-cascader-item');
       const rows = Array.from(document.querySelectorAll('.merch-filter-virtual-table .table-row .combine-select-content'));
@@ -4808,7 +5440,7 @@ def wait_for_selection_page_ready(
       });
       return roots.length > 0 && hasFilter;
     }"""
-    if progress is None:
+    if progress is None and not collector_preflight:
         try:
             page.wait_for_function(
                 predicate,
@@ -4819,7 +5451,20 @@ def wait_for_selection_page_ready(
         except PlaywrightTimeoutError:
             return False
     while True:
-        if page.evaluate(predicate):
+        if collector_preflight:
+            _require_baiying_collector_landing(page)
+        try:
+            ready = page.evaluate(predicate)
+        except Exception as error:
+            if not collector_preflight or not _is_login_navigation_race(error):
+                raise
+            ready = False
+        if collector_preflight and (ready or time.monotonic() - last_account_check_at >= 1.0):
+            _require_baiying_collector_access(page)
+            last_account_check_at = time.monotonic()
+        if ready:
+            if collector_preflight:
+                _require_baiying_collector_landing(page)
             if progress is not None:
                 elapsed_seconds = max(0, math.ceil(time.monotonic() - started_at))
                 _report_operation_progress(
@@ -5209,12 +5854,41 @@ def check_account_login_states(
     }
 
 
+def _require_baiying_collector_landing(page: Page, response: Any = None) -> None:
+    current = urlparse(page.url)
+    expected = urlparse(BAIYING_SELECTION_LIBRARY_URL)
+    if response is not None and response.status == 401:
+        raise BaiyingCollectorPageBlocked("百应页面需要登录（HTTP 401），请在采集账号浏览器登录。")
+    if response is not None and response.status == 403:
+        raise BaiyingCollectorPageBlocked("百应页面拒绝访问（HTTP 403），请确认采集账号的选品权限。")
+    if current.scheme == expected.scheme and current.hostname == expected.hostname and (
+        current.path.rstrip("/") == expected.path
+    ):
+        return
+    if current.hostname == "www.douyinec.com" and current.path in {"", "/"}:
+        raise BaiyingCollectorPageBlocked("百应选品广场跳到了抖音电商首页，请确认采集账号能打开百应选品广场。")
+    _require_baiying_collector_access(page)
+    raise BaiyingCollectorPageBlocked(
+        f"页面停在 {current.hostname or '空白页'}，未进入百应选品广场，请检查采集账号的选品入口。"
+    )
+
+
+def _require_baiying_collector_access(page: Page) -> None:
+    state = _login_page_state(page, "baiying")
+    if state["state"] in {"login_required", "verification_required"}:
+        raise BaiyingCollectorPageBlocked(state["message"])
+    permissions = re.compile(r"^(?:暂无访问权限|没有访问权限|您没有访问权限|无权访问该页面|权限不足)[。！!]?$")
+    if page.get_by_text(permissions).first.is_visible():
+        raise BaiyingCollectorPageBlocked("百应页面提示没有选品权限，请核对采集账号的访问权限。")
+
+
 def find_selection_page(
     context: BrowserContext,
     attached: Optional[set[int]] = None,
     allow_navigation: bool = True,
     browser: Optional[Browser] = None,
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    collector_preflight: bool = False,
 ) -> Optional[Page]:
     # 自动化只使用新版专用后台页，绝不接管用户正在手动操作的百应标签。
     managed_pages: list[Page] = []
@@ -5261,6 +5935,7 @@ def find_selection_page(
                 progress=progress,
                 progress_stage="检查已打开的百应选品页",
                 progress_context=f"检查已打开的托管页面 {index}/{len(candidates)}",
+                collector_preflight=collector_preflight,
             ):
                 for duplicate in candidates:
                     if duplicate is page:
@@ -5270,6 +5945,8 @@ def find_selection_page(
                     except Exception:
                         pass
                 return page
+        except BaiyingCollectorPageBlocked:
+            raise
         except Exception:
             continue
 
@@ -5283,14 +5960,18 @@ def find_selection_page(
                 "刷新百应选品页",
                 message="已打开的托管页未就绪，正在刷新一次后重新等待筛选控件",
             )
-            target.reload(wait_until="domcontentloaded", timeout=45_000)
-            target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
+            response = target.reload(wait_until="commit" if collector_preflight else "domcontentloaded", timeout=45_000)
+            if collector_preflight:
+                _require_baiying_collector_landing(target, response)
+            else:
+                target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
             if wait_for_selection_page_ready(
                 target,
                 timeout_ms=30_000,
                 progress=progress,
                 progress_stage="等待刷新后的百应页面就绪",
                 progress_context="等待刷新后的类目及商品筛选控件",
+                collector_preflight=collector_preflight,
             ):
                 target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
                 for duplicate in candidates[1:]:
@@ -5299,6 +5980,8 @@ def find_selection_page(
                     except Exception:
                         pass
                 return target
+        except BaiyingCollectorPageBlocked:
+            raise
         except Exception:
             pass
         for stale_page in candidates:
@@ -5330,19 +6013,27 @@ def find_selection_page(
             "打开百应选品广场",
             message="正在打开客户端托管的百应选品页；不会接管手动页面",
         )
-        target.goto("https://buyin.jinritemai.com/dashboard/merch-picking-library", wait_until="domcontentloaded", timeout=45_000)
-        target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
+        response = target.goto(
+            BAIYING_SELECTION_LIBRARY_URL, wait_until="commit" if collector_preflight else "domcontentloaded", timeout=45_000,
+        )
+        if collector_preflight:
+            _require_baiying_collector_landing(target, response)
+        else:
+            target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
         if not wait_for_selection_page_ready(
             target,
             progress=progress,
             progress_stage="等待百应筛选控件渲染",
             progress_context="等待商品类目及带货/商品信息筛选项",
+            collector_preflight=collector_preflight,
         ):
             return None
         # 页面可能经历重定向或脚本重载，确认就绪后重新打自动化标记。
         target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
         ready = True
         return target
+    except BaiyingCollectorPageBlocked:
+        raise
     except Exception:
         return None
     finally:
@@ -5643,18 +6334,46 @@ def _is_retryable_filter_apply_error(error: BaseException) -> bool:
     )) and ("timeout" in message or "超时" in message or "未确认" in message or "仍打开" in message or "未稳定" in message or "无法定位稳定" in message)
 
 
+def _traffic_boost_option_state(menu: Any, multiple: bool) -> tuple[Any, bool]:
+    def is_selected(option: Any) -> bool:
+        aria = option.get_attribute("aria-selected", timeout=1_000)
+        classes = (option.get_attribute("class", timeout=1_000) or "").split()
+        selected_class = "option-selected" in classes or "aurora-select-item-option-selected" in classes
+        if aria == "false" and selected_class:
+            raise RuntimeError("流量助推选项的选中标记相互冲突")
+        return aria == "true" or selected_class
+
+    options = menu.locator(".aurora-select-item-option")
+    target = options.filter(has_text=re.compile(r"^\s*自动投千川\s*$"))
+    if target.count() != 1 or not target.is_visible():
+        raise RuntimeError("流量助推菜单没有唯一可见的「自动投千川」")
+    selected = is_selected(target)
+    if selected and not multiple:
+        unrestricted = options.filter(has_text=re.compile(r"^\s*不限\s*$"))
+        unrestricted_count = unrestricted.count()
+        if unrestricted_count > 1 or (unrestricted_count == 1 and is_selected(unrestricted)):
+            raise RuntimeError("流量助推单选状态冲突，无法确认「不限」已取消")
+    return target, selected
+
+
 def _apply_configured_filter_field_once(
     page: Page,
     label: str,
     selected: Sequence[str],
     cached_options: Any,
     warnings: list[str],
+    *,
+    reopen_traffic_boost: bool = False,
 ) -> None:
     # 上一次点击可能已提交，只是菜单关闭后 option 节点被卸载；先读回筛选摘要，避免重复切换。
-    if len(selected) == 1 and _wait_filter_applied_chip(page, label, selected[0], timeout_ms=250):
+    if not reopen_traffic_boost and len(selected) == 1 and _wait_filter_applied_chip(page, label, selected[0], timeout_ms=250):
         return
+    click_timeout: Optional[PlaywrightTimeoutError] = None
     control, menu = _open_filter_dropdown(page, label)
+    original_control = None
     try:
+        if reopen_traffic_boost:
+            original_control = control.element_handle(timeout=1_000)
         option_locator = menu.locator(".aurora-select-item-option")
         option_texts = [" ".join(text.split()) for text in option_locator.all_inner_texts()]
         unavailable = [item for item in selected if item not in option_texts]
@@ -5670,7 +6389,19 @@ def _apply_configured_filter_field_once(
             if warning not in warnings:
                 warnings.append(warning)
         multiple = "aurora-select-dropdown-multiple" in (menu.get_attribute("class") or "")
-        if multiple:
+        if reopen_traffic_boost:
+            target, confirmed = _traffic_boost_option_state(menu, multiple)
+            if confirmed:
+                return
+            try:
+                target.click(timeout=1_500, no_wait_after=True)
+            except PlaywrightTimeoutError as error:
+                click_timeout = error
+            if multiple and click_timeout is None and menu.is_visible():
+                confirm = menu.get_by_text(re.compile(r"^确\s*定$"))
+                if confirm.count():
+                    confirm.click(timeout=1_500, no_wait_after=True)
+        elif multiple:
             desired = set(selected)
             for index, text in enumerate(option_texts):
                 if text not in desired:
@@ -5699,7 +6430,22 @@ def _apply_configured_filter_field_once(
                     ),
                 )
     finally:
-        _close_filter_dropdown(page, control)
+        _close_filter_dropdown(page, original_control if original_control is not None else control)
+
+    if reopen_traffic_boost:
+        _wait_filter_dropdown_closed(page, timeout_ms=1_500)
+        _wait_pending_filter_request_before_retry(page)
+        # 选值可能取代原标签；控件仍在时复用实际节点，控件重建时重新按精确标签定位。
+        if original_control is not None and not original_control.evaluate("node => node.isConnected"):
+            original_control = None
+        control, menu = _open_filter_dropdown(page, label, control=original_control)
+        try:
+            reopened_multiple = "aurora-select-dropdown-multiple" in (menu.get_attribute("class") or "")
+            if reopened_multiple != multiple or not _traffic_boost_option_state(menu, reopened_multiple)[1]:
+                click_detail = f"；原点击超时：{click_timeout}" if click_timeout else ""
+                raise RuntimeError(f"重新打开菜单后未确认「自动投千川」已选中{click_detail}") from click_timeout
+        finally:
+            _close_filter_dropdown(page, control)
 
 
 def _apply_configured_filter_field(
@@ -5710,6 +6456,15 @@ def _apply_configured_filter_field(
     warnings: list[str],
     max_attempts: int = 3,
 ) -> None:
+    if label == "流量助推" and list(selected) == ["自动投千川"]:
+        try:
+            _apply_configured_filter_field_once(
+                page, label, selected, cached_options, warnings, reopen_traffic_boost=True
+            )
+        except (RuntimeError, PlaywrightError) as error:
+            raise RuntimeError(f"CATEGORY_FILTER_APPLY_FAILED：流量助推回读未确认。{error}") from error
+        return
+
     last_error: Optional[BaseException] = None
     retry_attempted = False
     for attempt in range(max_attempts):
@@ -5846,9 +6601,148 @@ def _stabilize_background_filter_dropdown(page: Page) -> None:
     }""")
 
 
-def _open_filter_dropdown(page: Page, label: str) -> tuple[Any, Any]:
+def _visible_commission_filter_menu(page: Page) -> Optional[Any]:
+    """佣金自定义区间以两个输入框识别；预设选项可能为空。"""
+    matches = []
+    dropdowns = page.locator(".aurora-select-dropdown:not(.aurora-cascader-dropdown)")
+    for index in range(dropdowns.count()):
+        dropdown = dropdowns.nth(index)
+        classes = str(dropdown.get_attribute("class") or "")
+        if "aurora-select-dropdown-hidden" in classes or "aurora-slide-up-leave" in classes:
+            continue
+        if (dropdown.is_visible() and
+                dropdown.locator('input[placeholder*="最低"]').count() == 1 and
+                dropdown.locator('input[placeholder*="最高"]').count() == 1):
+            matches.append(dropdown)
+    if len(matches) > 1:
+        raise RuntimeError("佣金区间同时出现多个可见自定义菜单，无法确认目标控件")
+    return matches[0] if matches else None
+
+
+def _wait_commission_filter_menu(page: Page, timeout_ms: int = 5_000) -> Optional[Any]:
+    try:
+        page.wait_for_function("""() => Array.from(document.querySelectorAll(
+          '.aurora-select-dropdown:not(.aurora-cascader-dropdown)')).some(node => {
+            const style = getComputedStyle(node);
+            return node.offsetWidth > 0 && node.offsetHeight > 0 &&
+              style.visibility === 'visible' && style.display !== 'none' &&
+              !node.classList.contains('aurora-select-dropdown-hidden') &&
+              !String(node.className).includes('aurora-slide-up-leave') &&
+              node.querySelectorAll('input[placeholder*="最低"]').length === 1 &&
+              node.querySelectorAll('input[placeholder*="最高"]').length === 1;
+          })""", timeout=timeout_ms, polling=100)
+    except PlaywrightTimeoutError:
+        return None
+    return _visible_commission_filter_menu(page)
+
+
+def _commission_filter_control_hit_state(control: Any) -> Dict[str, Any]:
+    return control.evaluate("""node => {
+      const rect = node.getBoundingClientRect();
+      const x = Math.max(0, Math.min(innerWidth - 1, rect.left + rect.width / 2));
+      const y = Math.max(0, Math.min(innerHeight - 1, rect.top + rect.height / 2));
+      const hit = document.elementFromPoint(x, y);
+      const style = getComputedStyle(node);
+      return {
+        labelMatches: String(node.innerText || '').replace(/\\s+/g, ' ').trim() === '佣金区间',
+        visible: node.isConnected && rect.width > 0 && rect.height > 0 &&
+          style.visibility !== 'hidden' && style.display !== 'none' &&
+          rect.right > 0 && rect.bottom > 0 && rect.left < innerWidth && rect.top < innerHeight,
+        unobscured: Boolean(hit && (hit === node || node.contains(hit))),
+        blockerTag: hit && !node.contains(hit) ? String(hit.tagName || '').slice(0, 30) : '',
+        blockerClass: hit && !node.contains(hit) ? String(hit.className || '').slice(0, 120) : '',
+      };
+    }""")
+
+
+def _commission_filter_menu_diagnostic(page: Page) -> str:
+    try:
+        menus = page.evaluate("""() => Array.from(document.querySelectorAll(
+          '.aurora-select-dropdown:not(.aurora-cascader-dropdown)'))
+          .filter(node => node.offsetWidth > 0 && node.offsetHeight > 0 &&
+            getComputedStyle(node).visibility === 'visible' &&
+            !node.classList.contains('aurora-select-dropdown-hidden'))
+          .slice(0, 4).map(node => ({
+            options: node.querySelectorAll('.aurora-select-item-option').length,
+            minimumInputs: node.querySelectorAll('input[placeholder*="最低"]').length,
+            maximumInputs: node.querySelectorAll('input[placeholder*="最高"]').length,
+          }))""")
+        return json.dumps(menus, ensure_ascii=False)
+    except Exception as error:
+        return type(error).__name__
+
+
+def _open_commission_filter_dropdown(page: Page, control: Any) -> Any:
+    existing = _visible_commission_filter_menu(page)
+    if existing is not None:
+        return existing
+    # 百应侧边栏靠鼠标悬停展开；先把指针移到内容区，再检查佣金控件是否仍被浮层盖住。
+    viewport = page.evaluate("() => ({ width: innerWidth, height: innerHeight })")
+    page.mouse.move(max(1, int(viewport["width"] * 0.75)), max(1, min(200, int(viewport["height"]) - 1)))
+    page.keyboard.press("Escape")
+    try:
+        _wait_filter_dropdown_closed(page, timeout_ms=3_000)
+    except PlaywrightTimeoutError as error:
+        existing = _visible_commission_filter_menu(page)
+        if existing is not None:
+            return existing
+        menus = _commission_filter_menu_diagnostic(page)
+        if menus != "[]":
+            raise RuntimeError(f"旧筛选菜单未关闭，未点击佣金控件；可见菜单：{menus}") from error
+        # Aurora 离场动画可能恰好在等待超时后结束；回读已关闭即可继续。
+    hit_state = _commission_filter_control_hit_state(control)
+    scroll_error: Optional[BaseException] = None
+    if hit_state.get("labelMatches") and not hit_state.get("visible"):
+        # Playwright 的稳定性等待可能被侧栏动画卡住；滚动只负责让控件入视口，
+        # 是否能点击仍由下面的命中元素及菜单回读决定。
+        try:
+            control.evaluate("node => node.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'})")
+        except Exception as error:
+            if _commission_error_requires_pause(error):
+                raise
+            scroll_error = error
+        page.wait_for_timeout(150)
+        hit_state = _commission_filter_control_hit_state(control)
+    if not hit_state.get("labelMatches") or not hit_state.get("visible"):
+        scroll_detail = f"；滚动错误：{type(scroll_error).__name__}" if scroll_error else ""
+        raise RuntimeError(f"佣金区间控件已变化或不在可见区域；控件状态：{hit_state}{scroll_detail}")
+
+    click_error: Optional[BaseException] = None
+    if hit_state.get("unobscured"):
+        try:
+            control.click(timeout=1_500, no_wait_after=True)
+        except Exception as error:
+            if _commission_error_requires_pause(error):
+                raise
+            click_error = error
+        menu = _wait_commission_filter_menu(page, timeout_ms=5_000 if click_error is None else 1_000)
+        if menu is not None:
+            return menu
+        visible_menus = _commission_filter_menu_diagnostic(page)
+        if visible_menus.startswith("[") and visible_menus != "[]":
+            raise RuntimeError(
+                f"佣金控件点击后出现菜单，但未找到唯一的最低/最高输入框；菜单状态：{visible_menus}"
+            ) from click_error
+
+    # 仅在目标标签和可见性已确认、且没有菜单时派发一次 DOM 点击；不重复切换未知菜单。
+    hit_state = _commission_filter_control_hit_state(control)
+    if not hit_state.get("labelMatches") or not hit_state.get("visible") or not _visible_filter_dom_click(control):
+        raise RuntimeError(f"佣金区间控件无法安全点击；控件状态：{hit_state}") from click_error
+    menu = _wait_commission_filter_menu(page)
+    if menu is not None:
+        return menu
+    raise RuntimeError(
+        f"佣金区间控件点击后未出现自定义区间菜单；控件状态：{hit_state}；"
+        f"菜单状态：{_commission_filter_menu_diagnostic(page)}"
+    ) from click_error
+
+
+def _open_filter_dropdown(page: Page, label: str, *, control: Any = None) -> tuple[Any, Any]:
     _stabilize_background_filter_dropdown(page)
-    control = _filter_control(page, label)
+    if control is None:
+        control = _filter_control(page, label)
+    if label == "佣金区间":
+        return control, _open_commission_filter_dropdown(page, control)
     last_error = "百应筛选项下拉菜单没有稳定显示"
     for attempt in range(2):
         # 等 Aurora 收到离场状态，避免把正在关闭的旧菜单当作新菜单。
@@ -6056,23 +6950,30 @@ def _wait_category_dropdowns_hidden(page: Page, timeout_ms: int = 1_200) -> None
     })""", timeout=timeout_ms, polling=CATEGORY_PAGE_POLLING_MS)
 
 
+def _move_pointer_off_category_menu(page: Page) -> None:
+    """将指针移到百应侧栏和交互控件之外，让悬停浮层收起。"""
+    neutral = page.evaluate("""() => {
+      const width = window.innerWidth || document.documentElement.clientWidth;
+      const height = window.innerHeight || document.documentElement.clientHeight;
+      const points = [[width - 3, height - 3], [width - 3, 3], [width - 3, Math.floor(height / 2)],
+                      [3, height - 3], [3, 3]];
+      const excluded = '.auxo-layout-sider,[role="menu"],button,a,input,select,textarea,' +
+        '[role="button"],[aria-haspopup],[data-variant]';
+      for (const [x, y] of points) {
+        const target = document.elementFromPoint(x, y);
+        if (target && !target.closest(excluded)) return {x, y};
+      }
+      return null;
+    }""")
+    if isinstance(neutral, dict):
+        page.mouse.move(float(neutral["x"]), float(neutral["y"]))
+        page.wait_for_timeout(100)
+
+
 def _click_category_control(page: Page, control: Any) -> None:
     """点击百应类目控件右侧箭头，避开覆盖在文字上的 tooltip。"""
     try:
-        neutral = page.evaluate("""() => {
-          const width = window.innerWidth || document.documentElement.clientWidth || 2;
-          const height = window.innerHeight || document.documentElement.clientHeight || 2;
-          const points = [[width - 3, height - 3], [width - 3, 3], [3, height - 3], [3, 3]];
-          for (const [x, y] of points) {
-            const target = document.elementFromPoint(x, y);
-            if (!target || !target.closest('button,a,input,select,textarea,[role="button"],[aria-haspopup],[data-variant]'))
-              return {x, y};
-          }
-          return {x: 3, y: 3};
-        }""")
-        if isinstance(neutral, dict):
-            page.mouse.move(float(neutral.get("x", 3)), float(neutral.get("y", 3)))
-            page.wait_for_timeout(100)
+        _move_pointer_off_category_menu(page)
     except Exception:
         # 某些测试替身或旧版页面不提供坐标 API；箭头点击仍可继续尝试。
         pass
@@ -7743,7 +8644,7 @@ def _source_category_tabs(
     page: Page, source_key: str, category_tree: Sequence[Any],
     rank_root_catalog: Optional[Dict[str, set[str]]] = None,
 ) -> list[Dict[str, Any]]:
-    """读取来源分类控件；热点名称仅用于唯一定位，须再核对请求 ID。"""
+    """读取来源分类控件；热点名称须唯一，入池前还要确认平台选中与列表更新。"""
     selector = (
         'div[class*="subCategoryGroup"] > div[class*="box"]'
         if source_key == "allianceRank"
@@ -7826,16 +8727,17 @@ def _source_category_tabs(
             name = str(item.get("name") or "").strip()
             matching_ids = hot_root_names.get(name, set())
             if visible_name_counts.get(name) == 1 and len(matching_ids) == 1:
-                # 名称只用于定位按钮；入池前仍须从点击后的真实请求核实 ID。
+                # 仅在当前页及类目树均唯一时使用名称绑定一级 ID；
+                # 入池前仍须确认平台已选中且列表是本次选择的结果。
                 category_id = next(iter(matching_ids))
-                id_source = "tree_name_pending_request"
+                id_source = "tree_name_pending_selection"
         path, level = _resolve_single_category_id(category_id, category_tree)
         tabs.append({
             "index": int(item.get("index", 0)), "name": str(item.get("name") or "")[:50],
             "categoryId": category_id, "selected": item.get("selected") is True,
             "categoryIds": path, "level": level,
             "idSource": id_source,
-            "status": ("request_pending" if id_source == "tree_name_pending_request" else "mapped") if path else "unresolved",
+            "status": ("selection_pending" if id_source == "tree_name_pending_selection" else "mapped") if path else "unresolved",
         })
     return tabs
 
@@ -8105,7 +9007,32 @@ def _hotspot_request_category_ids(request: Any) -> set[str]:
         return set()
 
 
-def _read_priority_source_product_ids(
+def _hotspot_visible_list_state(page: Page) -> Dict[str, Any]:
+    """只回读热点商品滚动区的可见状态与摘要指纹，不保存商品文本。"""
+    state = page.evaluate("""(selector) => {
+      const visible = node => {
+        const rect = node.getBoundingClientRect();
+        const style = getComputedStyle(node);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+      };
+      const list = Array.from(document.querySelectorAll(selector)).filter(visible)
+        .sort((left, right) => right.querySelectorAll('.kol-product-card').length -
+          left.querySelectorAll('.kol-product-card').length)[0];
+      if (!list) return { present: false, signature: '', productNodes: 0 };
+      const cards = Array.from(list.querySelectorAll('.kol-product-card')).filter(visible);
+      const text = cards.map(card => String(card.innerText || '').trim()).join('\\n').slice(0, 60000);
+      let hash = 2166136261;
+      for (let index = 0; index < text.length; index += 1) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 16777619);
+      }
+      return { present: true, signature: `${cards.length}:${text.length}:${hash >>> 0}`,
+        productNodes: cards.length };
+    }""", BAIYING_PRIORITY_SOURCE_LIST_SELECTORS["hotSpot"])
+    return state if isinstance(state, dict) else {"present": False, "signature": "", "productNodes": 0}
+
+
+def _read_priority_source_product_ids_once(
     page: Page, source_key: str, category_tree: Sequence[Any] = (),
     category_tab: Optional[Dict[str, Any]] = None,
     settings: Optional[Dict[str, Any]] = None,
@@ -8128,15 +9055,83 @@ def _read_priority_source_product_ids(
     rank_requests: list[Dict[str, Any]] = []
     rank_root_catalog: Dict[str, set[str]] = {}
     hot_category_requests: list[set[str]] = []
+    hot_category_request_paths: list[str] = []
+    hot_category_request_fields: set[str] = set()
+    hot_list_responses: list[Dict[str, Any]] = []
+    hot_list_response_counter = 0
     source_product_request_ids: set[int] = set()
+    hot_request_start = 0
+    hot_response_start = 0
+    hotspot_list_before: Dict[str, Any] = {}
+    hotspot_clicked = False
+    hotspot_selection_confirmation_pending = False
+    hotspot_expected_id = ""
 
     def observe_hot_category_request(request: Any) -> None:
         if source_key != "hotSpot":
             return
+        try:
+            parsed = urlparse(str(request.url))
+            if parsed.hostname == "buyin.jinritemai.com" and str(request.resource_type) in {"xhr", "fetch"}:
+                source_product_request_ids.add(id(request))
+                hot_category_request_paths.append(parsed.path[:160])
+                del hot_category_request_paths[:-60]
+                field_names = set(parse_qs(parsed.query))
+                try:
+                    payload = request.post_data_json
+                except Exception:
+                    payload = None
+                pending = [(payload, 0)]
+                while pending:
+                    value, depth = pending.pop()
+                    if depth > 3:
+                        continue
+                    if isinstance(value, dict):
+                        field_names.update(str(key) for key in value)
+                        pending.extend((child, depth + 1) for child in value.values()
+                                       if isinstance(child, (dict, list)))
+                    elif isinstance(value, list):
+                        pending.extend((child, depth + 1) for child in value[:20]
+                                       if isinstance(child, (dict, list)))
+                hot_category_request_fields.update(
+                    key[:50] for key in field_names
+                    if re.search(r"cate|category|industry", key, re.IGNORECASE)
+                )
+        except Exception:
+            pass
         ids = _hotspot_request_category_ids(request)
         if ids:
             hot_category_requests.append(ids)
             source_product_request_ids.add(id(request))
+
+    def observe_hot_list_response(response: Any) -> None:
+        nonlocal hot_list_response_counter
+        if source_key != "hotSpot":
+            return
+        try:
+            parsed = urlparse(str(response.url))
+            if parsed.hostname != "buyin.jinritemai.com" or re.search(
+                r"cart|notice|popup|message", parsed.path, re.IGNORECASE
+            ):
+                return
+            request = response.request
+            if str(request.resource_type) not in {"xhr", "fetch"} or response.status != 200:
+                return
+            payload = response.json()
+            if not isinstance(payload, (dict, list)) or (
+                isinstance(payload, dict) and payload.get("code") not in (None, 0, "0")
+            ):
+                return
+            product_ids = set(_detail_diagnostic_product_ids(payload))
+            if product_ids:
+                hot_list_response_counter += 1
+                hot_list_responses.append({
+                    "sequence": hot_list_response_counter,
+                    "path": parsed.path[:160], "productIds": product_ids,
+                })
+                del hot_list_responses[:-30]
+        except Exception:
+            return
 
     def observe_rank_request(request: Any) -> None:
         if source_key != "allianceRank" or "/pc/leaderboard_26/board_pmt" not in str(request.url):
@@ -8201,6 +9196,7 @@ def _read_priority_source_product_ids(
         source_page.on("response", observe_rate_limit)
         if source_key == "hotSpot":
             source_page.on("request", observe_hot_category_request)
+            source_page.on("response", observe_hot_list_response)
         if source_key == "allianceRank":
             source_page.on("response", observe_rank_catalog)
             source_page.on("request", observe_rank_request)
@@ -8292,6 +9288,11 @@ def _read_priority_source_product_ids(
             tabs = _source_category_tabs(source_page, source_key, category_tree, rank_root_catalog)
         except Exception as error:
             if category_tab is not None:
+                if source_key == "hotSpot" and _is_closed_priority_source_page_error(error):
+                    raise RuntimeError(
+                        f"热点类目读取分类控件阶段页面关闭；类目 {category_tab.get('name') or category_tab.get('categoryId')}；"
+                        f"底层错误：{error}"
+                    ) from error
                 raise RecoverablePrioritySourceReadError(f"{label}分类控件无法安全回读") from error
             tabs = []
             tab_read_error = type(error).__name__
@@ -8304,13 +9305,24 @@ def _read_priority_source_product_ids(
             selected_tab = next((item for item in tabs if item["index"] == expected_index), None)
             if not expected_id or selected_tab is None or selected_tab["categoryId"] != expected_id:
                 raise RecoverablePrioritySourceReadError(f"{label}来源分类控件已变化，无法按稳定 ID 选中分类")
-            hot_request_start = 0 if selected_tab.get("selected") else len(hot_category_requests)
+            if source_key == "hotSpot":
+                hotspot_clicked = not selected_tab.get("selected")
+                hotspot_list_before = _hotspot_visible_list_state(source_page)
+                hot_response_start = 0 if not hotspot_clicked else hot_list_response_counter
+                hot_request_start = 0 if not hotspot_clicked else len(hot_category_requests)
             tab_selector = ('div[class*="subCategoryGroup"] > div[class*="box"]'
                             if source_key == "allianceRank" else 'div[class*="cateFilterMain"] > div[class*="box"]')
             if source_key == "allianceRank":
                 source_page.locator(tab_selector).nth(expected_index).evaluate("node => node.click()")
             elif not selected_tab.get("selected"):
-                source_page.locator(tab_selector).nth(expected_index).click(timeout=8_000)
+                try:
+                    source_page.locator(tab_selector).nth(expected_index).click(timeout=8_000)
+                except Exception as error:
+                    if source_key == "hotSpot" and _is_closed_priority_source_page_error(error):
+                        raise RuntimeError(
+                            f"热点类目点击阶段页面关闭；类目 {category_tab.get('name') or expected_id}；底层错误：{error}"
+                        ) from error
+                    raise
             source_page.wait_for_timeout(1_000)
             if rate_limit_errors:
                 raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
@@ -8358,18 +9370,28 @@ def _read_priority_source_product_ids(
                 )
                 if selected_tab is None or (len(requested_path) <= 1 and selected_tab.get("categoryId") != expected_id) or not path_matches or not selected_tab.get("selected"):
                     raise RecoverablePrioritySourceReadError(f"{label}来源分类选中状态无法回读；未将商品归入该分类")
-                if source_key == "hotSpot" and selected_tab.get("idSource") == "tree_name_pending_request":
-                    for _ in range(4):
-                        if rate_limit_errors or any(expected_id in ids for ids in hot_category_requests[hot_request_start:]):
-                            break
-                        source_page.wait_for_timeout(500)
-                    if rate_limit_errors:
-                        raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
-                    if not any(expected_id in ids for ids in hot_category_requests[hot_request_start:]):
-                        raise RecoverablePrioritySourceReadError(
-                            "选品热点分类名称虽与类目树唯一匹配，但未从该分类的实际请求回读到一级类目 ID；结果不入池"
-                        )
-                    selected_tab = {**selected_tab, "status": "mapped", "idSource": "request_confirmed"}
+                if source_key == "hotSpot":
+                    selected_roots = [item for item in tabs if item.get("selected") is True
+                                      and isinstance(item.get("categoryIds"), list)
+                                      and len(item["categoryIds"]) == 1]
+                    if len(selected_roots) != 1 or selected_roots[0].get("index") != expected_index:
+                        raise RecoverablePrioritySourceReadError("选品热点一级分类选中状态不唯一；未采集当前列表")
+                    hotspot_selection_confirmation_pending = True
+                    hotspot_expected_id = expected_id
+                    if hotspot_clicked:
+                        refresh_deadline = time.monotonic() + 8
+                        while time.monotonic() < refresh_deadline:
+                            list_state = _hotspot_visible_list_state(source_page)
+                            changed = (list_state.get("present") and
+                                       list_state.get("signature") != hotspot_list_before.get("signature"))
+                            response_seen = any(
+                                item.get("sequence", 0) > hot_response_start for item in hot_list_responses
+                            )
+                            if changed or response_seen or rate_limit_errors:
+                                break
+                            source_page.wait_for_timeout(200)
+                        if rate_limit_errors:
+                            raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
         else:
             if source_key == "allianceRank" and rank_selection.get("categoryIds"):
                 selected_tab = {
@@ -8563,6 +9585,9 @@ def _read_priority_source_product_ids(
             return new Set();
           };
           const allianceProductIdsByRoot = new Map();
+          const hotListContainers = sourceKey === 'hotSpot'
+            ? Array.from(document.querySelectorAll(listContainerSelectorArg)).filter(visible)
+            : [];
           const roots = sourceKey === 'allianceRank'
             ? visibleRoots.filter((root) => {
                 if (isExcludedAllianceRow(root)) return false;
@@ -8571,7 +9596,10 @@ def _read_priority_source_product_ids(
                 allianceProductIdsByRoot.set(root, rowIds);
                 return true;
               })
-            : visibleRoots;
+            : sourceKey === 'hotSpot'
+              ? visibleRoots.filter((root) => root.matches('.kol-product-card') &&
+                  hotListContainers.some((container) => container.contains(root)))
+              : visibleRoots;
           const verifiedAllianceIds = new Set();
           for (const rowIds of allianceProductIdsByRoot.values()) for (const id of rowIds) verifiedAllianceIds.add(id);
           const ids = new Set();
@@ -8690,6 +9718,10 @@ def _read_priority_source_product_ids(
             }
             let element = root;
             for (let level = 0; element && level < 6; level += 1, element = element.parentElement) {
+              if (sourceKey === 'hotSpot' && !hotListContainers.some((container) =>
+                container !== element && container.contains(element))) break;
+              if (sourceKey === 'hotSpot' && element !== root &&
+                  element.querySelectorAll('.kol-product-card').length > 1) break;
               for (const key of Object.keys(element)) {
                 if (key.startsWith('__reactProps$')) scan(element[key], 0);
               }
@@ -8836,6 +9868,51 @@ def _read_priority_source_product_ids(
             "emptyPattern": BAIYING_PRIORITY_EMPTY_PATTERN,
             "sourceKey": source_key,
         }
+        hotspot_category_verification: Dict[str, Any] = {}
+        if source_key == "hotSpot" and hotspot_selection_confirmation_pending:
+            # 必须在恢复滚动位置前确认列表属于刚选中的类目；滚动本身也会改变列表指纹。
+            initial_snapshot = source_page.evaluate(snapshot_script, snapshot_args)
+            if not isinstance(initial_snapshot, dict):
+                raise RecoverablePrioritySourceReadError("选品热点类目已选中，但列表状态无法回读；检查点保留在当前类目")
+            initial_ids = {str(value).strip() for value in initial_snapshot.get("ids", [])
+                           if str(value).strip()}
+            list_after = _hotspot_visible_list_state(source_page)
+            list_changed = bool(
+                list_after.get("present") and
+                list_after.get("signature") != hotspot_list_before.get("signature")
+            )
+            matching_responses = [
+                item for item in hot_list_responses
+                if item.get("sequence", 0) > hot_response_start
+                and bool(initial_ids.intersection(item.get("productIds", set())))
+            ]
+            response_matched = bool(matching_responses)
+            request_id_matched = any(
+                hotspot_expected_id in request_ids
+                for request_ids in hot_category_requests[hot_request_start:]
+            )
+            if not list_after.get("present") or (
+                not initial_ids and initial_snapshot.get("emptyState") is not True
+            ) or (hotspot_clicked and not (list_changed or response_matched)):
+                raise RecoverablePrioritySourceReadError(
+                    f"选品热点类目 {hotspot_expected_id} 已选中，但商品列表更新未确认；"
+                    f"点击后列表变化 {list_changed}、列表响应匹配 {response_matched}、"
+                    f"列表商品 {len(initial_ids)} 件；响应路径 "
+                    f"{[item['path'] for item in hot_list_responses if item.get('sequence', 0) > hot_response_start][-5:]}；"
+                    f"请求路径 {hot_category_request_paths[-5:]}；"
+                    "检查点保留在当前类目"
+                )
+            selected_tab = {**selected_tab, "status": "mapped", "idSource": "platform_selection_list"}
+            hotspot_category_verification = {
+                "method": "platform_selection_list", "categoryId": hotspot_expected_id,
+                "alreadySelected": not hotspot_clicked,
+                "listChanged": list_changed, "responseProductIdsMatched": response_matched,
+                "requestCategoryIdMatched": request_id_matched,
+                "visibleProductCount": len(initial_ids),
+                "responsePaths": [item["path"] for item in matching_responses[-5:]],
+                "requestPaths": hot_category_request_paths[-10:],
+                "categoryFieldNames": sorted(hot_category_request_fields)[:20],
+            }
         scroll_positions = settings.get("_candidatePoolScrollPositions") if isinstance(settings, dict) else None
         scroll_checkpoint_key = _candidate_source_scroll_checkpoint_key(settings, source_key)
         requested_scroll_top = (
@@ -8878,6 +9955,8 @@ def _read_priority_source_product_ids(
         snapshot["listContainerSelector"] = list_container_selector
         snapshot["candidateSelector"] = candidate_selector
         snapshot["readinessWaitMs"] = readiness_wait_ms
+        if hotspot_category_verification:
+            snapshot["hotSpotCategoryVerification"] = hotspot_category_verification
         ids = {str(value).strip() for value in snapshot.get("ids", []) if str(value).strip()}
         raw_rows = snapshot.get("rows") if isinstance(snapshot.get("rows"), list) else []
         product_rows = [
@@ -9016,6 +10095,7 @@ def _read_priority_source_product_ids(
                 "sourceCategoryTabs": tabs,
                 "sourceCategoryReadError": tab_read_error,
                 "selectedSourceCategory": selected_tab,
+                "hotSpotCategoryVerification": snapshot.get("hotSpotCategoryVerification", {}),
                 "quotaScrollReads": snapshot.get("quotaScrollReads", []),
                 "quotaScrollLimitReached": snapshot.get("quotaScrollLimitReached") is True,
                 "scrollPosition": snapshot.get("scrollPosition"),
@@ -9147,6 +10227,62 @@ def _read_priority_source_product_ids(
                 source_page.close()
             except Exception:
                 pass
+
+
+def _is_closed_priority_source_page_error(error: BaseException) -> bool:
+    message = str(error).lower()
+    return any(marker in message for marker in (
+        "target page, context or browser has been closed",
+        "target page has been closed",
+        "page has been closed",
+        "context has been closed",
+        "browser has been closed",
+        "target closed",
+    ))
+
+
+def _priority_source_context_can_reopen_page(page: Page) -> bool:
+    """只在同账号浏览器连接有效且其 Context 仍有活动页时，才重开来源临时页。"""
+    try:
+        context = page.context
+        browser = context.browser
+        if browser is not None and not browser.is_connected():
+            return False
+        return any(not candidate.is_closed() for candidate in context.pages)
+    except Exception:
+        return False
+
+
+def _read_priority_source_product_ids(
+    page: Page, source_key: str, category_tree: Sequence[Any] = (),
+    category_tab: Optional[Dict[str, Any]] = None,
+    settings: Optional[Dict[str, Any]] = None,
+) -> tuple[set[str], list[Dict[str, Any]], Dict[str, Any]]:
+    """热点分类临时页意外关闭时，在同账号上下文中重建页面并重试当前稳定类目一次。"""
+    try:
+        return _read_priority_source_product_ids_once(
+            page, source_key, category_tree, category_tab=category_tab, settings=settings
+        )
+    except Exception as error:
+        if (source_key != "hotSpot" or not _is_closed_priority_source_page_error(error) or
+                not _priority_source_context_can_reopen_page(page)):
+            raise
+
+        category_name = (
+            str(category_tab.get("name") or category_tab.get("categoryId") or "未知类目")
+            if category_tab else "一级分类目录"
+        )
+        try:
+            return _read_priority_source_product_ids_once(
+                page, source_key, category_tree, category_tab=category_tab, settings=settings
+            )
+        except Exception as retry_error:
+            if _is_closed_priority_source_page_error(retry_error):
+                raise RuntimeError(
+                    f"热点类目“{category_name}”临时页关闭；已在同账号页面重建并重试一次，重试时页面仍关闭；"
+                    f"未确认该类目读取结果，检查点保留在当前类目。底层错误：{retry_error}"
+                ) from retry_error
+            raise
 
 
 def _collect_priority_source_ids(
@@ -9299,7 +10435,7 @@ def _collect_priority_source_ids(
                 root_tabs = {
                     str(tab.get("categoryIds", [""])[0]): tab
                     for tab in tabs_for_paths
-                    if isinstance(tab, dict) and tab.get("status") in {"mapped", "request_pending"}
+                    if isinstance(tab, dict) and tab.get("status") in {"mapped", "selection_pending"}
                     and isinstance(tab.get("categoryIds"), list) and len(tab["categoryIds"]) == 1
                 }
                 if not hot_paths:
@@ -9323,6 +10459,8 @@ def _collect_priority_source_ids(
                 hot_ids: set[str] = set()
                 hot_rows_by_product: Dict[str, Dict[str, Any]] = {}
                 hot_reads: list[Dict[str, Any]] = []
+                hot_read_errors: list[str] = []
+                hot_completed = 0
                 for category_path in hot_batch:
                     category_tab = {
                         **root_tabs[category_path[0]],
@@ -9334,43 +10472,61 @@ def _collect_priority_source_ids(
                         path_ids, path_rows, path_evidence = _read_priority_source_product_ids(
                             page, source_key, category_tree, category_tab=category_tab, settings=path_settings
                         )
-                        hot_ids.update(path_ids)
-                        hot_reads.append({
-                            "categoryIds": list(category_path), "productCount": len(path_ids),
-                            "scrollKey": _candidate_source_scroll_checkpoint_key(path_settings, source_key),
-                            "scrollPosition": path_evidence.get("scrollPosition"),
-                            "readAt": path_evidence.get("readAt"), "pagePath": path_evidence.get("pagePath"),
-                        })
+                        category_rows: Dict[str, Dict[str, Any]] = {}
                         for row in path_rows:
                             product_id = str(row.get("product_id") or "").strip()
                             if not product_id:
                                 continue
                             source_category = row.get("_sourceCategory")
                             row["_sourceCategories"] = [source_category] if isinstance(source_category, dict) else []
-                            hot_rows_by_product[product_id] = (
-                                _merge_candidate_source_rows(hot_rows_by_product[product_id], row)
-                                if product_id in hot_rows_by_product else row
+                            category_rows[product_id] = (
+                                _merge_candidate_source_rows(category_rows[product_id], row)
+                                if product_id in category_rows else row
                             )
+                        merged_hot_rows = dict(hot_rows_by_product)
+                        for product_id, row in category_rows.items():
+                            merged_hot_rows[product_id] = (
+                                _merge_candidate_source_rows(merged_hot_rows[product_id], row)
+                                if product_id in merged_hot_rows else row
+                            )
+                        hot_ids.update(path_ids)
+                        hot_reads.append({
+                            "categoryIds": list(category_path), "productCount": len(path_ids),
+                            "categoryVerification": path_evidence.get("hotSpotCategoryVerification", {}),
+                            "scrollKey": _candidate_source_scroll_checkpoint_key(path_settings, source_key),
+                            "scrollPosition": path_evidence.get("scrollPosition"),
+                            "readAt": path_evidence.get("readAt"), "pagePath": path_evidence.get("pagePath"),
+                        })
+                        hot_rows_by_product = merged_hot_rows
+                        hot_completed += 1
                     except Exception as error:
                         if _selection_error_requires_pause(error):
                             raise
+                        hot_read_errors.append(_safe_diagnostic_text(error, 360))
                         warnings.append(
-                            f"{label}类目 {'/'.join(category_path)} 读取失败；已跳过该类目："
+                            f"{label}类目 {'/'.join(category_path)} 读取失败；检查点停留在该类目，等待重试："
                             f"{_safe_diagnostic_text(error, 180)}"
                         )
+                        # 分类按顺序保存游标。失败类目及其后的类目不能被记作已读。
+                        break
                 product_ids = hot_ids
                 product_rows = list(hot_rows_by_product.values())
                 source_candidates[source_key] = product_rows
                 membership[source_key] = product_ids
+                next_hot_offset = hot_offset + hot_completed
                 source_results.append({
                     "sourceKey": source_key, "label": label,
-                    "status": "read" if product_ids else "empty",
+                    "status": "read" if product_ids else ("skipped" if hot_read_errors else "empty"),
                     "productCount": len(product_ids), "parsedCandidateCount": len(product_rows),
                     "categoryTabReads": hot_reads,
-                    "categoryTabNextOffset": hot_offset + len(hot_batch),
+                    "categoryTabNextOffset": next_hot_offset,
                     "categoryTabTotal": len(visible_hot_paths),
-                    "categoryTabReadLimitReached": hot_offset + len(hot_batch) < len(visible_hot_paths),
-                    "sourceCategoryPaths": [list(path) for path in hot_batch],
+                    "categoryTabReadLimitReached": next_hot_offset < len(visible_hot_paths),
+                    "sourceCategoryPaths": [item["categoryIds"] for item in hot_reads],
+                    **({
+                        "failedCategoryPath": list(hot_batch[hot_completed]),
+                        "readError": hot_read_errors[-1],
+                    } if hot_read_errors and hot_completed < len(hot_batch) else {}),
                     "sourceCategoryTabs": [
                         {key: tab.get(key) for key in ("name", "categoryId", "selected", "categoryIds", "level", "status", "idSource")}
                         for tab in tabs_for_paths if isinstance(tab, dict)
@@ -12551,8 +13707,14 @@ def apply_category_settings(
                 target_id = str(target_node["id"])
                 target_name = str(target_node.get("name", target_id))
                 if target_level == 1:
-                    # 一级入口若只展开菜单而未应用筛选，外层请求 ID 回读会拒收旧列表。
-                    control.click(timeout=8_000)
+                    _move_pointer_off_category_menu(page)
+                    try:
+                        # 一级筛选点击原文字控件，等待 Playwright 确认指针可以命中。
+                        control.click(timeout=8_000)
+                    except PlaywrightTimeoutError as error:
+                        raise RuntimeError(
+                            f"百应一级类目「{target_name}」（ID {target_id}）点击超时，未确认筛选生效：{error}"
+                        ) from error
                     selection_mutated = True
                     continue
                 if target_level == 2:
@@ -13132,6 +14294,28 @@ def _candidate_rank(candidate: Dict[str, Any], settings: Dict[str, Any]) -> tupl
     return source_rank, normalized_pool_rank, trend_rank, -normalized_score, -metric_coverage
 
 
+def _baiying_account_stop_code(reason: Any) -> str:
+    """Only explicit account/connection evidence can stop the shared-pool consumer."""
+    message = str(reason or "").lower()
+    if any(marker in message for marker in (
+        "account_switch_captcha", "验证码", "滑块验证", "安全验证", "captcha", "verification required",
+    )):
+        return "ACCOUNT_SWITCH_CAPTCHA"
+    if any(marker in message for marker in (
+        "account_switch_login", "登录失效", "尚未登录", "请先登录", "需要登录", "登录页面",
+        "login required", "not logged in", "unauthorized",
+    )):
+        return "ACCOUNT_SWITCH_LOGIN"
+    if "target page, context or browser has been closed" in message:
+        return ""
+    if any(marker in message for marker in (
+        "account_switch_disconnect", "browser disconnected", "browser has been closed",
+        "context has been closed", "connection closed", "浏览器已关闭", "浏览器断开", "cdp 连接失效",
+    )):
+        return "ACCOUNT_SWITCH_DISCONNECT"
+    return ""
+
+
 def _selection_error_requires_pause(error: BaseException) -> bool:
     """账号/浏览器/限流状态不确定时暂停；普通类目查询错误允许跳过该类目。"""
     if isinstance(error, CommissionFilterUnconfirmed):
@@ -13142,6 +14326,7 @@ def _selection_error_requires_pause(error: BaseException) -> bool:
     if "searchbox_zero_exhausted" in message or "searchbox_control_exhausted" in message:
         return True
     pause_markers = (
+        "流量助推回读未确认",
         "11001", "冷却", "限流", "频控", "滑块", "验证码", "安全验证", "风控", "登录",
         "captcha", "verification required", "risk control", "login required", "unauthorized", "rate limit",
         "target page", "target closed", "browser has been closed", "context has been closed",
@@ -13506,7 +14691,13 @@ def _product_detail_url(product_id: str, *sources: Any) -> str:
 
 def _baiying_category_detail_url(product_id: str, row: Dict[str, Any]) -> str:
     """复用百应商品决策页的已验证入口；推广 ID 缺失时不猜测。"""
-    commodity_id = str(row.get("promotion_id") or row.get("commodity_id") or "").strip()
+    commodity_id = str(
+        row.get("promotion_id")
+        or row.get("commodity_id")
+        or row.get("promotionId")
+        or row.get("commodityId")
+        or ""
+    ).strip()
     if not re.fullmatch(r"\d{8,20}", product_id) or not re.fullmatch(r"\d{8,20}", commodity_id):
         return ""
     return (
@@ -13516,6 +14707,302 @@ def _baiying_category_detail_url(product_id: str, row: Dict[str, Any]) -> str:
         "&only_query_params=1&universal_append=1"
         "&pre_universal_page_params_id=87e0475e-4976-40dd-83c8-658b76d382de"
     )
+
+
+def _decision_add_cart_controls(page: Page, *, require_actionable: bool = True) -> list[Any]:
+    """读取决策页加车控件；候选文案允许平台在按钮内包裹图标或提示节点。"""
+    candidates: list[Any] = []
+    controls = page.locator("button, [role='button']")
+    for index in range(controls.count()):
+        control = controls.nth(index)
+        try:
+            if require_actionable and (not control.is_visible() or not control.is_enabled()):
+                continue
+            label = " ".join((control.inner_text() or "").split())
+            aria_label = " ".join(str(control.get_attribute("aria-label") or "").split())
+            accessible_text = " ".join((label + " " + aria_label).split())
+            if re.search(r"已加入|已在选品车|已加车|已添加|去选品车|无库存|缺货|售罄|已下架|不可加|暂不可带", accessible_text):
+                continue
+            if re.search(r"(?:加入选品车|加选品车)", accessible_text):
+                candidates.append(control)
+        except Exception:
+            continue
+    return candidates
+
+
+def _decision_add_cart_control_counts(page: Page) -> Dict[str, Optional[int]]:
+    """分别记录文案命中数和当前可操作数，避免把所有按钮数误报成加车按钮数。"""
+    try:
+        return {
+            "decisionPageAddCartCandidates": len(_decision_add_cart_controls(page, require_actionable=False)),
+            "decisionPageAddCartUsable": len(_decision_add_cart_controls(page)),
+        }
+    except Exception:
+        return {"decisionPageAddCartCandidates": None, "decisionPageAddCartUsable": None}
+
+
+def _decision_add_cart_control_stable(control: Any) -> bool:
+    """确认控件在短暂重绘后仍可见、可用且位置稳定。"""
+    try:
+        if not control.is_visible() or not control.is_enabled():
+            return False
+        first = control.bounding_box()
+        if not first:
+            return False
+        time.sleep(0.12)
+        if not control.is_visible() or not control.is_enabled():
+            return False
+        second = control.bounding_box()
+        if not second:
+            return False
+        return all(abs(float(first[key]) - float(second[key])) <= 1.5 for key in ("x", "y", "width", "height"))
+    except Exception:
+        return False
+
+
+def _locate_baiying_decision_add_cart_control(page: Page) -> tuple[Optional[Any], str]:
+    """在已通过 pack_detail 核验的商品决策页中定位唯一且稳定的加车按钮。"""
+    deadline = time.monotonic() + 5.0
+    last_reason = "商品决策页没有唯一可用的“加选品车”按钮"
+    while time.monotonic() < deadline:
+        candidates = _decision_add_cart_controls(page)
+        if len(candidates) == 1:
+            control = candidates[0]
+            if _decision_add_cart_control_stable(control):
+                return control, "decisionPageButton:stable"
+            last_reason = "商品决策页加选品车按钮仍在加载或重绘"
+        elif len(candidates) > 1:
+            last_reason = f"商品决策页发现 {len(candidates)} 个可用“加选品车”按钮"
+        else:
+            text_candidates = _decision_add_cart_controls(page, require_actionable=False)
+            last_reason = (
+                "商品决策页加选品车按钮已出现但尚未可操作"
+                if text_candidates else "商品决策页没有唯一可用的“加选品车”按钮"
+            )
+        page.wait_for_timeout(200)
+    return None, last_reason
+
+
+def _open_baiying_decision_page(
+    context: BrowserContext,
+    candidate: Dict[str, Any],
+    page: Optional[Page] = None,
+) -> tuple[Page, Dict[str, Any]]:
+    """只在当前账号的决策页确认详情；页面读取失败可换新页补读一次。"""
+    product_id = str(candidate.get("productId") or "").strip()
+    commodity_id = str(candidate.get("commodityId") or "").strip()
+    if not re.fullmatch(r"\d{8,20}", product_id):
+        raise CandidateCartSkip(product_id, "候选商品缺少有效 product_id；不能打开商品决策页")
+    if not re.fullmatch(r"\d{8,20}", commodity_id):
+        raise CandidateCartSkip(product_id, "候选商品缺少有效 promotion_id/commodity_id；不能安全打开商品决策页")
+    detail_url = _baiying_category_detail_url(product_id, {
+        "promotion_id": commodity_id,
+    })
+    if not detail_url:
+        raise CandidateCartSkip(product_id, "候选商品没有可核验的百应推广 ID；不能继续加车")
+    browser = context.browser
+    if not isinstance(browser, Browser) or not browser.is_connected():
+        raise RuntimeError("ACCOUNT_SWITCH_DISCONNECT：当前账号没有可复用的浏览器上下文；未打开商品决策页")
+
+    failures: list[str] = []
+    for _ in range(2):
+        created_page = page is None or page.is_closed()
+        if created_page:
+            if not browser.is_connected():
+                raise RuntimeError("ACCOUNT_SWITCH_DISCONNECT：当前账号浏览器已断开；未重新打开商品决策页")
+            page = _create_background_page(context, browser)
+        keep_page = False
+        try:
+            payload, reason = _read_baiying_decision_detail(page, detail_url, product_id, commodity_id)
+            if payload is not None:
+                _cache_detail_payload(context, product_id, payload)
+                keep_page = True
+                return page, payload
+            failures.append(reason)
+        except Exception as error:
+            if not browser.is_connected():
+                raise RuntimeError("ACCOUNT_SWITCH_DISCONNECT：商品决策页读取期间浏览器已断开；未点击加车") from error
+            if isinstance(error, CandidateCartSkip):
+                keep_page = not created_page
+                raise
+            if not page.is_closed() or not any(
+                marker in str(error).casefold()
+                for marker in ("target page", "target closed", "page has been closed")
+            ):
+                keep_page = not created_page
+                raise
+            failures.append("商品决策标签页已关闭")
+        finally:
+            if not keep_page and not page.is_closed():
+                try:
+                    page.close()
+                except Exception as error:
+                    if browser.is_connected():
+                        raise RuntimeError("商品决策页关闭失败，未重新打开详情页") from error
+        page = None
+    raise CandidateCartSkip(
+        product_id, f"原页读取：{failures[0]}；新页补读：{failures[1]}；未点击加车"
+    )
+
+
+def _read_baiying_decision_detail(
+    page: Page, detail_url: str, product_id: str, commodity_id: str,
+) -> tuple[Optional[Dict[str, Any]], str]:
+    payload: Optional[Dict[str, Any]] = None
+    observations: dict[str, str] = {}
+    unavailable_reason = ""
+    account_error = ""
+    identity_conflict = ""
+
+    def on_detail(response: Any) -> None:
+        nonlocal payload, unavailable_reason, account_error, identity_conflict
+        try:
+            target = urlparse(str(getattr(response, "url", "") or ""))
+        except ValueError:
+            return
+        path = target.path.rstrip("/").casefold()
+        is_pack = "pack_detail" in path
+        if not is_pack and path != "/ecom/product/detail/h5/sc":
+            return
+        endpoint = "pack_detail" if is_pack else "/ecom/product/detail/h5/sc"
+        if target.scheme != "https" or target.hostname not in {"buyin.jinritemai.com", "haohuo.jinritemai.com"}:
+            observations.setdefault(endpoint, f"{endpoint} 响应来源未确认")
+            return
+        status = response.status
+        if type(status) is not int:
+            observations[endpoint] = f"{endpoint} 未能确认 HTTP 状态"
+            return
+        request_matches = _detail_request_matches_product(response.request, product_id)
+        fingerprint = f"{target.hostname} {endpoint} HTTP {status} 请求商品{'匹配' if request_matches else '未确认'}"
+        if not 200 <= status < 300:
+            observations[endpoint] = fingerprint
+            if is_pack and request_matches and status == 401:
+                account_error = "ACCOUNT_SWITCH_LOGIN：当前商品详情返回 HTTP 401，请确认登录"
+            elif is_pack and request_matches and status == 403:
+                account_error = "商品详情返回 HTTP 403，请确认账号登录与访问权限"
+            elif is_pack and request_matches and status == 429:
+                account_error = "百应商品详情 HTTP 429 限流"
+            return
+        try:
+            result = response.json()
+        except Exception as error:
+            observations[endpoint] = f"{fingerprint} JSON 解析失败（{type(error).__name__}）"
+            return
+        if not isinstance(result, dict):
+            observations[endpoint] = f"{fingerprint} 响应不是对象"
+            return
+        if not is_pack:
+            # 备用接口的指标语义尚未在消费账号实页核实，仅记录可识别的字段。
+            detail = _detail_metrics(result, product_id)
+            fields = ", ".join(key for key, value in detail["metrics"].items() if value is not None)
+            exact_id = detail["productId"] == product_id and not detail["error"]
+            observations[endpoint] = (
+                f"{fingerprint} 响应商品{'已核实' if exact_id else '未核实'}；可识别指标 {fields or '无'}"
+            )
+            return
+        query = parse_qs(target.query, keep_blank_values=True)
+        if any(key in query and query[key] != [commodity_id] for key in ("promotion_id", "commodity_id")):
+            observations[endpoint] = f"{fingerprint} 推广 ID 不匹配"
+            return
+        actual_id, sources, identity_error = _detail_product_sources(result, product_id)
+        request_product_ids = query.get("product_id", [])
+        if request_product_ids and request_product_ids != [product_id]:
+            observations[endpoint] = f"{fingerprint} 请求商品 ID 不匹配"
+            return
+        message = str(result.get("msg") or result.get("message") or "").strip()
+        business_code = str(next((result[key] for key in ("code", "status_code", "statusCode") if key in result), ""))
+        if request_matches and business_code == "11001":
+            reason = (
+                "限流" if any(word in message.casefold() for word in ("频控", "限流", "冷却", "rate limit"))
+                else "网络不稳定" if any(word in message.casefold() for word in ("网络", "network"))
+                else "原因未确认"
+            )
+            account_error = f"百应商品详情业务码 11001（{reason}）"
+            return
+        if message:
+            label = message.rstrip("。！!")
+            if label in {"商品不存在", "该商品不存在", "商品已删除", "商品已失效"}:
+                reason = label
+            else:
+                reason = _candidate_unavailable_reason(message) if _is_product_specific_cart_rejection(message) else ""
+            if reason and (actual_id == product_id or (not actual_id and request_product_ids == [product_id])):
+                unavailable_reason = reason
+                return
+        if actual_id == product_id and not identity_error:
+            payload = result
+        else:
+            code_detail = f"；业务码 {business_code}" if re.fullmatch(r"-?\d{1,10}", business_code) else ""
+            data = result.get("data")
+            model = data.get("model") if isinstance(data, dict) else None
+            if actual_id and actual_id != product_id and request_matches:
+                identity_conflict = "详情请求对应当前商品，但响应商品 ID 不一致"
+            observations[endpoint] = (
+                f"{fingerprint} 商品 ID {'不匹配' if actual_id and actual_id != product_id else '缺失或未核实'}；"
+                f"商品节点{'存在' if any(sources) else '不可解析'}；"
+                f"data/model={'有' if isinstance(data, dict) else '无'}/{'有' if isinstance(model, dict) else '无'}"
+                f"{code_detail}"
+            )
+
+    def check_account_gate() -> None:
+        state = _login_page_state(page, "baiying")
+        stop_code = {
+            "login_required": "ACCOUNT_SWITCH_LOGIN",
+            "verification_required": "ACCOUNT_SWITCH_CAPTCHA",
+        }.get(state["state"])
+        if stop_code:
+            raise RuntimeError(f"{stop_code}：商品决策页需要处理账号状态（{state['message']}）；未点击加车")
+
+    page.on("response", on_detail)
+    try:
+        deadline = time.monotonic() + BAIYING_DECISION_DETAIL_ATTEMPT_TIMEOUT_MS / 1000
+        try:
+            document = page.goto(detail_url, wait_until="commit", timeout=BAIYING_DECISION_DETAIL_ATTEMPT_TIMEOUT_MS)
+        except PlaywrightTimeoutError:
+            check_account_gate()
+            return None, f"商品决策页导航等待超时（{_detail_diagnostic_entry_url(page.url)}）"
+        except Exception as error:
+            if _selection_error_requires_pause(error):
+                raise RuntimeError(f"打开商品决策页时浏览器或账号状态异常：{_safe_diagnostic_text(error, 260)}") from error
+            raise CandidateCartSkip(product_id, f"商品决策页导航失败，已跳过当前商品（{_safe_diagnostic_text(error, 260)}）") from error
+        if document is not None and document.status == 401:
+            raise RuntimeError("ACCOUNT_SWITCH_LOGIN：商品决策页返回 HTTP 401，请确认账号登录；未点击加车")
+        if document is not None and document.status == 403:
+            raise RuntimeError("商品决策页返回 HTTP 403，请确认账号登录与访问权限；未点击加车")
+
+        if document is not None and document.status in {404, 410} and (
+            _category_detail_url_matches_product(urlparse(document.url), product_id, commodity_id)
+        ):
+            check_account_gate()
+            raise CandidateCartSkip(product_id, f"当前商品决策页已不可用（HTTP {document.status}）；未点击加车")
+        while True:
+            if page.is_closed():
+                return None, "商品决策标签页已关闭"
+            prompt_kind, prompt_text = _visible_baiying_prompt(page)
+            if prompt_kind == "manual_verification":
+                raise RuntimeError(f"商品决策页需要安全验证（{_safe_diagnostic_text(prompt_text, 200)}）；未点击加车")
+            if account_error:
+                raise RuntimeError(f"{account_error}；未点击加车")
+            current_url = urlparse(page.url)
+            if current_url.scheme != "https" or not _category_detail_url_matches_product(current_url, product_id, commodity_id):
+                check_account_gate()
+                actual_page = _detail_diagnostic_entry_url(page.url) or "空白页"
+                raise CandidateCartSkip(product_id, f"商品决策页跳转至 {actual_page}，无法确认候选身份；未点击加车")
+            if unavailable_reason or identity_conflict:
+                reason = unavailable_reason or identity_conflict
+                raise CandidateCartSkip(product_id, f"{reason}；未点击加车")
+            if payload is not None:
+                return payload, ""
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0:
+                break
+            page.wait_for_timeout(min(200, remaining_ms))
+        check_account_gate()
+        return None, "；".join(observations.values()) or "未收到可识别的详情响应"
+    finally:
+        try:
+            page.remove_listener("response", on_detail)
+        except Exception:
+            pass
 
 
 def _category_detail_url_matches_product(parsed: Any, product_id: str, commodity_id: str = "") -> bool:
@@ -14364,6 +15851,12 @@ def _capture_candidate_detail(
     if prompt_kind in {"invoice_eligibility", "cart_error"}:
         raise RuntimeError(f"百应页面存在未确认弹窗：{prompt_text or prompt_kind}；商品分析已停止。")
 
+    direct_detail_payload = candidate.get("_directDetailPayload")
+    if isinstance(direct_detail_payload, dict):
+        # 消费账号直接打开商品决策页时，详情响应已经按 product_id 核验并缓存；
+        # 不再回到选品广场查找商品卡，也不再触发 material_list 精确搜索。
+        return direct_detail_payload, ""
+
     source_selection = candidate.get("sourceCategorySelection")
     if (
         settings is not None
@@ -14878,6 +16371,8 @@ def execute_selected_candidates(
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     analyze_before_cart: bool = False,
     max_selected_products: Optional[int] = None,
+    pool_timings: Optional[Dict[str, int]] = None,
+    checkpoint: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> list[Dict[str, Any]]:
     completed: list[Dict[str, Any]] = []
     selected_candidates = [
@@ -14951,6 +16446,26 @@ def execute_selected_candidates(
             )
             if position > 1:
                 page.wait_for_timeout(DETAIL_ANALYSIS_INTERVAL_MS)
+            manual_source_id = settings.get("_manualSavedPoolBatchId")
+            if manual_source_id and candidate.get("reusedFromBatchId") == manual_source_id:
+                # 手选历史池保留来源路径，动态指标和商品详情类目必须重新从本次回执读取。
+                for field in (
+                    "dataMetrics", "metricSources", "categoryIds", "leafCategoryId",
+                    "trendKnown", "trendStatus", "trendRising", "trendSlope", "trendPoints",
+                ):
+                    candidate.pop(field, None)
+            elif settings.get("_poolConsumerOnly") is True and candidate.get("_directDecision") is True:
+                thresholds = settings.get("thresholds")
+                required_metrics = {
+                    key for key, value in thresholds.items() if value is not None and value != ""
+                } if isinstance(thresholds, dict) else set()
+                if any(bound is not None for bound in _commission_rate_bounds(settings)):
+                    required_metrics.add("commissionRate")
+                # 必填阈值使用当前消费账号读取的详情，不能由采集时的候选指标补足。
+                for field in ("dataMetrics", "metricSources"):
+                    previous = candidate.get(field)
+                    if isinstance(previous, dict):
+                        candidate[field] = {key: value for key, value in previous.items() if key not in required_metrics}
             try:
                 payload, detail_error = _capture_candidate_detail(
                     page, context, candidate, settings, progress
@@ -15130,6 +16645,7 @@ def execute_selected_candidates(
             product_title=str(candidate.get("title") or ""),
         )
         platform_notices: list[str] = []
+        direct_decision = candidate.get("_directDecision") is True
         prompt_kind, prompt_text = _visible_baiying_prompt(page)
         if prompt_kind == "manual_verification":
             completed.append(_manual_verification_result(candidate, cart_attempted=False))
@@ -15173,6 +16689,7 @@ def execute_selected_candidates(
         if (
             settings is not None
             and product_id
+            and not direct_decision
             and isinstance(source_selection, dict)
             and any(source_selection.get(level) for level in ("level1", "level2", "level3"))
         ):
@@ -15265,64 +16782,70 @@ def execute_selected_candidates(
                 })
                 continue
         title = str(candidate.get("title") or "")
-        try:
-            title_locator, card = _locate_candidate_card(page, candidate)
-        except Exception as error:
-            if isinstance(error, CandidateCartSkip):
-                skipped = _candidate_skip_result(
-                    candidate, error, cart_attempted=candidate.get("cartAttempted") is True
-                )
-                completed.append(skipped)
-                _report_operation_progress(
-                    progress,
-                    "核验并处理选中商品",
-                    index=position,
-                    total=total_selected,
-                    message=skipped["status"],
-                    product_id=product_id,
-                    product_title=title,
-                )
-                continue
-            attempted_before = candidate.get("cartAttempted") is True
-            must_pause = _selection_error_requires_pause(error)
-            message = str(error).lower()
-            control_failure = not attempted_before and not any(marker in message for marker in (
-                "11001", "冷却", "限流", "频控", "captcha", "verification", "验证码", "安全验证",
-                "login", "unauthorized", "target closed", "browser has been closed", "context has been closed",
-                "browser disconnected", "connection closed", "websocket", "cdp", "远程调试", "浏览器已关闭",
-            ))
-            if control_failure:
-                failure = _cart_control_failure_result(
-                    page,
-                    candidate,
-                    str(error),
-                    {
-                        "candidateCardRows": _safe_locator_count(
-                            page, "div[class*='__card___'], tr, [role='row'], [class*='__row___']"
+        if direct_decision:
+            # 直接决策页已经通过 pack_detail 核验商品身份；该页没有选品广场卡片，
+            # 后续加车控件从决策页自身唯一定位，详情响应使用已缓存的 payload。
+            title_locator = None
+            card = page.locator("body")
+        else:
+            try:
+                title_locator, card = _locate_candidate_card(page, candidate)
+            except Exception as error:
+                if isinstance(error, CandidateCartSkip):
+                    skipped = _candidate_skip_result(
+                        candidate, error, cart_attempted=candidate.get("cartAttempted") is True
+                    )
+                    completed.append(skipped)
+                    _report_operation_progress(
+                        progress,
+                        "核验并处理选中商品",
+                        index=position,
+                        total=total_selected,
+                        message=skipped["status"],
+                        product_id=product_id,
+                        product_title=title,
+                    )
+                    continue
+                attempted_before = candidate.get("cartAttempted") is True
+                must_pause = _selection_error_requires_pause(error)
+                message = str(error).lower()
+                control_failure = not attempted_before and not any(marker in message for marker in (
+                    "11001", "冷却", "限流", "频控", "captcha", "verification", "验证码", "安全验证",
+                    "login", "unauthorized", "target closed", "browser has been closed", "context has been closed",
+                    "browser disconnected", "connection closed", "websocket", "cdp", "远程调试", "浏览器已关闭",
+                ))
+                if control_failure:
+                    failure = _cart_control_failure_result(
+                        page,
+                        candidate,
+                        str(error),
+                        {
+                            "candidateCardRows": _safe_locator_count(
+                                page, "div[class*='__card___'], tr, [role='row'], [class*='__row___']"
+                            ),
+                            "addCartButtons": _safe_locator_count(page, "button.add-cart"),
+                        },
+                    )
+                    if must_pause:
+                        failure["status"] += "；页面状态异常，暂停本账号后续平台操作"
+                else:
+                    failure = {
+                        "productId": candidate.get("productId"), "title": title,
+                        "cartAdded": False, "cartAttempted": attempted_before,
+                        **({} if must_pause else {"skipped": True}),
+                        "cartStatus": "状态待核验" if attempted_before or must_pause else "加车失败",
+                        "status": (
+                            f"候选商品无法安全唯一定位；暂停后续操作（{error}）"
+                            if must_pause else
+                            f"上次尝试加车后无法定位原商品；不重试本商品，已跳过并继续下一个候选（{error}）"
                         ),
-                        "addCartButtons": _safe_locator_count(page, "button.add-cart"),
-                    },
-                )
+                    }
+                completed.append(failure)
                 if must_pause:
-                    failure["status"] += "；页面状态异常，暂停本账号后续平台操作"
-            else:
-                failure = {
-                    "productId": candidate.get("productId"), "title": title,
-                    "cartAdded": False, "cartAttempted": attempted_before,
-                    **({} if must_pause else {"skipped": True}),
-                    "cartStatus": "状态待核验" if attempted_before or must_pause else "加车失败",
-                    "status": (
-                        f"候选商品无法安全唯一定位；暂停后续操作（{error}）"
-                        if must_pause else
-                        f"上次尝试加车后无法定位原商品；不重试本商品，已跳过并继续下一个候选（{error}）"
-                    ),
-                }
-            completed.append(failure)
-            if must_pause:
-                break
-            continue
-        alliance_direct_cart = _is_alliance_direct_cart_row(candidate, card)
-        cart_path = "titleDirectCart" if alliance_direct_cart else "cardAddCart"
+                    break
+                continue
+        alliance_direct_cart = _is_alliance_direct_cart_row(candidate, card) if not direct_decision else False
+        cart_path = "directDecisionCart" if direct_decision else ("titleDirectCart" if alliance_direct_cart else "cardAddCart")
         candidate["cartPath"] = cart_path
         already_in_cart = candidate.get("cartAdded") is True
         if not already_in_cart:
@@ -15369,8 +16892,24 @@ def execute_selected_candidates(
             continue
         invoice_prompt_seen = False
         cart_attempted = False
+        cart_success: list[str] = []
         if not already_in_cart:
-            if alliance_direct_cart:
+            if direct_decision:
+                try:
+                    button, control_source = _locate_baiying_decision_add_cart_control(page)
+                except Exception as error:
+                    completed.append(_cart_control_failure_result(
+                        page, candidate, str(error),
+                        _decision_add_cart_control_counts(page),
+                    ))
+                    continue
+                if button is None:
+                    completed.append(_cart_control_failure_result(
+                        page, candidate, f"directDecisionCart：{control_source}；未点击加车",
+                        _decision_add_cart_control_counts(page),
+                    ))
+                    continue
+            elif alliance_direct_cart:
                 try:
                     button, control_source = _locate_alliance_row_add_cart_control(
                         card, str(candidate.get("productId") or "")
@@ -15408,7 +16947,10 @@ def execute_selected_candidates(
             except Exception as error:
                 completed.append(_cart_control_failure_result(
                     page, candidate, f"读取加车按钮命中数失败：{type(error).__name__}: {_safe_diagnostic_text(error, 300)}",
-                    {"button.add-cart": _safe_locator_count(card, "button.add-cart")},
+                    {"button.add-cart": _safe_locator_count(
+                        page if direct_decision else card,
+                        "button, [role='button']" if direct_decision else "button.add-cart",
+                    )},
                 ))
                 continue
             if button is None or not button_count:
@@ -15416,6 +16958,8 @@ def execute_selected_candidates(
                     page,
                     candidate,
                     (
+                        f"directDecisionCart：{control_source}；未点击加车"
+                        if direct_decision else
                         f"titleDirectCart：{control_source}；未点击加车"
                         if alliance_direct_cart else
                         "商品卡片没有可用的加车按钮；未点击加车"
@@ -15423,7 +16967,6 @@ def execute_selected_candidates(
                     {"button.add-cart": button_count},
                 ))
                 continue
-            cart_success: list[str] = []
             cart_errors: list[str] = []
             confirmed_product_rejections: list[str] = []
             manual_verification = False
@@ -15445,6 +16988,7 @@ def execute_selected_candidates(
                 except Exception as error:
                     cart_errors.append(_safe_diagnostic_text(error))
 
+            cart_action_started = None
             page.on("response", on_cart_response)
             try:
                 preexisting_kind, preexisting_text = _visible_baiying_prompt(page)
@@ -15457,12 +17001,15 @@ def execute_selected_candidates(
                         platform_notices.append(
                             "已关闭消费券推荐弹窗，未点击推荐商品；加车结果仍按当前商品 ID 核验。"
                         )
-                        title_locator, card = _locate_candidate_card(page, candidate)
-                        if alliance_direct_cart:
+                        if direct_decision:
+                            button, control_source = _locate_baiying_decision_add_cart_control(page)
+                        else:
+                            title_locator, card = _locate_candidate_card(page, candidate)
+                        if not direct_decision and alliance_direct_cart:
                             button, control_source = _locate_alliance_row_add_cart_control(
                                 card, str(candidate.get("productId") or "")
                             )
-                        else:
+                        elif not direct_decision:
                             button = card.locator("button.add-cart").first
                             control_source = "button.add-cart"
                         if button is None or not button.count():
@@ -15478,10 +17025,12 @@ def execute_selected_candidates(
                     raise RuntimeError(f"百应页面仍有未处理弹窗，无法确认属于当前商品：{preexisting_text}")
                 _report_operation_progress(
                     progress,
-                    "标题直接加车" if alliance_direct_cart else "加入选品车",
+                    "商品决策页加车" if direct_decision else ("标题直接加车" if alliance_direct_cart else "加入选品车"),
                     index=position,
                     total=total_selected,
                     message=(
+                        f"directDecisionCart：按已核验商品 ID {candidate.get('productId')} 点击决策页加车控件（{control_source}）"
+                        if direct_decision else
                         f"titleDirectCart：已按商品 ID {candidate.get('productId')} 唯一复核当前行，"
                         f"点击本行加车控件（{control_source}）"
                         if alliance_direct_cart else
@@ -15490,7 +17039,12 @@ def execute_selected_candidates(
                     product_id=str(candidate.get("productId") or ""),
                     product_title=title,
                 )
+                # 必须先把检查点写到管道，再允许产生加车副作用。
+                if checkpoint is not None:
+                    checkpoint({"phase": "attempting", "productId": product_id})
                 cart_attempted = True
+                if pool_timings is not None:
+                    cart_action_started = time.monotonic()
                 button.click(timeout=8_000, no_wait_after=True)
                 deadline = time.time() + 15
                 while time.time() < deadline:
@@ -15527,7 +17081,10 @@ def execute_selected_candidates(
                             "已关闭消费券推荐弹窗，未点击推荐商品；加车结果仍按当前商品 ID 核验。"
                         )
                         try:
-                            title_locator, card = _locate_candidate_card(page, candidate)
+                            if direct_decision:
+                                _locate_baiying_decision_add_cart_control(page)
+                            else:
+                                title_locator, card = _locate_candidate_card(page, candidate)
                         except Exception as error:
                             cart_success.clear()
                             unhandled_prompt = f"推荐弹窗关闭后无法重新确认原商品 ID：{error}"
@@ -15577,6 +17134,8 @@ def execute_selected_candidates(
                                 confirmed_product_rejections.append(prompt_text)
                             _dismiss_cart_error_dialog(page)
                         break
+                if pool_timings is not None and cart_action_started is not None:
+                    pool_timings["cartActionMs"] = round((time.monotonic() - cart_action_started) * 1000)
                 if manual_verification:
                     manual_result = _manual_verification_result(candidate, cart_attempted=True)
                     if invoice_prompt_seen:
@@ -15593,6 +17152,8 @@ def execute_selected_candidates(
                         reason = unhandled_prompt
                     raise RuntimeError(reason)
             except Exception as error:
+                if pool_timings is not None and cart_action_started is not None and "cartActionMs" not in pool_timings:
+                    pool_timings["cartActionMs"] = round((time.monotonic() - cart_action_started) * 1000)
                 if manual_verification:
                     completed.append(_manual_verification_result(candidate, cart_attempted=cart_attempted))
                     break
@@ -15689,11 +17250,25 @@ def execute_selected_candidates(
                         str(error),
                         {"button.add-cart": _safe_locator_count(page, "button.add-cart")},
                     ))
-                if pause_for_platform_state:
+                account_stop_code = ""
+                if direct_decision:
+                    if current_prompt_kind == "login" or prompt_kind == "login":
+                        account_stop_code = "ACCOUNT_SWITCH_LOGIN"
+                    elif current_prompt_kind == "manual_verification":
+                        account_stop_code = "ACCOUNT_SWITCH_CAPTCHA"
+                    else:
+                        account_stop_code = _baiying_account_stop_code(error)
+                if account_stop_code:
+                    failure["accountStopCode"] = account_stop_code
+                    failure["skipped"] = not cart_attempted
+                    failure["status"] = f"{account_stop_code}：当前账号操作已停止（{_safe_diagnostic_text(error)}）"
+                    pause_for_platform_state = True
+                elif pause_for_platform_state and not direct_decision:
                     failure["status"] = (
                         f"{failure['status']}；检测到账号、浏览器或页面状态异常，暂停本账号后续平台操作"
                         f"（{current_prompt_text or current_prompt_kind or '状态不确定'}）"
                     )
+                if pause_for_platform_state:
                     completed.append(failure)
                     break
                 completed.append(failure)
@@ -15703,11 +17278,44 @@ def execute_selected_candidates(
                     page.remove_listener("response", on_cart_response)
                 except Exception:
                     pass
+        direct_cart_readback: Optional[str] = None
+        if direct_decision and cart_attempted and not already_in_cart and cart_success:
+            readback_started = time.monotonic() if pool_timings is not None else None
+            try:
+                _, direct_cart_readback = _confirm_baiying_cart_product(
+                    context,
+                    product_id,
+                    title,
+                    progress=progress,
+                )
+            except Exception as error:
+                account_stop_code = _baiying_account_stop_code(error)
+                completed.append({
+                    "productId": product_id,
+                    "commodityId": candidate.get("commodityId"),
+                    "title": title,
+                    "cartAdded": False,
+                    "cartAttempted": True,
+                    **({"accountStopCode": account_stop_code} if account_stop_code else {}),
+                    "cartStatus": "结果待核验（选品车回读失败）",
+                    "status": (
+                        f"商品决策页已发出加车请求，但同账号选品车回读失败；"
+                        f"未计入成功，不重复点击也不释放本商品（{_safe_diagnostic_text(error, 420)}）"
+                    ),
+                })
+                break
+            finally:
+                if pool_timings is not None and readback_started is not None:
+                    pool_timings["cartReadbackMs"] = round((time.monotonic() - readback_started) * 1000)
         cart_metadata: Dict[str, Any] = {"cartPath": cart_path}
+        if direct_cart_readback:
+            cart_metadata["cartReadback"] = direct_cart_readback
         cart_status_note = (
             "；加车路径：titleDirectCart（同一商品 ID 行内加选品车控件）"
             if alliance_direct_cart and not already_in_cart else ""
         )
+        if direct_decision and direct_cart_readback:
+            cart_status_note += "；已在同账号选品车按商品 ID 回读确认"
         if invoice_prompt_seen:
             warning = "百应提示该商品带货需要作者具备开具佣金发票资质；软件未签约。"
             cart_metadata["platformWarnings"] = [warning]
@@ -15716,6 +17324,18 @@ def execute_selected_candidates(
             cart_metadata["platformNotices"] = list(dict.fromkeys(platform_notices))
             cart_status_note += "；已安全关闭消费券推荐弹窗"
         cart_text = " ".join((card.inner_text() or "").split())
+
+        if checkpoint is not None and direct_cart_readback:
+            checkpoint({
+                "phase": "confirmed",
+                "productId": product_id,
+                "item": {
+                    "productId": product_id, "commodityId": candidate.get("commodityId"),
+                    "title": title, "productUrl": _product_detail_url(product_id),
+                    "cartAdded": True, "cartAttempted": True, "cartReadback": direct_cart_readback,
+                    "status": "已在同账号选品车按商品 ID 回读确认；详情素材可从检查点续做。",
+                },
+            })
 
         if stop_after_cart:
             completed.append({
@@ -16833,6 +18453,7 @@ def _execute_pool_consumer_candidates(
     settings: Dict[str, Any],
     max_selected_products: Optional[int],
     progress: Optional[Callable[[Dict[str, Any]], None]],
+    checkpoint: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> tuple[list[Dict[str, Any]], list[str], str]:
     selected = [row for row in candidates if row.get("cardIndex") in set(selected_indexes)]
     if len(selected) != len(set(selected_indexes)):
@@ -16841,86 +18462,200 @@ def _execute_pool_consumer_candidates(
     completed: list[Dict[str, Any]] = []
     untouched_product_ids: list[str] = []
     retryable_11001_reason = ""
-    page = _create_selection_work_page(context)
+    consecutive_transient_code = ""
+    consecutive_transient_products: set[str] = set()
+
+    def transient_code(error: BaseException) -> str:
+        message = str(error).lower()
+        if "11001" in message:
+            if "网络" in message or "network" in message or "net::err_" in message:
+                return "BAIYING_NETWORK_ERROR"
+            if "频控" in message or "限流" in message or "rate limit" in message:
+                return "BAIYING_RATE_LIMIT"
+            return "BAIYING_11001_UNCONFIRMED"
+        if "频控" in message or "限流" in message or "rate limit" in message:
+            return "BAIYING_RATE_LIMIT"
+        if "net::err_" in message or "network" in message or "网络不稳定" in message or "request failed" in message:
+            return "BAIYING_NETWORK_ERROR"
+        return ""
+    page: Optional[Page] = None
     try:
-        url = BAIYING_SELECTION_SQUARE_SOURCE[1]
-        page.goto(url, wait_until="commit", timeout=45_000)
-        actual = urlparse(page.url)
-        expected = urlparse(url)
-        if actual.hostname != expected.hostname or actual.path.rstrip("/") != expected.path.rstrip("/"):
-            raise RuntimeError("当前账号百应选品广场未正常打开；请检查登录和选品权限")
-        search_settings = copy.deepcopy(settings)
-        # 池内商品已由采集账号读取；消费账号只需在未收窄的页面上按精确 ID
-        # 找到可见商品，再用自身详情和实际指标逐项核验。沿用采集时的页面筛选
-        # 会隐藏池内商品，并可能在搜索前被无关控件阻断。
-        search_settings["filters"] = {}
-        search_settings["filterCatalog"] = {}
-        search_settings["thresholds"] = {}
-        search_settings["categorySelection"] = {"level1": [], "level2": [], "level3": []}
-        search_settings["searchKeyword"] = ""
-        filter_warnings = apply_filter_settings(page, search_settings)
-        if filter_warnings:
-            raise RuntimeError("当前账号百应搜索页未能清理旧筛选；保留检查点：" + "；".join(filter_warnings[:3]))
-        for position, candidate in enumerate(selected, start=1):
+        for position, snapshot_row in enumerate(selected, start=1):
+            candidate = dict(snapshot_row)
+            candidate.pop("accountStopCode", None)
+            candidate.pop("poolTimingsMs", None)
             if sum(row.get("cartAdded") is True for row in completed) >= target:
                 untouched_product_ids.extend(str(row.get("productId") or "") for row in selected[position - 1:])
                 break
             product_id = str(candidate.get("productId") or "")
-            _report_operation_progress(progress, "候选池按商品 ID 核验", index=position, total=len(selected),
-                                       message=f"当前账号按商品 ID 查找 {position}/{len(selected)}", product_id=product_id)
-            prompt_kind, prompt_text = _visible_baiying_prompt(page)
-            if prompt_kind in {"manual_verification", "login", "account_unavailable", "invoice_eligibility"}:
-                raise RuntimeError(f"当前账号百应状态待处理（{prompt_text or prompt_kind}）；保留检查点")
+            cart_execution_started = False
+            if checkpoint is not None:
+                checkpoint({"phase": "started", "productId": product_id})
+            _report_operation_progress(
+                progress,
+                "候选池直接打开商品决策页",
+                index=position,
+                total=len(selected),
+                message=f"当前账号直接核验商品决策页 {position}/{len(selected)}",
+                product_id=product_id,
+            )
+            pool_timings: Dict[str, int] = {}
+            first_result = len(completed)
+            detail_started = time.monotonic()
             try:
-                live = _search_pool_product_on_account(page, candidate, settings)
-            except RuntimeError as error:
-                if not str(error).startswith("百应商品搜索返回 11001"):
+                try:
+                    page, detail_payload = _open_baiying_decision_page(context, candidate, page)
+                finally:
+                    pool_timings["decisionDetailMs"] = round((time.monotonic() - detail_started) * 1000)
+                direct_candidate = {
+                    **candidate,
+                    "_directDecision": True,
+                    "_directDetailPayload": detail_payload,
+                }
+                cart_execution_started = True
+                item_results = execute_selected_candidates(
+                    page,
+                    context,
+                    [direct_candidate],
+                    [int(direct_candidate["cardIndex"])],
+                    download_root,
+                    settings,
+                    progress=progress,
+                    analyze_before_cart=direct_candidate.get("cartAdded") is not True,
+                    max_selected_products=1,
+                    pool_timings=pool_timings,
+                    checkpoint=checkpoint,
+                )
+                browser = context.browser
+                for item in item_results:
+                    if item.get("manualAction") == "complete_baiying_verification":
+                        item["accountStopCode"] = "ACCOUNT_SWITCH_CAPTCHA"
+                    elif item.get("cartAdded") is not True and not item.get("analysisRejected"):
+                        account_stop_code = item.get("accountStopCode") or _baiying_account_stop_code(item.get("error"))
+                        if not account_stop_code and browser is not None and browser.is_connected() is False:
+                            account_stop_code = "ACCOUNT_SWITCH_DISCONNECT"
+                        if account_stop_code:
+                            item["accountStopCode"] = account_stop_code
+                    if item.get("accountStopCode") and item.get("cartAdded") is not True:
+                        if candidate.get("cartAttempted") is True:
+                            item["cartAttempted"] = True
+                        item["skipped"] = item.get("cartAttempted") is False
+                completed.extend(item_results)
+                if any(item.get("accountStopCode") for item in item_results):
+                    untouched_product_ids.extend(
+                        str(row.get("productId") or "") for row in selected[position:]
+                        if row.get("cartAttempted") is not True
+                    )
+                    break
+                item_error = next((str(item.get("error") or item.get("status") or "") for item in item_results
+                                   if item.get("cartAdded") is not True and
+                                   transient_code(RuntimeError(str(item.get("error") or item.get("status") or "")))), "")
+                code = transient_code(RuntimeError(item_error)) if item_error else ""
+                if code:
+                    for item in item_results:
+                        if str(item.get("productId") or "") == product_id and item.get("cartAdded") is not True:
+                            item["temporarilyDeferred"] = True
+                            item["retryableRateLimit"] = True
+                            item["skipped"] = item.get("cartAttempted") is not True
+                            item["skipReason"] = code
+                    if code != consecutive_transient_code:
+                        consecutive_transient_products.clear()
+                    consecutive_transient_code = code
+                    consecutive_transient_products.add(product_id)
+                    if len(consecutive_transient_products) >= 2:
+                        retryable_11001_reason = f"{code}：连续两件不同商品遇到同类百应异常；当前账号已保存缺额，批次末尾再补齐"
+                        untouched_product_ids.extend(str(row.get("productId") or "") for row in selected[position:])
+                        break
+                else:
+                    consecutive_transient_code = ""
+                    consecutive_transient_products.clear()
+                for item in item_results:
+                    if (
+                        str(item.get("productId") or "") == product_id
+                        and item.get("cartAdded") is not True
+                        and item.get("cartAttempted") is not True
+                    ):
+                        untouched_product_ids.append(product_id)
+                # 未知加车结果保留原商品占用；本账号仍可核验另一件商品。
+            except CandidateCartSkip as error:
+                if cart_execution_started:
+                    # 执行器已接手后无法仅凭异常断定加车请求尚未发出。
                     raise
-                # 搜索响应发生在本商品加车之前；本商品和后续商品都未触发加车。
-                # 返回已处理商品的检查点，避免上层把整个预占批次误记为结果不明。
-                retryable_11001_reason = str(error)
+                consecutive_transient_code = ""
+                consecutive_transient_products.clear()
                 completed.append({
                     **candidate,
-                    "cartAdded": candidate.get("cartAdded") is True,
+                    "cartAdded": False,
                     "cartAttempted": candidate.get("cartAttempted") is True,
                     "skipped": True,
-                    # 旧字段名由主进程用来核对加车前检查点；11001 不再等同于已证实限流。
-                    "retryableRateLimit": True,
-                    "status": retryable_11001_reason,
+                    "skipReason": "DIRECT_DECISION_PAGE_UNAVAILABLE",
+                    "status": f"商品决策页核验失败，已跳过当前候选并继续：{error}",
                 })
-                untouched_product_ids.extend(str(row.get("productId") or "") for row in selected[position - 1:])
-                break
-            if live is None:
-                completed.append(_visible_source_candidate_skip(candidate, "选品广场 ID 搜索", "当前账号未能唯一确认该商品 ID 与可见卡片"))
-                continue
-            for key in ("sourceCategoryIds", "sourceCategoryId", "sourceCategoryName", "sourceCategoryLevel", "categorySource"):
-                if candidate.get(key):
-                    live[key] = copy.deepcopy(candidate[key])
-            if live.get("categoryStatus") != "known" and live.get("sourceCategoryIds"):
-                live["categoryStatus"] = "source_level"
-            if candidate.get("cartAttempted") is True:
-                live["cartAttempted"] = True
-            if candidate.get("cartAdded") is True:
-                live["cartAdded"] = True
-            try:
-                item_results = execute_selected_candidates(
-                    page, context, [live], [int(live["cardIndex"])], download_root,
-                    settings, progress=progress, analyze_before_cart=live.get("cartAdded") is not True,
-                    max_selected_products=1,
-                )
-                completed.extend(item_results)
-                if any(item.get("cartAttempted") is True and item.get("cartAdded") is not True and
-                       item.get("skipped") is not True for item in item_results):
-                    break
+                if candidate.get("cartAttempted") is not True:
+                    untouched_product_ids.append(product_id)
             except Exception as error:
+                account_stop_code = _baiying_account_stop_code(error)
+                browser = context.browser
+                if not account_stop_code and browser is not None and browser.is_connected() is False:
+                    account_stop_code = "ACCOUNT_SWITCH_DISCONNECT"
+                if account_stop_code:
+                    cart_attempted = cart_execution_started or candidate.get("cartAttempted") is True
+                    completed.append({
+                        "productId": product_id,
+                        "title": str(candidate.get("title") or ""),
+                        "cartAdded": candidate.get("cartAdded") is True,
+                        "cartAttempted": cart_attempted,
+                        "skipped": not cart_attempted and candidate.get("cartAdded") is not True,
+                        "accountStopCode": account_stop_code,
+                        "status": f"{account_stop_code}：{_safe_diagnostic_text(error, 420)}",
+                    })
+                    untouched_product_ids.extend(
+                        str(row.get("productId") or "") for row in selected[position:]
+                        if row.get("cartAttempted") is not True
+                    )
+                    break
+                code = transient_code(error)
+                if code and not cart_execution_started and candidate.get("cartAttempted") is not True:
+                    completed.append({
+                        **candidate, "cartAdded": False, "cartAttempted": False,
+                        "skipped": True, "temporarilyDeferred": True,
+                        "retryableRateLimit": True,
+                        "skipReason": code,
+                        "status": f"{code}：当前商品遇到百应短时异常，暂缓本账号核验；本批补齐阶段可重新核验（{_safe_diagnostic_text(error, 240)}）",
+                    })
+                    untouched_product_ids.append(product_id)
+                    if code != consecutive_transient_code:
+                        consecutive_transient_products.clear()
+                    consecutive_transient_code = code
+                    consecutive_transient_products.add(product_id)
+                    if len(consecutive_transient_products) >= 2:
+                        retryable_11001_reason = f"{code}：连续两件不同商品遇到同类百应异常；当前账号已保存缺额，批次末尾再补齐"
+                        untouched_product_ids.extend(str(row.get("productId") or "") for row in selected[position:])
+                        break
+                    continue
                 if _selection_error_requires_pause(error):
                     raise
-                completed.append(_visible_source_candidate_skip(candidate, "选品广场 ID 搜索", f"当前商品核验异常（{_safe_diagnostic_text(error, 240)}）"))
+                consecutive_transient_code = ""
+                consecutive_transient_products.clear()
+                completed.append(_visible_source_candidate_skip(
+                    candidate,
+                    "商品决策页核验",
+                    f"当前商品核验异常（{_safe_diagnostic_text(error, 240)}）",
+                ))
+                if candidate.get("cartAttempted") is not True:
+                    untouched_product_ids.append(product_id)
+            finally:
+                for item in completed[first_result:]:
+                    if str(item.get("productId") or "") == product_id:
+                        item["poolTimingsMs"] = dict(pool_timings)
+                        if checkpoint is not None:
+                            checkpoint({"phase": "finished", "productId": product_id, "item": item})
     finally:
-        try:
-            page.close()
-        except Exception:
-            pass
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
     return completed, [product_id for product_id in untouched_product_ids if product_id], retryable_11001_reason
 
 
@@ -17023,15 +18758,62 @@ def _execute_visible_source_candidates(
     return completed
 
 
+def _can_open_saved_pool_directly(command: Dict[str, Any]) -> bool:
+    settings = command.get("settings")
+    account_id = command.get("accountId")
+    snapshot = command.get("candidateSnapshot")
+    indexes = command.get("selectedIndexes")
+    if (
+        not isinstance(settings, dict)
+        or settings.get("_visibleSourcesOnly") is not True
+        or settings.get("_poolConsumerOnly") is not True
+        or command.get("previewOnly") is True
+        or command.get("recoverExistingCart") is True
+        or type(account_id) is not int or account_id <= 0
+        or not isinstance(snapshot, list)
+        or not isinstance(indexes, list) or not indexes
+        or any(type(index) is not int or index < 0 for index in indexes)
+    ):
+        return False
+    selected_indexes = set(indexes)
+    if len(selected_indexes) != len(indexes):
+        return False
+    product_ids: set[str] = set()
+    matched_indexes: set[int] = set()
+    for row in snapshot:
+        if not isinstance(row, dict):
+            continue
+        index = row.get("cardIndex")
+        if not isinstance(index, int) or index not in selected_indexes:
+            continue
+        if type(index) is not int:
+            return False
+        product_id = str(row.get("productId") or "").strip()
+        promotion_id = str(row.get("commodityId") or "").strip()
+        if (
+            index in matched_indexes or product_id in product_ids
+            or not re.fullmatch(r"\d{8,20}", product_id)
+            or not re.fullmatch(r"\d{8,20}", promotion_id)
+            or not str(row.get("title") or "").strip()
+        ):
+            return False
+        matched_indexes.add(index)
+        product_ids.add(product_id)
+    return matched_indexes == selected_indexes
+
+
 def run_selection_command(
-    page: Page,
+    page: Optional[Page],
     context: BrowserContext,
     command: Dict[str, Any],
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+    checkpoint: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     settings = command.get("settings")
     if not isinstance(settings, dict):
         raise RuntimeError("没有收到有效的选品设置")
+    if page is None and not _can_open_saved_pool_directly(command):
+        raise RuntimeError("选品命令缺少可直接处理的候选池快照，需要百应选品页面")
     visible_sources_only = settings.get("_visibleSourcesOnly") is True
     category_logic_enabled = settings.get("selectionMode") == "category"
     manual_category_ids = _manual_category_selection_ids(settings) if category_logic_enabled and settings.get("categoryMode") == "manual" else set()
@@ -17042,7 +18824,7 @@ def run_selection_command(
     # 恢复快照仍需先完成纯本地类目校验，避免无效设置触发任何页面读取。
     if using_snapshot and not visible_sources_only:
         _category_query_settings(settings)
-    prompt_kind, prompt_text = _visible_baiying_prompt(page)
+    prompt_kind, _ = _visible_baiying_prompt(page) if page is not None else ("", "")
     if prompt_kind == "manual_verification":
         raise RuntimeError(
             "百应要求手动完成滑块验证。请在该账号对应的托管 Chrome 中手动完成验证，"
@@ -17187,7 +18969,7 @@ def run_selection_command(
                 row["cartAdded"] = True
         return rows
 
-    prompt_kind, prompt_text = _visible_baiying_prompt(page)
+    prompt_kind, _ = _visible_baiying_prompt(page) if page is not None else ("", "")
     if prompt_kind == "manual_verification":
         raise RuntimeError(
             "百应要求手动完成滑块验证。请在该账号对应的托管 Chrome 中手动完成验证，"
@@ -17212,24 +18994,23 @@ def run_selection_command(
                 ) from error
 
     if visible_sources_only and selected:
-        executor = _execute_pool_consumer_candidates if settings.get("_poolConsumerOnly") is True else _execute_visible_source_candidates
-        execution = executor(
-            context,
-            candidates,
-            selected,
-            str(command.get("downloadPath", "")),
-            settings,
-            command.get("maxSelectedProducts"),
-            progress,
+        execution_args = (
+            context, candidates, selected, str(command.get("downloadPath", "")),
+            settings, command.get("maxSelectedProducts"), progress,
         )
         if settings.get("_poolConsumerOnly") is True:
-            completed, untouched_product_ids, retryable_11001_reason = execution
+            pool_checkpoint = checkpoint if command.get("recoverExistingCart") is not True else None
+            if pool_checkpoint is not None:
+                pool_checkpoint({"phase": "ready"})
+            completed, untouched_product_ids, retryable_11001_reason = _execute_pool_consumer_candidates(
+                *execution_args, checkpoint=pool_checkpoint,
+            )
             result["preCartUntouchedProductIds"] = untouched_product_ids
             if retryable_11001_reason:
                 # 保留主进程既有字段协议，避免把网络提示的安全停点误判为未结算预占。
                 result["poolConsumerRateLimit"] = retryable_11001_reason
         else:
-            completed = execution
+            completed = _execute_visible_source_candidates(*execution_args)
         result["completed"] = completed
         result["analysisAttemptedCount"] = sum(
             1 for candidate in candidates if candidate.get("analysisAttempted") is True
@@ -17240,6 +19021,9 @@ def run_selection_command(
             message=f"处理 {len(completed)} 个热点/榜单来源候选",
         )
         return result
+
+    if page is None:
+        raise RuntimeError("候选池快照没有可直接处理的选中商品；未打开百应选品页面")
 
     if using_snapshot and selected:
         original_ids = selected_product_ids(candidates, selected)

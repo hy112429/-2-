@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -16,6 +17,15 @@ class SelectionCandidatePoolReuseTests(unittest.TestCase):
         cls.source = Path(__file__).resolve().parents[1] / "desktop/src/renderer/src/utils/selection_candidates.ts"
 
     def run_node(self, expression: str):
+        node = shutil.which("node")
+        if not node:
+            runtime_root = Path.home() / ".cache" / "codex-runtimes"
+            node = next((
+                str(path) for path in sorted(runtime_root.glob("*/dependencies/node/bin/node.exe"))
+                if path.is_file()
+            ), None)
+        if not node:
+            raise unittest.SkipTest("未找到 node 运行时")
         with tempfile.TemporaryDirectory() as temp_dir:
             output = Path(temp_dir) / "selection_candidates.cjs"
             script = f"""
@@ -27,7 +37,7 @@ fs.writeFileSync({json.dumps(str(output))}, compiled, 'utf8');
 const mod = require({json.dumps(str(output))});
 {expression}
 """
-            result = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+            result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
             return json.loads(result.stdout)
 
     def test_same_conditions_reuse_and_condition_changes_split(self):

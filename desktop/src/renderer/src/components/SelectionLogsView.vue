@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { toUserSelectionError, toUserSelectionMessage } from '../utils/selection_error_ux'
 import { useAppRefresh } from '../utils/app_refresh'
+import { CANDIDATE_POOL_START_PERCENT } from '../utils/selection_batch'
 
 interface SelectionBatchSummary {
   batchId: string
@@ -26,6 +27,9 @@ interface SelectionBatchAccount {
   stage: string
   error: string
   updatedAt: string
+  selectionTarget?: number | null
+  progress?: { cartCount: number; publishedCount: number; target: number | null } | null
+  refillRetryAt?: string
 }
 
 interface SelectionRunLog {
@@ -60,9 +64,29 @@ interface BatchListResult {
   error?: string
 }
 
+interface BatchSettingsSummary {
+  poolMode: 'total' | 'quota' | null
+  poolTarget: number | null
+  collectorIds: number[]
+  selectedPoolId: string
+  savedCount: number | null
+  reuseOrigins: Array<{ batchId: string; count: number }>
+  sources: Array<{ key: string; enabled: boolean | null; collected: number | null }>
+  quotaRules: Array<{
+    source: string
+    rankBoard: string
+    category: string
+    target: number | null
+    effectiveTarget: number | null
+    collected: number | null
+  }>
+  exclusions: Array<{ level: number; id: string; label: string }> | null
+  commission: { minimum: number | null; maximum: number | null; legacyUpper: boolean } | null
+}
+
 interface BatchDetailsResult {
   ok: boolean
-  batch: Pick<SelectionBatchSummary, 'batchId' | 'state' | 'createdAt' | 'updatedAt'>
+  batch: Pick<SelectionBatchSummary, 'batchId' | 'state' | 'createdAt' | 'updatedAt'> & { manuallyPaused?: boolean; settingsSummary?: BatchSettingsSummary | null }
   accounts: SelectionBatchAccount[]
   runLogs: SelectionRunLog[]
   error?: string
@@ -86,17 +110,105 @@ const detailsLoading = ref(false)
 const pageError = ref('')
 const detailsError = ref('')
 const logAccountId = ref('')
+const logProductId = ref('')
+const timelineSection = ref<HTMLElement | null>(null)
+const diagnosticPreview = ref<HTMLTextAreaElement | null>(null)
+const copyNotice = ref('')
 let databasePath = ''
 let stopEngineEvents: (() => void) | undefined
 let detailsRequest = 0
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
 const visibleLogs = computed(() => {
-  if (!logAccountId.value) return runLogs.value
   const accountId = Number(logAccountId.value)
-  // 批次级事件（账号 ID 0）在按账号查看时仍保留，方便理解账号处理前后的批次状态。
-  return runLogs.value.filter((entry) => entry.accountId === 0 || entry.accountId === accountId)
+  const productId = logProductId.value.trim()
+  // 账号筛选保留批次事件。指定商品时只显示该商品的精确匹配。
+  return runLogs.value.filter((entry) =>
+    (!accountId || entry.accountId === accountId || entry.accountId === 0) &&
+    (!productId || entry.productId === productId))
 })
+
+const latestAccountExceptions = computed(() => {
+  const exceptions = new Map<number, SelectionRunLog>()
+  for (const entry of runLogs.value) {
+    if (!entry.accountId || exceptions.has(entry.accountId) || entry.code === 'WARNING_ACCOUNT_PARTIAL') continue
+    const level = logLevel(entry)
+    if (level === 'warning' || level === 'error') exceptions.set(entry.accountId, entry)
+  }
+  return exceptions
+})
+
+const accountSummaries = computed(() => batchAccounts.value.map((account) => {
+  const exception = latestAccountExceptions.value.get(account.accountId)
+  return { ...account, exception, nextAction: accountNextAction(account, exception) }
+}))
+
+const batchSettings = computed(() => selectedBatch.value?.settingsSummary ?? null)
+const reusedCandidateCount = computed(() => batchSettings.value?.reuseOrigins.reduce((sum, item) => sum + item.count, 0) ?? 0)
+const latestPoolImport = computed(() => runLogs.value.find((entry) =>
+  entry.accountId === 0 && ['INFO_LOCAL_CANDIDATE_POOL_REUSED', 'INFO_LOCAL_CANDIDATE_POOL_RECHECK_QUEUED',
+    'INFO_SELECTED_POOL_REUSE_SCOPE_RESTORED'].includes(entry.code)))
+const startupThreshold = computed(() => {
+  const admission = runLogs.value.find((entry) => entry.accountId === 0 && entry.code === 'INFO_BATCH_POOL_ADMITTED')
+  const percent = Number(admission?.message.match(/(\d{1,3})\s*%/)?.[1])
+  const target = batchSettings.value?.poolTarget
+  if (percent > 0 && percent <= 100) {
+    const itemCount = target ? `（至少 ${Math.ceil(target * percent / 100)} 件有效候选）` : ''
+    return `${percent}%${itemCount}`
+  }
+  return target && ['in_progress', 'needs_retry'].includes(selectedBatch.value?.state ?? '')
+    ? `本批未记录 · 当前版本为 ${CANDIDATE_POOL_START_PERCENT}%`
+    : '本批未记录'
+})
+
+const poolSourceLabels: Record<string, string> = { hotSpot: '热点趋势', allianceRank: '联盟榜单', selectionSquare: '选品广场' }
+
+function commissionLabel(commission: BatchSettingsSummary['commission']): string {
+  if (!commission) return '未保存'
+  const { minimum, maximum, legacyUpper } = commission
+  if (legacyUpper) return `最高 ${maximum}%（旧版上限设置）`
+  if (minimum !== null && maximum !== null) return `${minimum}%–${maximum}%`
+  if (minimum !== null) return `最低 ${minimum}%`
+  if (maximum !== null) return `最高 ${maximum}%`
+  return '未设置'
+}
+
+function compactMessage(value: string): string {
+  const text = value.replace(/\s+/g, ' ').trim()
+  return text.length > 140 ? text.slice(0, 140) + '…' : text
+}
+
+const accountStageLabels: Record<string, string> = {
+  queued: '等待处理', account_preflight: '检查账号登录',
+  quota_check: '核对配额', candidate_fetch: '读取候选', candidate_refilling: '候选补位',
+  cart_pending: '核验并加车', quota_cart: '记录加车', video_pending: '备视频与发布', completed: '已完成'
+}
+
+function accountStageLabel(stage: string): string {
+  return (knownLabel(accountStageLabels, stage) ?? stage) || '阶段未记录'
+}
+
+function accountNextAction(account: SelectionBatchAccount, exception?: SelectionRunLog): string {
+  const batch = selectedBatch.value
+  if (!batch || !['in_progress', 'needs_retry'].includes(batch.state) || account.state === 'completed') return ''
+  if (batch.manuallyPaused) return '批次已手动暂停，等待在选品页继续'
+  if (account.state === 'failed') return '查看最近异常，再处理此账号'
+  if (account.state === 'needs_retry') {
+    const retryAt = Date.parse(account.refillRetryAt ?? '')
+    if (Number.isFinite(retryAt)) {
+      return '原定补齐 ' + new Date(retryAt).toLocaleString('zh-CN', { hour12: false })
+    }
+    if (exception?.code === 'WARNING_ACCOUNT_REFILL_LIMIT_REACHED') return '补齐次数已用完，缺额待处理'
+    return account.stage === 'candidate_refilling' ? '等待候选补位' : '已保存检查点，等待续跑'
+  }
+  return ''
+}
+
+function showAccountLogs(accountId: number): void {
+  logAccountId.value = String(accountId)
+  logProductId.value = ''
+  timelineSection.value?.scrollIntoView({ block: 'start' })
+}
 
 function runRecovery(args: string[]): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
@@ -144,19 +256,20 @@ function runRecovery(args: string[]): Promise<Record<string, unknown>> {
   })
 }
 
+const selectionStateLabels: Record<string, string> = {
+  in_progress: '处理中',
+  needs_retry: '待恢复',
+  completed: '已完成',
+  abandoned: '已结束',
+  queued: '等待处理',
+  running: '处理中',
+  failed: '失败',
+  partial: '部分完成',
+  skipped: '已跳过'
+}
+
 function stateLabel(state: string): string {
-  const labels: Record<string, string> = {
-    in_progress: '处理中',
-    needs_retry: '待恢复',
-    completed: '已完成',
-    abandoned: '已结束',
-    queued: '等待处理',
-    running: '处理中',
-    failed: '失败',
-    partial: '部分完成',
-    skipped: '已跳过'
-  }
-  return (labels[state] ?? state) || '未知'
+  return (knownLabel(selectionStateLabels, state) ?? state) || '未知'
 }
 
 function stateTone(state: string): string {
@@ -181,43 +294,158 @@ function logLevelLabel(entry: SelectionRunLog): string {
   return level === 'success' ? '成功' : level === 'info' ? '记录' : level === 'warning' ? '跳过 / 提醒' : '失败'
 }
 
+const logActionLabels: Record<string, string> = {
+  ACCOUNT_SWITCH_LOGIN: '账号登录失效',
+  ACCOUNT_SWITCH_CAPTCHA: '账号需要安全验证',
+  ACCOUNT_SWITCH_DISCONNECT: '账号浏览器连接中断',
+  ACCOUNT_CONTEXT_INVALID: '账号资源校验失败',
+  ACCOUNT_CONTEXT_MISSING: '缺少账号资源快照',
+  BAIYING_NETWORK_ERROR: '百应网络异常',
+  BAIYING_RATE_LIMIT: '百应限流',
+  BAIYING_11001_UNCONFIRMED: '百应返回 11001，原因未确认',
+  CREATOR_LAYOUT_BLOCKED: '抖音发布按钮被遮挡',
+  CREATOR_FRESH_SUBMISSION_UNCERTAIN: '抖音提交结果待核对',
+  CREATOR_FRESH_CHECKPOINT_FAILED: '抖音发布检查点待核对',
+  WARNING_CANDIDATE_POOL_TARGET_UNMET: '候选池尚未达标',
+  INFO_BATCH_STARTED: '批次开始',
+  INFO_BATCH_RESUMED: '批次恢复',
+  SUCCESS_BATCH_COMPLETED: '批次完成',
+  ERROR_BATCH_FAILED: '批次失败结束',
+  WARNING_BATCH_NEEDS_RETRY: '批次待恢复',
+  INFO_ACCOUNT_STARTED: '账号开始处理',
+  SUCCESS_ACCOUNT_COMPLETED: '账号处理完成',
+  WARNING_ACCOUNT_PARTIAL: '账号部分完成',
+  SUCCESS_PRODUCT_SELECTED: '候选初筛通过',
+  INFO_CANDIDATE_POOL_READY: '补位候选已就绪',
+  SUCCESS_PRODUCT_CART_ADDED: '加车成功',
+  SUCCESS_PRIORITY_SOURCE_READ: '优先来源读取成功',
+  INFO_PRIORITY_SOURCE_READ: '优先来源读取记录',
+  INFO_PRIORITY_SOURCE_EMPTY: '优先来源无商品',
+  INFO_PRIORITY_SOURCE_NO_MATCH: '优先来源未匹配当前类目',
+  PRIORITY_SOURCE_READ_SKIPPED: '优先来源已跳过',
+  WARNING_CONSUMER_DETAIL_REJECTED: '详情不符合条件',
+  WARNING_ACCOUNT_REFILL_LIMIT_REACHED: '自动补齐已达上限',
+  WARNING_PRODUCT_ANALYSIS_FILTERED: '数据筛选跳过',
+  PRODUCT_ANALYSIS_FILTERED: '数据筛选跳过',
+  WARNING_PRODUCT_SKIPPED: '商品已跳过',
+  PRODUCT_SKIPPED: '商品已跳过',
+  DOUYIN_PRODUCT_ALREADY_QUEUED: '重复商品已拦截',
+  CATEGORY_QUERY_SKIPPED: '失败类目已跳过',
+  CART_NOT_CONFIRMED: '加车未确认',
+  DETAIL_OR_ASSET_FAILED: '详情或素材处理失败',
+  PRODUCT_STEP_FAILED: '商品处理失败',
+  AUTO_PUBLISH_FAILED: '自动发布失败',
+  AUTO_PUBLISH_NOT_STARTED: '自动发布未启动',
+  PUBLISH_QUEUE_FAILED: '发布队列写入失败',
+  IMAGE_TO_VIDEO_FAILED: '图转视频失败',
+  DETAIL_IMAGE_RECOVERY_FAILED: '详情图恢复失败',
+  DETAIL_IMAGES_MISSING: '详情图校验失败',
+  ACCOUNT_STAGE_FAILED: '账号阶段失败',
+  ACCOUNT_TASK_FAILED: '账号任务失败'
+}
+
 function logActionLabel(entry: SelectionRunLog): string {
-  const labels: Record<string, string> = {
-    INFO_BATCH_STARTED: '批次开始',
-    INFO_BATCH_RESUMED: '批次恢复',
-    SUCCESS_BATCH_COMPLETED: '批次完成',
-    ERROR_BATCH_FAILED: '批次失败结束',
-    WARNING_BATCH_NEEDS_RETRY: '批次待恢复',
-    INFO_ACCOUNT_STARTED: '账号开始处理',
-    SUCCESS_ACCOUNT_COMPLETED: '账号处理完成',
-    WARNING_ACCOUNT_PARTIAL: '账号部分完成',
-    SUCCESS_PRODUCT_SELECTED: '候选初筛通过',
-    INFO_CANDIDATE_POOL_READY: '补位候选已就绪',
-    SUCCESS_PRODUCT_CART_ADDED: '加车成功',
-    SUCCESS_PRIORITY_SOURCE_READ: '优先来源读取成功',
-    INFO_PRIORITY_SOURCE_READ: '优先来源读取记录',
-    INFO_PRIORITY_SOURCE_EMPTY: '优先来源无商品',
-    INFO_PRIORITY_SOURCE_NO_MATCH: '优先来源未匹配当前类目',
-    PRIORITY_SOURCE_READ_SKIPPED: '优先来源已跳过',
-    WARNING_PRODUCT_ANALYSIS_FILTERED: '数据筛选跳过',
-    PRODUCT_ANALYSIS_FILTERED: '数据筛选跳过',
-    WARNING_PRODUCT_SKIPPED: '商品已跳过',
-    PRODUCT_SKIPPED: '商品已跳过',
-    DOUYIN_PRODUCT_ALREADY_QUEUED: '重复商品已拦截',
-    CATEGORY_QUERY_SKIPPED: '失败类目已跳过',
-    CART_NOT_CONFIRMED: '加车未确认',
-    DETAIL_OR_ASSET_FAILED: '详情或素材处理失败',
-    PRODUCT_STEP_FAILED: '商品处理失败',
-    AUTO_PUBLISH_FAILED: '自动发布失败',
-    AUTO_PUBLISH_NOT_STARTED: '自动发布未启动',
-    PUBLISH_QUEUE_FAILED: '发布队列写入失败',
-    IMAGE_TO_VIDEO_FAILED: '图转视频失败',
-    DETAIL_IMAGE_RECOVERY_FAILED: '详情图恢复失败',
-    DETAIL_IMAGES_MISSING: '详情图校验失败',
-    ACCOUNT_STAGE_FAILED: '账号阶段失败',
-    ACCOUNT_TASK_FAILED: '账号任务失败'
+  return knownLabel(logActionLabels, entry.code) ?? (logLevel(entry) === 'error' ? `${entry.stage}失败` : entry.stage)
+}
+
+const diagnosticSummary = computed(() => {
+  const batch = selectedBatch.value
+  const productId = logProductId.value.trim()
+  if (!batch || (productId && !/^\d{8,20}$/.test(productId))) return ''
+
+  const accountId = Number(logAccountId.value)
+  const events = visibleLogs.value.filter((entry) => !accountId || entry.accountId === accountId)
+  const relatedAccounts = new Set(events.map((entry) => entry.accountId))
+  const accounts = accountSummaries.value.filter((account) =>
+    Number.isSafeInteger(account.accountId) && account.accountId > 0 &&
+    (!accountId || account.accountId === accountId) && (!productId || relatedAccounts.has(account.accountId)))
+  const batchId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(batch.batchId)
+    ? batch.batchId : '未记录'
+  const lines = [
+    '选品排障摘要',
+    '批次 ID ' + batchId,
+    '批次状态 ' + (knownLabel(selectionStateLabels, batch.state) ?? '未知'),
+    '更新 ' + diagnosticDate(batch.updatedAt)
+  ]
+  if (Number.isSafeInteger(accountId) && accountId > 0) lines.push('筛选账号 ID ' + accountId)
+  if (productId) lines.push('筛选商品 ID ' + productId)
+  if (batch.manuallyPaused === true) lines.push('批次已手动暂停')
+
+  for (const account of accounts) {
+    const fields = [
+      '账号 ID ' + account.accountId,
+      knownLabel(selectionStateLabels, account.state) ?? '状态未知',
+      knownLabel(accountStageLabels, account.stage) ?? '阶段未记录'
+    ]
+    const progress = account.progress
+    if (progress) {
+      const target = progress.target == null ? '' : '/' + diagnosticCount(progress.target)
+      fields.push('加车 ' + diagnosticCount(progress.cartCount) + target,
+        '发布 ' + diagnosticCount(progress.publishedCount) + target)
+    }
+    if (account.nextAction) fields.push(account.nextAction)
+    lines.push(fields.join(' · '))
   }
-  return labels[entry.code] ?? (logLevel(entry) === 'error' ? `${entry.stage}失败` : entry.stage)
+  if (productId && !events.length) {
+    lines.push('此筛选范围没有匹配的商品记录')
+    return lines.join('\n')
+  }
+
+  const exceptions = events.filter((entry) =>
+    entry.code !== 'WARNING_ACCOUNT_PARTIAL' && ['warning', 'error'].includes(logLevel(entry)))
+  const recentEvents = (exceptions.length ? exceptions : events).slice(0, 5)
+  if (recentEvents.length) {
+    lines.push(exceptions.length ? '最近异常' : '最近过程记录')
+    // 对外摘要只拼接受控标签与已验证标识，避免原始消息、详情和标题带出路径或凭证。
+    for (const entry of recentEvents) {
+      const label = knownLabel(logActionLabels, entry.code)
+      const fields = [diagnosticDate(entry.createdAt)]
+      if (entry.accountId === 0) fields.push('批次')
+      else if (Number.isSafeInteger(entry.accountId) && entry.accountId > 0) fields.push('账号 ID ' + entry.accountId)
+      if (/^\d{8,20}$/.test(entry.productId)) fields.push('商品 ID ' + entry.productId)
+      if (diagnosticEventStages.has(entry.stage)) fields.push(entry.stage)
+      fields.push(label ? label + ' [' + entry.code + ']' : logLevelLabel(entry) + '事件')
+      lines.push(fields.join(' · '))
+    }
+  } else {
+    lines.push('此筛选范围暂无过程记录')
+  }
+  return lines.join('\n')
+})
+
+const diagnosticEventStages = new Set([
+  '共享候选池', '候选池采集', '候选池补采', '候选分配', '商品数据分析', '商品处理', '商品详情/素材',
+  '商品标题屏蔽', '加入选品车', '消费账号商品搜索', '账号登录预检', '账号资源校验',
+  '账号选品', '详情图转视频', '写入发布队列', '自动发布', '本批统一发布', '批次末尾补齐'
+])
+
+function knownLabel(labels: Record<string, string>, key: string): string | undefined {
+  return Object.hasOwn(labels, key) ? labels[key] : undefined
+}
+
+function diagnosticDate(value: string): string {
+  const timestamp = Date.parse(value)
+  return Number.isFinite(timestamp) ? new Date(timestamp).toLocaleString('zh-CN', { hour12: false }) : '时间未知'
+}
+
+function diagnosticCount(value: number): string {
+  return Number.isSafeInteger(value) && value >= 0 ? String(value) : '—'
+}
+
+watch(diagnosticSummary, () => { copyNotice.value = '' })
+
+async function copyDiagnosticSummary(): Promise<void> {
+  const text = diagnosticSummary.value
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    if (text === diagnosticSummary.value) copyNotice.value = '已复制排障摘要'
+  } catch {
+    if (text !== diagnosticSummary.value) return
+    copyNotice.value = '剪贴板不可用，请手动复制已选中的摘要'
+    diagnosticPreview.value?.focus()
+    diagnosticPreview.value?.select()
+  }
 }
 
 function formatDateTime(value: string): string {
@@ -226,16 +454,19 @@ function formatDateTime(value: string): string {
 
 async function loadBatchDetails(batchId: string): Promise<void> {
   const requestId = ++detailsRequest
+  if (selectedBatchId.value !== batchId) {
+    logAccountId.value = ''
+    logProductId.value = ''
+  }
   selectedBatchId.value = batchId
   detailsError.value = ''
   selectedBatch.value = null
   batchAccounts.value = []
   runLogs.value = []
-  logAccountId.value = ''
+  detailsLoading.value = Boolean(batchId)
   if (!batchId) return
-  detailsLoading.value = true
   try {
-    const result = await runRecovery(['batch', 'logs', '--batch-id', batchId]) as unknown as BatchDetailsResult
+    const result = await runRecovery(['batch', 'logs', '--batch-id', batchId, '--account-summary']) as unknown as BatchDetailsResult
     if (requestId !== detailsRequest) return
     selectedBatch.value = result.batch
     batchAccounts.value = result.accounts ?? []
@@ -392,50 +623,167 @@ onUnmounted(() => {
             </div>
           </header>
 
+          <details class="batch-settings diagnostic-copy">
+            <summary>排障摘要</summary>
+            <div v-if="diagnosticSummary" class="diagnostic-copy-body">
+              <label for="diagnostic-summary-text">分享前预览 · 随下方账号和商品筛选更新</label>
+              <textarea id="diagnostic-summary-text" ref="diagnosticPreview" :value="diagnosticSummary" rows="9" readonly></textarea>
+              <div class="diagnostic-copy-actions">
+                <button class="btn primary" type="button" @click="copyDiagnosticSummary">复制排障摘要</button>
+                <span role="status">{{ copyNotice }}</span>
+              </div>
+            </div>
+            <p v-else class="diagnostic-copy-hint">请输入完整商品 ID，或清空商品筛选查看摘要。</p>
+          </details>
+
+          <details class="batch-settings">
+            <summary>本批实际设置</summary>
+            <template v-if="batchSettings">
+              <dl class="settings-grid">
+                <div><dt>候选池模式</dt><dd>{{ batchSettings.poolMode === 'quota' ? '按来源与品类配额' : batchSettings.poolMode === 'total' ? '按总量' : '未保存' }}</dd></div>
+                <div><dt>本批候选池</dt><dd>已保存 {{ batchSettings.savedCount ?? '—' }} 件 · 目标 {{ batchSettings.poolTarget ?? '—' }} 件</dd></div>
+                <div><dt>启动门槛</dt><dd>{{ startupThreshold }}</dd></div>
+                <div><dt>候选池佣金区间</dt><dd>{{ commissionLabel(batchSettings.commission) }}</dd></div>
+                <div class="settings-wide"><dt>采集账号</dt>
+                  <dd v-if="batchSettings.collectorIds.length">
+                    {{ batchSettings.collectorIds.map((id) => batchAccounts.find((account) => account.accountId === id)?.accountName || `ID ${id}`).join('、') }}
+                  </dd>
+                  <dd v-else>未保存</dd>
+                </div>
+                <div class="settings-wide">
+                  <dt>所选历史候选池</dt>
+                  <dd><code v-if="batchSettings.selectedPoolId">{{ batchSettings.selectedPoolId }}</code><span v-else>未指定</span></dd>
+                </div>
+                <div class="settings-wide">
+                  <dt>本批池中保留的复用候选</dt>
+                  <dd>{{ batchSettings.savedCount === null ? '未保存候选池' : `${reusedCandidateCount} 件` }}</dd>
+                  <details v-if="batchSettings.reuseOrigins.length" class="settings-origins">
+                    <summary>查看来源批次</summary>
+                    <ul>
+                      <li v-for="item in batchSettings.reuseOrigins" :key="item.batchId">
+                        <code>{{ item.batchId }}</code> · {{ item.count }} 件
+                      </li>
+                    </ul>
+                  </details>
+                </div>
+                <div v-if="latestPoolImport" class="settings-wide">
+                  <dt>最近导入记录</dt><dd>{{ latestPoolImport.message }}</dd>
+                </div>
+                <div class="settings-wide">
+                  <dt>采集来源</dt>
+                  <dd><ul class="settings-tags">
+                    <li v-for="source in batchSettings.sources" :key="source.key">
+                      {{ poolSourceLabels[source.key] || source.key }} ·
+                      {{ source.enabled === null ? '未保存开关' : source.enabled ? '开启' : '关闭' }}<template v-if="source.collected !== null"> · 已存 {{ source.collected }} 件</template>
+                    </li>
+                  </ul></dd>
+                </div>
+                <div class="settings-wide">
+                  <dt>候选池排除类目</dt>
+                  <dd v-if="batchSettings.exclusions === null">未保存</dd>
+                  <dd v-else-if="!batchSettings.exclusions.length">未设置</dd>
+                  <dd v-else><ul class="settings-tags">
+                    <li v-for="(category, index) in batchSettings.exclusions" :key="index" :title="`类目 ID ${category.id}`">
+                      {{ category.level }} 级 · {{ category.label }}
+                    </li>
+                  </ul></dd>
+                </div>
+                <div v-if="batchAccounts.length" class="settings-wide">
+                  <dt>各账号目标</dt>
+                  <dd><ul class="settings-tags">
+                    <li v-for="account in batchAccounts" :key="account.accountId">
+                      {{ account.accountName }} · {{ account.selectionTarget == null ? '未保存' : `${account.selectionTarget} 件` }}
+                    </li>
+                  </ul></dd>
+                </div>
+              </dl>
+              <details v-if="batchSettings.quotaRules.length" class="settings-quotas">
+                <summary>查看来源与品类配额</summary>
+                <ul>
+                  <li v-for="(rule, index) in batchSettings.quotaRules" :key="index">
+                    <strong>{{ poolSourceLabels[rule.source] || rule.source }}<template v-if="rule.source === 'allianceRank' && rule.rankBoard"> · {{ rule.rankBoard }}</template></strong>
+                    <span>{{ rule.category || '全部允许类目' }}</span>
+                    <span>原配额 {{ rule.target ?? '—' }} 件<template v-if="rule.effectiveTarget !== null && rule.effectiveTarget !== rule.target"> · 调整后 {{ rule.effectiveTarget }} 件</template> · 已存 {{ rule.collected ?? '—' }} 件</span>
+                  </li>
+                </ul>
+              </details>
+            </template>
+            <p v-else class="panel-message">本批次没有保存设置快照。</p>
+          </details>
+
           <section class="accounts-section">
             <h3>账号处理情况</h3>
-            <article v-for="account in batchAccounts" :key="account.accountId" class="account-row">
+            <article v-for="account in accountSummaries" :key="account.accountId" class="account-row">
               <div class="account-row-head">
                 <strong>{{ account.accountName }}（ID {{ account.accountId }}）</strong>
                 <span class="state-pill" :class="'is-' + stateTone(account.state)">{{ stateLabel(account.state) }}</span>
               </div>
-              <small>阶段：{{ account.stage || '未记录' }} · 更新时间：{{ formatDateTime(account.updatedAt) }}</small>
-              <p v-if="account.error" class="account-error">{{ userMessage(account.error) }}</p>
-              <details v-if="account.error && diagnosticMessage(account.error)"><summary>查看诊断详情</summary><pre>{{ diagnosticMessage(account.error) }}</pre></details>
+              <div class="account-result">
+                <span>{{ accountStageLabel(account.stage) }}</span>
+                <template v-if="account.progress">
+                  <span>确认加车 <b>{{ account.progress.cartCount }}{{ account.progress.target === null ? '' : '/' + account.progress.target }}</b></span>
+                  <span>确认发布 <b>{{ account.progress.publishedCount }}{{ account.progress.target === null ? '' : '/' + account.progress.target }}</b></span>
+                </template>
+                <span v-else>暂无已保存的商品结果</span>
+              </div>
+              <p v-if="account.exception" class="account-exception">
+                <span>最近异常</span>
+                {{ logActionLabel(account.exception) }} · {{ compactMessage(account.exception.message) }}
+              </p>
+              <p v-else-if="account.state === 'failed' && account.error" class="account-exception">
+                <span>最近异常</span> {{ compactMessage(account.error) }}
+              </p>
+              <p v-if="account.nextAction" class="account-next">{{ account.nextAction }}</p>
+              <div class="account-footer">
+                <small>更新 {{ formatDateTime(account.updatedAt) }}</small>
+                <button class="account-log-link" type="button" @click="showAccountLogs(account.accountId)">查看此账号日志</button>
+              </div>
+              <details v-if="account.error" class="account-detail">
+                <summary>展开账号说明</summary>
+                <pre>{{ account.error }}</pre>
+              </details>
             </article>
             <p v-if="!batchAccounts.length" class="panel-message">此批次没有账号处理记录。</p>
           </section>
 
-          <section class="timeline-section">
+          <section ref="timelineSection" class="timeline-section">
             <div class="timeline-header">
               <div><h3>过程记录</h3><span>{{ visibleLogs.length }} 条</span></div>
-              <label v-if="batchAccounts.length">账号
-                <select v-model="logAccountId">
-                  <option value="">全部账号</option>
-                  <option v-for="account in batchAccounts" :key="account.accountId" :value="String(account.accountId)">
-                    {{ account.accountName }}（ID {{ account.accountId }}）
-                  </option>
-                </select>
-              </label>
+              <div class="timeline-filters">
+                <label v-if="batchAccounts.length">账号
+                  <select v-model="logAccountId">
+                    <option value="">全部账号</option>
+                    <option v-for="account in batchAccounts" :key="account.accountId" :value="String(account.accountId)">
+                      {{ account.accountName }}（ID {{ account.accountId }}）
+                    </option>
+                  </select>
+                </label>
+                <label>商品 ID
+                  <input v-model.trim="logProductId" type="search" inputmode="numeric" autocomplete="off" placeholder="输入完整商品 ID">
+                </label>
+              </div>
             </div>
             <p v-if="!visibleLogs.length" class="panel-message">当前筛选下没有过程日志。旧批次可能没有保存成功事件。</p>
-            <article v-for="entry in visibleLogs" :key="entry.id" class="log-entry">
-              <div class="log-entry-head">
-                <strong>{{ entry.accountId === 0 ? '批次' : entry.accountName }}<span v-if="entry.productTitle"> · {{ entry.productTitle }}</span></strong>
-                <time>{{ formatDateTime(entry.createdAt) }}</time>
+            <details v-for="entry in visibleLogs" :key="entry.id" class="log-entry">
+              <summary>
+                <span class="log-entry-head">
+                  <strong>{{ entry.accountId === 0 ? '批次' : entry.accountName }}<span v-if="entry.productTitle"> · {{ entry.productTitle }}</span></strong>
+                  <time>{{ formatDateTime(entry.createdAt) }}</time>
+                </span>
+                <span class="log-action">
+                  <i class="log-level" :class="'is-' + logLevel(entry)">{{ logLevelLabel(entry) }}</i>
+                  <b>{{ logActionLabel(entry) }}</b>
+                  <span v-if="entry.productId">商品 ID {{ entry.productId }}</span>
+                </span>
+              </summary>
+              <div class="log-detail">
+                <p class="log-message" :class="'is-' + logLevel(entry)">{{ userMessage(entry.message) }}</p>
+                <details v-if="entry.detail || entry.code || diagnosticMessage(entry.message)">
+                  <summary>查看技术细节 · {{ entry.code }}</summary>
+                  <pre>{{ entry.detail || diagnosticMessage(entry.message) || '没有附加技术信息。' }}</pre>
+                </details>
               </div>
-              <div class="log-action">
-                <i class="log-level" :class="'is-' + logLevel(entry)">{{ logLevelLabel(entry) }}</i>
-                <b>{{ logActionLabel(entry) }}</b>
-                <span>{{ entry.stage }}</span>
-              </div>
-              <p class="log-message" :class="'is-' + logLevel(entry)">{{ userMessage(entry.message) }}</p>
-              <small v-if="entry.productId" class="product-id">商品 ID：{{ entry.productId }}</small>
-              <details v-if="entry.detail || entry.code || diagnosticMessage(entry.message)">
-                <summary>查看技术细节 · {{ entry.code }}</summary>
-                <pre>{{ entry.detail || diagnosticMessage(entry.message) || '没有附加技术信息。' }}</pre>
-              </details>
-            </article>
+            </details>
           </section>
         </div>
         <div v-else class="panel-message">选择左侧批次查看账号状态和过程记录。</div>
@@ -451,7 +799,7 @@ onUnmounted(() => {
 .page-header p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; }
 .filters-card { display: grid; grid-template-columns: repeat(4, minmax(130px, 1fr)) auto; align-items: end; gap: 10px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
 .filters-card label, .timeline-header label { display: flex; flex-direction: column; gap: 5px; color: var(--text-muted); font-size: 11px; }
-.filters-card input, .filters-card select, .timeline-header select { width: 100%; min-width: 0; height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-app); color: var(--text); }
+.filters-card input, .filters-card select, .timeline-header select, .timeline-header input { width: 100%; min-width: 0; height: 32px; padding: 0 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-app); color: var(--text); }
 .filter-actions { display: flex; gap: 7px; }
 .btn { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); color: var(--text); cursor: pointer; }
 .btn.primary { border-color: var(--brand); background: var(--brand); color: #fff; }
@@ -467,7 +815,7 @@ onUnmounted(() => {
 .batch-item-head, .account-row-head, .log-entry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .batch-item-head b, .log-entry-head strong { min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .batch-item-accounts { color: var(--text); font-size: 12px; }
-.batch-item-meta, .batch-id, .account-row small, .log-entry time, .product-id { color: var(--text-muted); font-size: 10px; }
+.batch-item-meta, .batch-id, .account-row small, .log-entry time { color: var(--text-muted); font-size: 10px; }
 .batch-id { overflow-wrap: anywhere; }
 .state-pill, .log-level { display: inline-flex; flex: 0 0 auto; align-items: center; min-height: 19px; padding: 1px 7px; border: 0; border-radius: 10px; font-size: 10px; font-style: normal; font-weight: 500; }
 .state-pill.is-success, .log-level.is-success { background: #e7f6ee; color: #087443; }
@@ -484,15 +832,41 @@ onUnmounted(() => {
 .detail-title h2 { margin: 0; font-size: 16px; }
 .detail-header p { margin: 6px 0; overflow-wrap: anywhere; font: 11px Consolas, monospace; color: var(--text-muted); }
 .detail-header small { color: var(--text-muted); font-size: 10px; }
+.batch-settings { margin-top: 12px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-app); font-size: 12px; }
+.batch-settings > summary { color: var(--text); font-weight: 600; cursor: pointer; }
+.diagnostic-copy-body { display: grid; gap: 8px; margin-top: 10px; }
+.diagnostic-copy-body label, .diagnostic-copy-hint { color: var(--text-muted); font-size: 11px; }
+.diagnostic-copy-hint { margin: 10px 0 0; }
+.diagnostic-copy-body textarea { box-sizing: border-box; width: 100%; min-height: 100px; padding: 9px 10px; resize: vertical; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--bg-panel); color: var(--text); font: 12px/1.5 Consolas, monospace; }
+.diagnostic-copy-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--text-muted); font-size: 11px; }
+.settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 18px; margin: 12px 0 0; }
+.settings-grid .settings-wide { grid-column: 1 / -1; }
+.settings-grid dt { margin-bottom: 4px; color: var(--text-muted); font-size: 11px; }
+.settings-grid dd { margin: 0; overflow-wrap: anywhere; }
+.settings-tags { display: flex; flex-wrap: wrap; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.settings-tags li { padding: 3px 7px; border: 1px solid var(--border); border-radius: 5px; background: var(--bg-panel); }
+.settings-origins, .settings-quotas { margin-top: 5px; color: var(--text-muted); }
+.settings-origins summary, .settings-quotas summary { cursor: pointer; }
+.settings-origins ul, .settings-quotas ul { display: grid; gap: 5px; margin: 6px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
+.settings-quotas li span { margin-left: 8px; }
 .accounts-section, .timeline-section { padding-top: 12px; }
 .accounts-section h3, .timeline-section h3 { margin: 0; font-size: 13px; }
 .account-row { margin-top: 8px; padding: 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-app); }
 .account-row-head { align-items: center; margin-bottom: 4px; font-size: 12px; }
 .account-row small { display: block; }
-.account-error { margin: 6px 0 0; color: #a33125; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-.timeline-header { display: flex; align-items: end; justify-content: space-between; gap: 12px; padding-bottom: 7px; border-bottom: 1px solid var(--border); }
+.account-result, .account-footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; color: var(--text-muted); font-size: 11px; }
+.account-result b { color: var(--text); }
+.account-exception, .account-next { margin: 6px 0 0; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.account-exception span { margin-right: 6px; color: #8a5b00; font-weight: 600; }
+.account-next { color: var(--brand); }
+.account-footer { margin-top: 5px; }
+.account-log-link { padding: 3px 0; border: 0; background: transparent; color: var(--brand); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
+.account-detail { margin-top: 4px; color: var(--text-muted); font-size: 11px; }
+.account-detail summary { cursor: pointer; }
+.timeline-header { display: flex; align-items: end; justify-content: space-between; flex-wrap: wrap; gap: 12px; padding-bottom: 7px; border-bottom: 1px solid var(--border); }
 .timeline-header > div { display: flex; align-items: baseline; gap: 8px; }
-.timeline-header label { width: min(240px, 45%); }
+.timeline-filters { flex: 1 1 320px; justify-content: flex-end; flex-wrap: wrap; }
+.timeline-filters label { flex: 1 1 140px; max-width: 220px; }
 .log-entry { padding: 10px 0; border-bottom: 1px solid var(--border); }
 .log-entry-head strong { color: var(--text); }
 .log-entry time { white-space: nowrap; }
@@ -503,10 +877,10 @@ onUnmounted(() => {
 .log-message.is-info { color: var(--text); }
 .log-message.is-warning { color: #8a5b00; }
 .log-message.is-error { color: #a33125; }
-.product-id { display: block; margin: 3px 0 5px; }
+.log-detail { margin-top: 6px; padding-left: 12px; border-left: 2px solid var(--border); }
 .log-entry details { color: var(--text-muted); font-size: 10px; }
 .log-entry summary { cursor: pointer; }
-.log-entry pre { max-height: 240px; margin: 6px 0 0; padding: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--radius); background: var(--bg-app); font: 10px/1.45 Consolas, monospace; }
+.log-entry pre, .account-detail pre { max-height: 240px; margin: 6px 0 0; padding: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--radius); background: var(--bg-app); font: 10px/1.45 Consolas, monospace; }
 .panel-message, .empty-state { padding: 20px 12px; color: var(--text-muted); text-align: center; font-size: 12px; }
 .empty-state, .error-banner { margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
 .error-banner { color: #a33125; background: #fdecea; font-size: 12px; }
@@ -521,7 +895,7 @@ onUnmounted(() => {
 .logs-page { gap: 14px; }
 .page-header h1 { font-size: 24px; letter-spacing: -.03em; }
 .filters-card { gap: 10px; padding: 14px; }
-.filters-card input, .filters-card select, .timeline-header select { min-height: 32px; border-radius: var(--radius-control); background: var(--bg-panel); }
+.filters-card input, .filters-card select, .timeline-header select, .timeline-header input { min-height: 32px; border-radius: var(--radius-control); background: var(--bg-panel); }
 .btn { min-height: 32px; border-radius: var(--radius-control); }
 .logs-layout { gap: 14px; }
 .panel-title { padding: 14px; font-weight: 600; }

@@ -1,5 +1,7 @@
 import { BrowserWindow, WebContentsView, ipcMain, safeStorage, session, shell } from 'electron'
 import { openManagedBrowser } from './external_browser'
+import { reserveQianchuanAccount, releaseQianchuanAccount } from './qianchuan_account_lock'
+import { QIANCHUAN_LOGIN_URL, QIANCHUAN_SHARED_PROFILE } from './qianchuan_browser_session'
 import type { Cookie, Session } from 'electron'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs'
 import { join, dirname } from 'path'
@@ -26,8 +28,7 @@ import { getClientPaths } from './app-dirs'
 /** 抖音登录态判定用的候选 cookie 名（与 login.ts 同口径，命中任一视为已登录） */
 const LOGIN_COOKIE_CANDIDATES = ['sessionid', 'sessionid_ss', 'sid_tt', 'sid_guard', 'web_session']
 
-/** 千川后台入口（域名覆盖 jinritemai.com + oceanengine.com） */
-const QC_LOGIN_URL = 'https://qianchuan.jinritemai.com/dashboard'
+/** 千川平台域名，用于内置缓存管理。 */
 const QC_DOMAINS = ['jinritemai.com', 'oceanengine.com']
 
 /**
@@ -501,26 +502,18 @@ export function registerAccountLoginIpc(): void {
     return openExternalLogin(url, `account-${params.accountId}`, params.profilePath, params.accountId)
   })
 
-  // 默认在千川专属 profile 打开；账号绑定页可传抖音账号，复用百应所用的账号 profile。
-  ipcMain.handle('qianchuan:openLogin', async (
-    _e,
-    qcId: number,
-    options?: { accountId?: number; profilePath?: string }
-  ) => {
+  ipcMain.handle('qianchuan:openLogin', async (_e, qcId: number) => {
     if (!Number.isSafeInteger(qcId) || qcId < 1) {
-      return { ok: false, external: true, url: QC_LOGIN_URL, error: '请选择有效的千川账户档案后再打开登录页' }
+      return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '请选择有效的千川账户档案后再打开登录页' }
     }
-    if (options?.accountId !== undefined && (!Number.isSafeInteger(options.accountId) || options.accountId < 1)) {
-      return { ok: false, external: true, url: QC_LOGIN_URL, error: '绑定的抖音账号无效，请刷新账号绑定页面后重试' }
+    if (!reserveQianchuanAccount(qcId)) {
+      return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '共享千川浏览器正在执行任务，请稍后打开' }
     }
-    if (options?.profilePath !== undefined && typeof options.profilePath !== 'string') {
-      return { ok: false, external: true, url: QC_LOGIN_URL, error: '账号浏览器资料目录格式无效' }
+    try {
+      return await openExternalLogin(QIANCHUAN_LOGIN_URL, QIANCHUAN_SHARED_PROFILE)
+    } finally {
+      releaseQianchuanAccount(qcId)
     }
-    if (options?.profilePath !== undefined && options.accountId === undefined) {
-      return { ok: false, external: true, url: QC_LOGIN_URL, error: '使用抖音账号浏览器资料时必须同时指定账号 ID' }
-    }
-    const profileKey = options?.accountId === undefined ? `qianchuan-${qcId}` : `account-${options.accountId}`
-    return openExternalLogin(QC_LOGIN_URL, profileKey, options?.profilePath, qcId)
   })
 
   ipcMain.handle('account:closeBrowser', () => closeBrowser())

@@ -1,17 +1,12 @@
 import { ipcMain } from 'electron'
-import { existsSync, mkdirSync } from 'fs'
+import { mkdirSync } from 'fs'
 import { join } from 'path'
 import { getClientPaths } from './app-dirs'
 import { runEngineCommand } from './engine'
-import {
-  closeAutomationLaunchedBrowser,
-  commandManagedBrowser,
-  existingManagedBrowserConnection,
-  validateManagedProfilePath
-} from './external_browser'
+import { prepareSharedQianchuanWorkbench } from './qianchuan_browser_session'
 import { reserveQianchuanAccount, releaseQianchuanAccount } from './qianchuan_account_lock'
 import { runOneUpload } from './qianchuan_upload'
-import { douyinBatchGate, prepareScheduledQianchuanMaterial } from './post_publish_qianchuan_material'
+import { prepareScheduledQianchuanMaterial } from './post_publish_qianchuan_material'
 
 type Json = Record<string, unknown>
 let timer: ReturnType<typeof setInterval> | null = null
@@ -34,53 +29,6 @@ async function command(action: string, args: string[] = []): Promise<Json> {
   return result
 }
 
-interface PlanBrowserLease {
-  profileKey: string
-  profilePath: string
-  port: number
-  dedicated: boolean
-  automationOpened: boolean
-}
-
-async function ensurePlanBrowser(job: Json): Promise<{ lease?: PlanBrowserLease; error?: string }> {
-  const qcId = validId(job['qianchuan_account_id'])
-  const accountId = validId(job['account_id'])
-  const advertiserId = value(job['advertiser_id']).trim()
-  if (!/^\d{8,20}$/.test(advertiserId)) return { error: '计划的千川广告主 ID 无效，请检查账号绑定。' }
-  const profiles = [
-    { profileKey: `qianchuan-${qcId}`, dedicated: true },
-    { profileKey: `account-${accountId}`, dedicated: false }
-  ]
-
-  for (const profile of profiles) {
-    const connection = await existingManagedBrowserConnection(profile.profileKey)
-    if (connection) return { lease: { ...connection, ...profile, automationOpened: false } }
-  }
-
-  const failures: string[] = []
-  for (const profile of profiles) {
-    try {
-      const profilePath = validateManagedProfilePath(profile.profileKey)
-      if (!existsSync(join(profilePath, 'Default'))) continue
-      const opened = await commandManagedBrowser('open', {
-        url: `https://qianchuan.jinritemai.com/home?aavid=${encodeURIComponent(advertiserId)}`
-      }, { profileKey: profile.profileKey })
-      if (opened['ok'] !== true) throw new Error(value(opened['error']) || '浏览器未确认打开')
-      const connection = await existingManagedBrowserConnection(profile.profileKey)
-      if (connection) return { lease: { ...connection, ...profile, automationOpened: true } }
-      throw new Error('浏览器已启动，但未取得本机调试连接')
-    } catch (error) {
-      // 只关闭本客户端这次自动启动的窗口；手动打开的浏览器不会被触碰。
-      try { await closeAutomationLaunchedBrowser({ profileKey: profile.profileKey }) } catch { /* 保留启动错误 */ }
-      failures.push(`${profile.profileKey}: ${error instanceof Error ? error.message : String(error)}`)
-    }
-  }
-  if (failures.length) {
-    return { error: `已有登录资料但无法启动千川计划浏览器；请检查浏览器状态后重试。${failures.join('；')}` }
-  }
-  return { error: '没有可复用的千川或抖音账号登录资料。请先在账号管理打开对应专属浏览器并完成登录；自动流程不会创建空白登录态。' }
-}
-
 async function runOne(jobId: number, expectedDailyBudgetYuan?: number, expectedScheduledAt?: string): Promise<Json> {
   if (running || preparingScheduled) return { ok: false, error: '已有千川计划或定时素材正在处理' }
   running = true
@@ -98,35 +46,30 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
   }
   if (job['schedule_state'] === 'confirm_required') return { ok: false, error: '定时授权已暂停，请重新确认定时' }
   const scheduledAt = job['schedule_state'] === 'scheduled' ? value(job['scheduled_at']) : ''
-  if (scheduledAt) {
-    const preflight = await command('schedule-preflight', ['--id', String(jobId)])
-    const gate = await douyinBatchGate()
-    const reviews = await command('jobs', ['--qianchuan-account-id', value(job['qianchuan_account_id']), '--status', 'needs_review', '--limit', '1'])
-    const uploadReviews = await uploadCommand('review-accounts')
-    const hasReview = (Array.isArray(reviews['rows']) && reviews['rows'].length > 0) ||
-      (Array.isArray(uploadReviews['qianchuanAccountIds']) && uploadReviews['qianchuanAccountIds'].map(Number).includes(Number(job['qianchuan_account_id'])))
-    const reason = !gate.ready ? gate.reason : hasReview ? '同一千川账户存在上传或计划结果待核查，定时提交等待人工核实' :
-      preflight['ready'] !== true ? value(preflight['reason']) : ''
-    if (reason) {
-      await command('defer', ['--id', String(jobId), '--reason', reason])
-      return { ok: false, status: 'waiting', error: reason }
-    }
+  const reviews = await command('jobs', ['--qianchuan-account-id', value(job['qianchuan_account_id']), '--status', 'needs_review', '--limit', '1'])
+  if (Array.isArray(reviews['rows']) && reviews['rows'].length > 0) {
+    const reason = '同一千川账户存在计划提交结果待核查，请先核对远端结果'
+    await command('defer', ['--id', String(jobId), '--reason', reason])
+    return { ok: false, status: 'waiting', error: reason }
+  }
+  const preflight = await command(scheduledAt ? 'schedule-preflight' : 'material-preflight', ['--id', String(jobId)])
+  if (preflight['ready'] !== true) {
+    const reason = value(preflight['reason'])
+    if (reason) await command('defer', ['--id', String(jobId), '--reason', reason])
+    return { ok: false, status: 'waiting', error: reason }
   }
   const qcId = validId(job['qianchuan_account_id'])
   if (!reserveQianchuanAccount(qcId)) return { ok: false, error: '该千川账户正在上传或读取素材' }
   let claimed = false
-  let lease: PlanBrowserLease | undefined
-  let keepAutomationBrowserOpen = false
   try {
-    const prepared = await ensurePlanBrowser(job)
-    if (!prepared.lease) {
-      const reason = prepared.error || '等待千川账号浏览器就绪'
+    const prepared = await prepareSharedQianchuanWorkbench(qcId, value(job['advertiser_id']))
+    if (!prepared.connection) {
+      const reason = prepared.reason || '等待共享千川工作台就绪'
       await command('defer', ['--id', String(jobId), '--reason', reason])
-      return { ok: false, error: reason }
+      return { ok: false, status: 'waiting', error: reason }
     }
-    const activeLease = prepared.lease
-    lease = activeLease
-    await command('claim', [
+    const connection = prepared.connection
+    const claim = await command('claim', [
       '--id', String(jobId),
       ...(scheduledAt ? ['--expected-scheduled-at', scheduledAt] : []),
       ...(expectedDailyBudgetYuan == null ? [] : ['--expected-daily-budget-yuan', String(expectedDailyBudgetYuan)])
@@ -136,31 +79,31 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
     mkdirSync(diagnosticsDir, { recursive: true })
     const outcome = await runEngineCommand('qianchuan_plan_browser.py', [
       '--db', getClientPaths().databasePath, '--job-id', String(jobId),
-      '--profile-path', activeLease.profilePath, '--cdp-port', String(activeLease.port),
-      '--douyin-account-id', activeLease.dedicated ? '0' : String(job['account_id']),
+      '--profile-path', connection.profilePath, '--cdp-port', String(connection.port),
       '--diagnostics-dir', diagnosticsDir
     ])
     const browserResult = object(outcome.result)
-    const status = outcome.ok && ['published', 'needs_review', 'blocked'].includes(value(browserResult['status']))
+    const browserReason = value(browserResult['reason'])
+    let status = outcome.ok && ['published', 'needs_review', 'blocked'].includes(value(browserResult['status']))
       ? value(browserResult['status']) : 'needs_review'
     const submitted = status === 'needs_review' || browserResult['submitAttempted'] === true
+    if (status === 'blocked' && browserResult['submitAttempted'] === false &&
+      object(claim['settings'])['video_source'] !== 'my_video' &&
+      /尚无可选的已上传视频|发布计划按钮不可用/.test(browserReason)) {
+      status = 'waiting_materials'
+    }
     const result = await command('finish', [
       '--id', String(jobId), '--status', status,
       '--submit-attempted', submitted ? '1' : '0',
       '--remote-plan-id', value(browserResult['remotePlanId']),
-      '--reason', value(browserResult['reason']) || outcome.error || '浏览器执行器未返回可信结果，需人工核查',
+      '--reason', browserReason || outcome.error || '浏览器执行器未返回可信结果，需人工核查',
       '--screenshot-path', value(browserResult['screenshotPath']),
       '--selected-material-ids-json', JSON.stringify(Array.isArray(browserResult['selectedMaterialIds'])
         ? browserResult['selectedMaterialIds'] : [])
     ])
-    if (status === 'needs_review' || (status === 'blocked' && /登录|验证|访问权限|广告主/.test(value(browserResult['reason'])))) {
-      // 需要登录/人工核对的页面留给操作员，避免关窗后增加恢复成本。
-      keepAutomationBrowserOpen = true
-    }
     return result
   } catch (error) {
     if (claimed) {
-      keepAutomationBrowserOpen = true
       try {
         await command('finish', ['--id', String(jobId), '--status', 'needs_review',
           '--submit-attempted', '1', '--reason', `计划执行中断，需先在千川核查：${String(error)}`])
@@ -168,10 +111,6 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
     }
     return { ok: false, error: String(error) }
   } finally {
-    if (lease?.automationOpened && !keepAutomationBrowserOpen) {
-      try { await closeAutomationLaunchedBrowser({ profileKey: lease.profileKey }) }
-      catch (error) { console.warn(`[千川计划] 自动启动的浏览器未能关闭：${String(error)}`) }
-    }
     releaseQianchuanAccount(qcId)
   }
 }
@@ -189,24 +128,19 @@ async function runSupplementCore(id: number): Promise<Json> {
     .find((row) => Number(row['id']) === id)
   if (!job || job['status'] !== 'scheduled') return { ok: false, error: '追加任务状态已改变' }
   const qcId = validId(job['qianchuan_account_id'])
-  const accountId = validId(job['account_id'])
   if (!reserveQianchuanAccount(qcId)) return { ok: false, error: '该千川账户正在执行其他任务' }
   let claimed = false
-  let lease: PlanBrowserLease | undefined
-  let keepAutomationBrowserOpen = false
   try {
-    const prepared = await ensurePlanBrowser(job)
-    if (!prepared.lease) return { ok: false, error: prepared.error || '等待千川账号浏览器就绪' }
-    const activeLease = prepared.lease
-    lease = activeLease
+    const prepared = await prepareSharedQianchuanWorkbench(qcId, value(job['advertiser_id']))
+    if (!prepared.connection) return { ok: false, error: prepared.reason || '等待共享千川工作台就绪' }
+    const connection = prepared.connection
     await command('claim-supplement', ['--id', String(id)])
     claimed = true
     const diagnosticsDir = join(getClientPaths().dataDir, 'diagnostics', 'qianchuan-plan')
     mkdirSync(diagnosticsDir, { recursive: true })
     const outcome = await runEngineCommand('qianchuan_plan_supplement_browser.py', [
       '--db', getClientPaths().databasePath, '--supplement-id', String(id),
-      '--profile-path', activeLease.profilePath, '--cdp-port', String(activeLease.port),
-      '--douyin-account-id', activeLease.dedicated ? '0' : String(accountId),
+      '--profile-path', connection.profilePath, '--cdp-port', String(connection.port),
       '--diagnostics-dir', diagnosticsDir
     ])
     const browser = object(outcome.result)
@@ -218,13 +152,9 @@ async function runSupplementCore(id: number): Promise<Json> {
       '--reason', value(browser['reason']) || outcome.error || '追加结果不明确，需核查原计划',
       '--screenshot-path', value(browser['screenshotPath'])
     ])
-    if (status === 'needs_review' || (status === 'blocked' && /登录|验证|访问权限|广告主/.test(value(browser['reason'])))) {
-      keepAutomationBrowserOpen = true
-    }
     return result
   } catch (error) {
     if (claimed) {
-      keepAutomationBrowserOpen = true
       try {
         await command('finish-supplement', ['--id', String(id), '--status', 'needs_review',
           '--submit-attempted', '1', '--reason', `追加执行中断，需核查原计划：${String(error)}`])
@@ -232,10 +162,6 @@ async function runSupplementCore(id: number): Promise<Json> {
     }
     return { ok: false, error: String(error) }
   } finally {
-    if (lease?.automationOpened && !keepAutomationBrowserOpen) {
-      try { await closeAutomationLaunchedBrowser({ profileKey: lease.profileKey }) }
-      catch (error) { console.warn(`[千川计划] 自动补素材后浏览器未能关闭：${String(error)}`) }
-    }
     releaseQianchuanAccount(qcId)
   }
 }
@@ -266,46 +192,58 @@ async function prepareScheduledJob(job: Json): Promise<void> {
     return
   }
   const qcId = validId(job['qianchuan_account_id'])
-  const reviews = await uploadCommand('review-accounts')
-  if ((Array.isArray(reviews['qianchuanAccountIds']) ? reviews['qianchuanAccountIds'] as unknown[] : []).map(Number).includes(qcId)) {
-    await command('defer', ['--id', String(id), '--reason', '该千川账户有上传结果待核查，定时素材准备暂停'])
-    return
-  }
   const uploads = await uploadCommand('jobs', ['--account-id', value(job['account_id']),
     '--qianchuan-account-id', String(qcId), '--product-id', value(job['product_id']),
-    '--due-only', '--limit', '500'])
+    '--due-only', '--limit', '1'])
   const due = Array.isArray(uploads['rows']) ? uploads['rows'] as Json[] : []
-  if (!due.length) return
-  // 仅有已到期上传任务才启动已有登录资料；复用上传器的账号锁和逐件回执。
-  const browser = await ensurePlanBrowser(job)
-  if (!browser.lease) {
-    const reason = browser.error || '等待千川浏览器登录'
-    await command(/登录|验证|权限/.test(reason) ? 'pause-schedule' : 'defer', ['--id', String(id), '--reason', reason])
-    return
+  for (const upload of due) {
+    const fresh = await command('jobs', ['--id', String(id)])
+    const current = (fresh['rows'] as Json[] | undefined)?.[0]
+    if (current?.['schedule_state'] !== 'scheduled' || current['status'] !== 'ready') break
+    const outcome = await runOneUpload(upload['id'])
+    if (outcome['status'] === 'needs_review') continue
+    if (outcome['ok'] === false) {
+      const reason = value(outcome['error']) || '素材上传等待续行'
+      await command('defer', ['--id', String(id), '--reason', reason])
+      break
+    }
   }
-  let keepOpen = false
-  try {
-    for (const upload of due) {
-      // 准备素材期间也允许取消；停止下一件，已提交的上传仍保存回执。
-      const fresh = await command('jobs', ['--id', String(id)])
-      const current = (fresh['rows'] as Json[] | undefined)?.[0]
-      if (current?.['schedule_state'] !== 'scheduled' || current['status'] !== 'ready') break
-      const outcome = await runOneUpload(upload['id'])
-      if (outcome['manualActionRequired'] === true || outcome['status'] === 'needs_review') {
-        keepOpen = true
-        await command('pause-schedule', ['--id', String(id), '--reason', value(outcome['error']) || '素材上传结果待核查'])
-        break
-      }
-      if (outcome['ok'] === false) {
-        keepOpen = /登录|验证|权限/.test(value(outcome['error']))
-        await command(keepOpen ? 'pause-schedule' : 'defer', ['--id', String(id), '--reason', value(outcome['error']) || '素材上传等待续行'])
-        break
-      }
+}
+
+async function runAutomaticReadyPlans(pausedAccounts: Set<number>, attemptedJobs: Set<number>): Promise<void> {
+  // 始终从队首重新找一条本轮未尝试的任务；已完成任务会离开 ready 集合，
+  // 因而不会在分页偏移变化时漏掉 200 条之后的商品，也不会被无登录态任务卡住。
+  while (true) {
+    let next: Json | undefined
+    for (let offset = 0; ; offset += 200) {
+      const jobs = await command('jobs', ['--status', 'ready', '--offset', String(offset)])
+      const page = Array.isArray(jobs['rows']) ? jobs['rows'] as Json[] : []
+      next = page.find((job) => {
+        const id = Number(job['id'])
+        const qcId = Number(job['qianchuan_account_id'])
+        return value(job['creation_source'] ?? 'auto') === 'auto' &&
+          Number.isSafeInteger(id) && !attemptedJobs.has(id) &&
+          Number.isSafeInteger(qcId)
+      })
+      if (next || page.length < 200) break
     }
-  } finally {
-    if (browser.lease.automationOpened && !keepOpen) {
-      await closeAutomationLaunchedBrowser({ profileKey: browser.lease.profileKey })
+    if (!next) break
+    const id = validId(next['id'])
+    const qcId = validId(next['qianchuan_account_id'])
+    attemptedJobs.add(id)
+    if (pausedAccounts.has(qcId)) {
+      const reason = '同一千川广告主有计划提交结果待核查；核实前暂停后续自动发布。'
+      await command('defer', ['--id', String(id), '--reason', reason])
+      continue
     }
+    const result = await runOne(id)
+    if (result['ok'] === false) {
+      console.warn(`[千川计划] 任务 #${id} 暂未执行：${value(result['error'])}`)
+    }
+    const latest = await command('jobs', ['--id', String(id)])
+    const latestJob = (Array.isArray(latest['rows']) ? latest['rows'] as Json[] : [])
+      .find((job) => Number(job['id']) === id)
+    if (latestJob?.['status'] === 'needs_review') pausedAccounts.add(qcId)
   }
 }
 
@@ -325,7 +263,8 @@ async function tick(): Promise<void> {
       if (page.length < 200) break
     }
 
-    // 单独确认的逐商品定时不依赖“后续新商品自动发布”开关，仍遵守抖音阶段闸门。
+    // 单独确认的逐商品定时不依赖“后续新商品自动发布”开关；
+    // 任务本身已绑定 platform_status=published 的发布队列，按商品独立校验。
     const scheduled: Json[] = []
     for (let offset = 0; ; offset += 200) {
       const result = await command('jobs', ['--scheduled-only', '--offset', String(offset)])
@@ -333,22 +272,26 @@ async function tick(): Promise<void> {
       scheduled.push(...page)
       if (page.length < 200) break
     }
-    const gate = scheduled.length ? await douyinBatchGate() : { ready: true, reason: '' }
     for (const job of scheduled) {
       if (running) break
       const id = validId(job['id'])
-      if (pausedAccounts.has(validId(job['qianchuan_account_id'])) || !gate.ready) {
-        await command('defer', ['--id', String(id), '--reason', gate.reason || '同一千川账户有计划提交结果待核查'])
+      if (pausedAccounts.has(validId(job['qianchuan_account_id']))) {
+        await command('defer', ['--id', String(id), '--reason', '同一千川账户有计划提交结果待核查'])
         continue
       }
       try {
-        preparingScheduled = true
-        try { await prepareScheduledJob(job) }
-        finally { preparingScheduled = false }
+        const timeReached = Date.parse(value(job['scheduled_at'])) <= Date.now()
+        const preflight = timeReached ? await command('schedule-preflight', ['--id', String(id)]) : null
+        if (preflight?.['ready'] !== true) {
+          preparingScheduled = true
+          try { await prepareScheduledJob(job) }
+          finally { preparingScheduled = false }
+        }
         if (Date.parse(value(job['scheduled_at'])) <= Date.now()) {
           await runOne(id, Number(job['daily_budget_yuan']), value(job['scheduled_at']))
           const latest = await command('jobs', ['--id', String(id)])
-          if (object((latest['rows'] as Json[] | undefined)?.[0])['status'] === 'needs_review') {
+          const latestJob = object((latest['rows'] as Json[] | undefined)?.[0])
+          if (latestJob['status'] === 'needs_review') {
             pausedAccounts.add(validId(job['qianchuan_account_id']))
           }
         }
@@ -357,39 +300,28 @@ async function tick(): Promise<void> {
       }
     }
 
-    // 始终从队首重新找一条本轮未尝试的任务；已完成任务会离开 ready 集合，
-    // 因而不会在分页偏移变化时漏掉 200 条之后的商品，也不会被无登录态任务卡住。
-    while (true) {
-      let next: Json | undefined
-      for (let offset = 0; ; offset += 200) {
-        const jobs = await command('jobs', ['--status', 'ready', '--offset', String(offset)])
-        const page = Array.isArray(jobs['rows']) ? jobs['rows'] as Json[] : []
-        next = page.find((job) => {
-          const id = Number(job['id'])
-          const qcId = Number(job['qianchuan_account_id'])
-          return value(job['creation_source'] ?? 'auto') === 'auto' &&
-            Number.isSafeInteger(id) && !attemptedJobs.has(id) &&
-            Number.isSafeInteger(qcId)
-        })
-        if (next || page.length < 200) break
+    await runAutomaticReadyPlans(pausedAccounts, attemptedJobs)
+
+    const automaticMaterials = await command('automatic-material-jobs')
+    const jobsToPrepare = Array.isArray(automaticMaterials['rows']) ? automaticMaterials['rows'] as Json[] : []
+    let materialReady = false
+    for (const job of jobsToPrepare) {
+      const qcId = validId(job['qianchuan_account_id'])
+      if (pausedAccounts.has(qcId)) continue
+      try {
+        const outcome = await runOneUpload(job['id'])
+        if (outcome['loginRequired'] === true) break
+        if (outcome['status'] === 'succeeded') {
+          materialReady = true
+          attemptedJobs.delete(Number(job['plan_id']))
+        }
+      } catch (error) {
+        console.warn(`[千川素材] 账号 ${qcId} 等待续行：${String(error)}`)
       }
-      if (!next) break
-      const id = validId(next['id'])
-      const qcId = validId(next['qianchuan_account_id'])
-      attemptedJobs.add(id)
-      if (pausedAccounts.has(qcId)) {
-        const reason = '同一千川广告主有计划提交结果待核查；核实前暂停后续自动发布。'
-        await command('defer', ['--id', String(id), '--reason', reason])
-        continue
-      }
-      const result = await runOne(id)
-      if (result['ok'] === false) {
-        console.warn(`[千川计划] 任务 #${id} 暂未执行：${value(result['error'])}`)
-      }
-      const latest = await command('jobs', ['--id', String(id)])
-      const latestJob = (Array.isArray(latest['rows']) ? latest['rows'] as Json[] : [])
-        .find((job) => Number(job['id']) === id)
-      if (latestJob?.['status'] === 'needs_review') pausedAccounts.add(qcId)
+    }
+    if (materialReady) {
+      await command('sync')
+      await runAutomaticReadyPlans(pausedAccounts, attemptedJobs)
     }
 
     const attemptedSupplements = new Set<number>()

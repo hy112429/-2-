@@ -3,13 +3,14 @@ import { createHash } from 'node:crypto'
 import { createReadStream, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { getClientPaths, getDownloadDir } from './app-dirs'
-import { getCartVideoDownloadStatus, getPromotionVideoQuota, retryCartVideoDownload, waitForCartVideoDownload } from './baiying_batch'
+import { getCartVideoDownloadStatus, getPromotionVideoQuota, scheduleCartVideoTopUp } from './baiying_batch'
 import { runEngineCommand, runScript } from './engine'
 import { queryPlayableVideos, resolveAuthorizedAweme } from './qianchuan_api'
 import {
   enqueuePostPublishAssets,
   getPostPublishEligibleAssets,
   getPostPublishProductProgress,
+  signalQianchuanReplacementCandidates,
   getPostPublishQuotaRemaining,
   getPostPublishUploadTargets
 } from './qianchuan_upload'
@@ -21,9 +22,6 @@ type TriggerSource = 'upload-finish' | 'submit-finish' | 'mark-published' | 'ren
 const activeQueueIds = new Set<number>()
 let reconcileTimer: ReturnType<typeof setInterval> | null = null
 let reconcileRunning = false
-let lastGateLogKey = ''
-let lastGateLogAt = 0
-const GATE_LOG_DEDUPE_MS = 10 * 60_000
 const PRODUCT_ID = /^\d{1,20}$/
 
 function object(value: unknown): Json {
@@ -34,6 +32,19 @@ function safeId(value: unknown, label: string): number {
   const parsed = Number(value)
   if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`${label}无效`)
   return parsed
+}
+
+function batchAccountTarget(batch: Json, account: Json): number {
+  const payload = object(batch['payload'])
+  const contexts = object(payload['accountContexts'])
+  const accountId = String(account['accountId'] ?? '')
+  const context = object(contexts[accountId])
+  const accountSettings = object(context['settings'])
+  const snapshotSettings = object(payload['settingsSnapshot'])
+  const raw = accountSettings['candidateLimit'] ?? snapshotSettings['candidateLimit']
+  const parsed = Number(raw)
+  // 旧批次没有 candidateLimit 时沿用历史默认目标 5；新批次按账号快照目标判断。
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? Math.min(2000, parsed) : 5
 }
 
 function dateStamp(date = new Date()): string {
@@ -74,7 +85,10 @@ export async function douyinBatchGate(): Promise<{ ready: boolean; reason: strin
     if (String(account['state']) !== 'completed') return { ready: false, reason: `账号 ${String(account['accountId'] ?? '')} 尚未完成` }
     const completed = Array.isArray(account['completed']) ? account['completed'].map(object) : []
     const confirmed = completed.filter((item) => item['cartAdded'] === true && item['publishQueueStatus'] === 'published')
-    if (confirmed.length < 5) return { ready: false, reason: `账号 ${String(account['accountId'] ?? '')} 抖音发布确认不足 5/5` }
+    const target = batchAccountTarget(batch, account)
+    if (confirmed.length < target) {
+      return { ready: false, reason: `账号 ${String(account['accountId'] ?? '')} 抖音发布确认不足 ${confirmed.length}/${target}` }
+    }
   }
   return { ready: true, reason: '全账号抖音发布已确认完成' }
 }
@@ -177,14 +191,14 @@ export async function runPostPublishQianchuanMaterialForQueue(
     let pendingCount: number
     try {
       const quota = await getPostPublishQuotaRemaining(accountId, productId)
-      const progress = await getPostPublishProductProgress(accountId, productId)
+      const progress = await getPostPublishProductProgress(accountId, productId, localQianchuanId)
       accountVideoLimit = await getPromotionVideoQuota(accountId)
       const limits = object(quota['limits'])
       targetCount = Math.min(accountVideoLimit, Math.max(1, Number(limits['perProductVideos'] ?? 10)))
       uploadedUniqueCount = Math.max(0, Number(progress['uploadedUniqueCount'] ?? 0))
-      pendingCount = Math.max(0, Number(progress['pendingCount'] ?? 0))
-      remaining = Math.max(0, Math.min(targetCount - uploadedUniqueCount - pendingCount,
-        Math.trunc(Number(quota['remaining'] ?? 0))))
+      pendingCount = Math.max(0, Number(progress['activePendingCount'] ?? 0))
+      // Step17 入队时才按每日额度排期，准备不同的新素材无需等待额度释放。
+      remaining = Math.max(0, targetCount - uploadedUniqueCount - pendingCount)
     } catch (error) {
       const reason = `无法读取 Step17 当日额度：${error instanceof Error ? error.message : String(error)}`
       await saveStatus(id, 'needs_review', reason, { stage: 'quota_preflight' })
@@ -196,12 +210,9 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: true, status: 'completed', reason }
     }
     if (remaining < 1) {
-      const reason = pendingCount > 0
-        ? `千川已确认 ${uploadedUniqueCount}/${targetCount} 个不同素材，另有 ${pendingCount} 条在队列或待核查。`
-        : `千川已确认 ${uploadedUniqueCount}/${targetCount} 个不同素材，当前 Step17 额度不足，等待额度恢复。`
-      const status = pendingCount > 0 ? 'awaiting_upload' : 'needs_fill'
-      await saveStatus(id, status, reason, { stage: 'quota_or_upload_wait', videoCount: uploadedUniqueCount })
-      return { ok: true, status, reason }
+      const reason = `千川已确认 ${uploadedUniqueCount}/${targetCount} 个不同素材，另有 ${pendingCount} 条新素材已排程或正在上传。`
+      await saveStatus(id, 'awaiting_upload', reason, { stage: 'upload_wait', videoCount: uploadedUniqueCount })
+      return { ok: true, status: 'awaiting_upload', reason }
     }
 
     if (!await enabled()) {
@@ -210,28 +221,35 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: true, status: 'disabled', reason }
     }
 
-    // 同商品正在下载时先等其完成，再复核素材，避免发布流程同时重复下载。
-    await waitForCartVideoDownload(accountId, productId)
-    // 加车后可能已从同账号百应下载入库；发布确认后直接复用，避免再取同款视频。
-    const findReusableAssets = async (): Promise<number[]> => {
+    // 下载逐条登记，先复用当前已归属本商品的素材。
+    const previouslyQueuedVideoIds = new Set<string>()
+    const videoIdPattern = new RegExp(`^${productId}_(\\d{8,25})_`)
+    const findReusableAssets = async (paths?: ReadonlySet<string>, limit = remaining): Promise<number[]> => {
       const existing = await getPostPublishEligibleAssets(accountId)
-      const allRows = rows(existing['rows'])
-      const candidates = allRows
-        .filter((row) => row['eligible'] === true && row['sourceType'] === 'web_download' &&
-          Number(row['accountId']) === accountId && String(row['productId'] ?? '') === productId)
+      const productRows = rows(existing['rows']).filter((row) => row['sourceType'] === 'web_download' &&
+        Number(row['accountId']) === accountId && String(row['productId'] ?? '') === productId)
+      const candidates = productRows.filter((row) => row['eligible'] === true &&
+        (!paths || paths.has(resolve(String(row['filePath'] ?? '')).toLowerCase())))
       const seenContent = new Set<string>()
       const anchors: Array<{ id: string; path: string }> = []
-      for (const row of allRows) {
-        if (row['sourceType'] !== 'web_download' || Number(row['accountId']) !== accountId ||
-            String(row['productId'] ?? '') !== productId || !row['jobId']) continue
+      for (const row of productRows) {
+        if (!row['jobId']) continue
+        const videoId = videoIdPattern.exec(String(row['fileName'] ?? ''))?.[1]
+        if (videoId) previouslyQueuedVideoIds.add(videoId)
         const filePath = String(row['filePath'] ?? '')
-        if (filePath) {
+        if (!filePath || !candidates.length) continue
+        try {
           seenContent.add(await fileSha256(filePath))
           anchors.push({ id: `job:${row['jobId']}`, path: filePath })
+        } catch (error) {
+          // 已删除的旧文件仍用来源视频 ID 防重，继续比较剩余可读文件。
+          if (object(error)['code'] !== 'ENOENT') throw error
         }
       }
       const uniqueAssets: Array<{ id: number; path: string }> = []
       for (const row of candidates) {
+        const videoId = videoIdPattern.exec(String(row['fileName'] ?? ''))?.[1]
+        if (videoId && previouslyQueuedVideoIds.has(videoId)) continue
         const filePath = String(row['filePath'] ?? '')
         const fingerprint = filePath ? await fileSha256(filePath) : `asset:${row['assetId']}`
         if (seenContent.has(fingerprint)) continue
@@ -241,7 +259,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
       if (!uniqueAssets.length) return []
       const checked = await runScript('video_visual_dedupe.py', {
         internal: true,
-        stdinJson: { anchors, candidates: uniqueAssets, limit: remaining },
+        stdinJson: { anchors, candidates: uniqueAssets, limit },
         onEvent: () => undefined
       }).promise
       if (!checked.ok || !checked.result) throw new Error(checked.error ?? '视频画面去重未完成')
@@ -267,7 +285,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
       await saveStatus(id, 'needs_review', reason, { stage: 'existing_asset_check' })
       return { ok: false, status: 'needs_review', error: reason }
     }
-    // 加车阶段可能因百应页面短暂未就绪而未取到视频；发布已确认后再按原账号补试。
+    // 发布确认后用可用的百应会话补采，旧的耗尽记录可由手动重试重新核查。
     let baiyingRecoveryError = ''
     if (reusableAssets.length < remaining) {
       try {
@@ -275,10 +293,10 @@ export async function runPostPublishQianchuanMaterialForQueue(
         const retryAt = String(downloadState?.['nextRetryAt'] ?? '')
         if (retryAt && retryAt > new Date().toLocaleString('sv-SE').replace(' ', 'T')) {
           baiyingRecoveryError = `百应下载等待自动重试：${retryAt}`
-        } else if (downloadState?.['status'] !== 'exhausted') {
-          await retryCartVideoDownload(accountId, productId, remaining - reusableAssets.length)
+        } else if (trigger === 'manual_retry' || downloadState?.['status'] !== 'exhausted') {
+          await scheduleCartVideoTopUp(accountId, productId, downloadState, accountVideoLimit,
+            remaining - reusableAssets.length)
         }
-        reusableAssets = await findReusableAssets()
       } catch (error) {
         baiyingRecoveryError = error instanceof Error ? error.message : String(error)
         console.warn(`[发布后素材] 百应补下载失败：账号 ${accountId}，商品 ${productId}，${baiyingRecoveryError}`)
@@ -306,9 +324,10 @@ export async function runPostPublishQianchuanMaterialForQueue(
     const downloadState = await getCartVideoDownloadStatus(accountId, productId)
     if (downloadState) {
       const status = downloadState['status'] === 'exhausted' ? 'candidate_exhausted' : 'needs_fill'
+      const detail = [String(downloadState['error'] ?? ''), baiyingRecoveryError].filter(Boolean)
       const reason = status === 'candidate_exhausted'
-        ? `百应同款作品候选已耗尽；千川不同素材 ${uploadedUniqueCount}/${targetCount}，另有 ${pendingCount} 条上传待处理或待核查。未使用其他账号或重复素材补数。`
-        : `百应同账号视频尚未补齐；千川不同素材 ${uploadedUniqueCount}/${targetCount}。${baiyingRecoveryError}`
+        ? `已检查的百应采集会话暂无更多可用同款视频；千川不同素材 ${uploadedUniqueCount}/${targetCount}，另有 ${pendingCount} 条新素材正在处理。`
+        : `百应同款视频尚未补齐，本地累计 ${Number(downloadState['uniqueCount'] ?? 0)} 条不同视频；千川不同素材 ${uploadedUniqueCount}/${targetCount}。${[...new Set(detail)].join('；')}`
       await saveStatus(id, status, reason, { stage: 'baiying_fill_wait', videoCount: uploadedUniqueCount })
       return { ok: true, status, reason }
     }
@@ -318,7 +337,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
       resolvedAweme = await resolveAuthorizedAweme(advertiserId, String(binding['douyin_id'] ?? ''))
     } catch (error) {
       const reason = `千川授权预检未通过：${error instanceof Error ? error.message : String(error)}` +
-        (baiyingRecoveryError ? `；百应同账号补下载失败：${baiyingRecoveryError}` : '')
+        (baiyingRecoveryError ? `；百应同款素材补采失败：${baiyingRecoveryError}` : '')
       await saveStatus(id, 'blocked_auth', reason, { stage: 'authorization_preflight' })
       return { ok: false, status: 'blocked_auth', error: reason }
     }
@@ -330,7 +349,8 @@ export async function runPostPublishQianchuanMaterialForQueue(
         productId,
         awemeId: resolvedAweme.awemeId,
         maxVideos: remaining,
-        maxPages: 100
+        maxPages: 100,
+        excludedVideoIds: previouslyQueuedVideoIds
       })
     } catch (error) {
       const reason = `千川视频查询失败：${error instanceof Error ? error.message : String(error)}`
@@ -369,43 +389,60 @@ export async function runPostPublishQianchuanMaterialForQueue(
     await saveStatus(id, 'running', `开始下载 ${tasks.length} 条；重试上限为每条 2 次（最多 3 次尝试）。`, {
       stage: 'download_started', videoCount: videos.length
     })
+    const taskPaths = new Map(tasks.map((task) => [task.id, resolve(task.dest).toLowerCase()]))
+    const earlyJobs: Json[] = []
+    let enqueueTail = Promise.resolve()
     const downloadHandle = runScript('download_queue.py', {
       internal: true,
       args: ['--db', getClientPaths().databasePath, '--workers', '1', '--max-retries', '2', '--min-delay', '0', '--max-delay', '0'],
       stdinJson: tasks,
-      onEvent: () => undefined
+      onEvent: (event) => {
+        const data = object(event)
+        const path = taskPaths.get(String(data['tid'] ?? ''))
+        if (data['type'] !== 'task' || data['status'] !== 'success' || !path) return
+        enqueueTail = enqueueTail.then(async () => {
+          if (!await enabled()) return
+          if (earlyJobs.length >= remaining) return
+          const assets = await findReusableAssets(new Set([path]), 1)
+          if (!assets.length) return
+          const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId, assets)
+          earlyJobs.push(...rows(enqueued['jobs']))
+        }).catch((error) => {
+          // 事件入队失效时，下载结束后仍会对已登记素材做一次完整资格复核。
+          console.warn(`[发布后素材] 队列 #${id} 单条下载入队暂缓：${String(error)}`)
+        })
+      }
     })
     const downloadOutcome = await downloadHandle.promise
+    await enqueueTail
     const result = object(downloadOutcome.result)
     const stats = object(result['data'] ?? result)
     const failedCount = Math.max(0, Number(stats['failed'] ?? (downloadOutcome.ok ? 0 : tasks.length)))
-    const expectedPaths = new Set(tasks.map((task) => resolve(task.dest).toLowerCase()))
+    const expectedPaths = new Set(taskPaths.values())
 
     if (!await enabled()) {
-      const reason = '下载已结束，但全局开关在过程中关闭；没有将素材加入 Step17。'
+      const reason = earlyJobs.length
+        ? `下载期间全局开关已关闭，保留已入队的 ${earlyJobs.length} 条，剩余素材暂不入队。`
+        : '下载已结束，但全局开关在过程中关闭；没有将素材加入 Step17。'
       await saveStatus(id, 'disabled', reason, { stage: 'feature_disabled_after_download', videoCount: videos.length })
       return { ok: true, status: 'disabled', reason }
     }
 
-    let eligibleResult: Json
-    try {
-      eligibleResult = await getPostPublishEligibleAssets(accountId)
-    } catch (error) {
-      const reason = `下载完成后无法复核 Step17 eligible：${error instanceof Error ? error.message : String(error)}`
-      await saveStatus(id, 'needs_review', reason, { stage: 'eligible_read', videoCount: videos.length })
-      return { ok: false, status: 'needs_review', error: reason }
+    let assetIds: number[] = []
+    if (earlyJobs.length < remaining) {
+      try {
+        assetIds = await findReusableAssets(expectedPaths, remaining - earlyJobs.length)
+      } catch (error) {
+        const reason = `下载完成后无法复核 Step17 资格：${error instanceof Error ? error.message : String(error)}`
+        await saveStatus(id, 'needs_review', reason, { stage: 'eligible_read', videoCount: videos.length })
+        return { ok: false, status: 'needs_review', error: reason }
+      }
     }
-    const eligibleRows = rows(eligibleResult['rows']).filter((row) =>
-      row['eligible'] === true && row['sourceType'] === 'web_download' &&
-      Number(row['accountId']) === accountId && String(row['productId'] ?? '') === productId &&
-      expectedPaths.has(resolve(String(row['filePath'] ?? '')).toLowerCase())
-    )
-    const assetIds = [...new Set(eligibleRows.map((row) => safeId(row['assetId'], '素材 ID')))]
-    if (!assetIds.length) {
+    if (!assetIds.length && !earlyJobs.length) {
       const failed = !downloadOutcome.ok || failedCount > 0
       const reason = failed
         ? `下载器在每条最多 3 次尝试后未产生可入队素材；下载器错误：${downloadOutcome.error ?? '下载失败'}`
-        : '文件可能已下载，但素材库未能登记为符合 Step17 资格的 web_download；未入队。'
+        : '已下载文件未通过素材归属、来源或去重复核，未加入 Step17。'
       await saveStatus(id, failed ? 'failed_download' : 'needs_review', reason, {
         stage: failed ? 'download_failed' : 'asset_registration_check', videoCount: videos.length
       })
@@ -418,9 +455,12 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: true, status: 'disabled', reason }
     }
 
-    const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId, assetIds)
-    const jobs = rows(enqueued['jobs'])
-    const accepted = Math.max(0, Number(enqueued['acceptedCount'] ?? jobs.length))
+    const enqueued: Json = assetIds.length
+      ? await enqueuePostPublishAssets(accountId, productId, localQianchuanId, assetIds)
+      : { jobs: [] }
+    const jobs = [...earlyJobs, ...rows(enqueued['jobs'])]
+    const accepted = earlyJobs.length + Math.max(0, Number(enqueued['acceptedCount'] ?? rows(enqueued['jobs']).length))
+    const acceptedAssetIds = jobs.map((job) => Number(job['assetId'])).filter((value) => Number.isSafeInteger(value) && value > 0)
     const uploadJobIds = jobs.map((job) => Number(job['id'])).filter((value) => Number.isSafeInteger(value) && value > 0)
     if (accepted < 1) {
       const rejected = rows(enqueued['rejected'])
@@ -428,14 +468,14 @@ export async function runPostPublishQianchuanMaterialForQueue(
       await saveStatus(id, 'needs_review', reason, { stage: 'step17_enqueue', videoCount: videos.length, assetIds })
       return { ok: false, status: 'needs_review', error: reason }
     }
-    const partial = failedCount > 0 || accepted < assetIds.length
-    const reason = partial
-      ? `已将 ${accepted} 条合格素材加入 Step17；${failedCount} 条视频下载失败或 ${Math.max(0, assetIds.length - accepted)} 条未能入队。Step17 后续按原配额与登录态处理。`
-      : `已将 ${accepted} 条素材加入 Step17；实际上传、登录校验与远端 ID 回读仍由 Step17 原流程处理。`
+    const missed = Math.max(0, assetIds.length - (accepted - earlyJobs.length))
+    const reason = failedCount > 0 || missed > 0
+      ? `已将 ${accepted} 条合格素材加入 Step17；${failedCount} 条下载失败，${missed} 条未能入队。`
+      : `已将 ${accepted} 条素材加入 Step17；上传及远端 ID 回读继续由 Step17 处理。`
     await saveStatus(id, 'awaiting_upload', reason, {
-      stage: 'step17_enqueue', videoCount: videos.length, assetIds, uploadJobIds
+      stage: 'step17_enqueue', videoCount: videos.length, assetIds: acceptedAssetIds, uploadJobIds
     })
-    return { ok: true, status: 'awaiting_upload', acceptedCount: accepted, assetIds, uploadJobIds, reason }
+    return { ok: true, status: 'awaiting_upload', acceptedCount: accepted, assetIds: acceptedAssetIds, uploadJobIds, reason }
   } catch (error) {
     const reason = `发布后千川素材编排异常：${error instanceof Error ? error.message : String(error)}`
     try {
@@ -451,10 +491,13 @@ export async function runPostPublishQianchuanMaterialForQueue(
   }
 }
 
-/** 定时仅复用现有准备流程；不打开全局开关，不自动重试登录或未知提交结果。 */
+/** 定时仅复用现有准备流程；不打开全局开关，不自动重试登录或未知提交结果。
+ *
+ * 千川待办按发布队列逐商品校验。这里不再等待“最近选品批次”的全局终态，
+ * 因为待办入口已经只接受 platform_status=published 的队列；未发布、待核查
+ * 或失败的商品仍会在引擎的逐商品校验处被拒绝。
+ */
 export async function prepareScheduledQianchuanMaterial(queueId: number): Promise<Json> {
-  const gate = await douyinBatchGate()
-  if (!gate.ready) return { ok: true, waiting: true, reason: gate.reason }
   if (!await enabled()) return { ok: true, waiting: true, reason: '自动素材准备已关闭；开启后继续定时素材准备' }
   const current = object((await stateCommand('get', '--publish-queue-id', String(queueId)))['run'])
   const status = String(current['status'] ?? '')
@@ -483,7 +526,7 @@ export function firePostPublishQianchuanMaterial(queueId: number, trigger: Trigg
   })
 }
 
-/** 抖音确认后只登记千川待办；实际素材下载/上传由全账号阶段闸门统一启动。 */
+/** 抖音确认后只登记千川待办；后台按已确认发布的商品逐条启动。 */
 export function queuePostPublishQianchuanMaterial(queueId: number, trigger: TriggerSource): void {
   setImmediate(() => {
     void runEngineCommand('post_publish_material.py', [
@@ -491,7 +534,7 @@ export function queuePostPublishQianchuanMaterial(queueId: number, trigger: Trig
       '--publish-queue-id', String(safeId(queueId, '发布队列 ID')), '--trigger', trigger
     ]).then((outcome) => {
       if (!outcome.ok) throw new Error(outcome.error ?? '千川待办登记失败')
-      console.info(`[发布后千川素材] 队列 #${queueId} 已登记待办，等待全账号抖音发布完成`)
+      console.info(`[发布后千川素材] 队列 #${queueId} 已登记待办，等待该商品的已发布条件与素材流程`)
     }).catch((error) => {
       console.error(`[发布后千川素材] 队列 #${queueId} 待办登记失败：${String(error)}`)
     })
@@ -502,19 +545,8 @@ async function reconcileTick(): Promise<void> {
   if (reconcileRunning) return
   reconcileRunning = true
   try {
-    const gate = await douyinBatchGate()
-    if (!gate.ready) {
-      const gateKey = gate.reason.trim() || '全账号抖音选品/发布批次尚未完成'
-      const now = Date.now()
-      if (gateKey !== lastGateLogKey || now - lastGateLogAt >= GATE_LOG_DEDUPE_MS) {
-        console.info(`[发布后素材] 千川全局闸门未通过：${gateKey}`)
-        lastGateLogKey = gateKey
-        lastGateLogAt = now
-      }
-      return
-    }
-    lastGateLogKey = ''
-    lastGateLogAt = 0
+    if (!await enabled()) return
+    await signalQianchuanReplacementCandidates()
     const due = await stateCommand('due', '--limit', '30')
     for (const row of rows(due['rows'])) {
       const queueId = Number(row['publishQueueId'])

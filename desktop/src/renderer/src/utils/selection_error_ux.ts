@@ -73,23 +73,19 @@ function classify(input: unknown, raw: string, explicitClassification: string): 
   if (/BAIYING_NETWORK_ERROR/i.test(explicitClassification)) return 'BAIYING_NETWORK_ERROR'
   if (/BAIYING_11001_UNCONFIRMED/i.test(explicitClassification)) return 'BAIYING_11001_UNCONFIRMED'
   if (/BAIYING_RATE_LIMIT/i.test(explicitClassification)) return 'BAIYING_RATE_LIMIT'
+  const hasRateLimitEvidence =
+    /BAIYING_RATE_LIMIT|RATE[_ -]?LIMIT|TOO MANY REQUESTS|TOO MANY SELECTIONS|REQUEST TOO FREQUENT|FREQUENCY CONTROL|WAIT FOR (?:THE )?COOLDOWN/i.test(combined) ||
+    /百应.{0,12}(限流|冷却|频控|选品太多|请求过多|请求太多|请求频繁|访问频繁|操作频繁)|(?:限流|冷却|频控|请求频繁|访问频繁|操作频繁).{0,12}百应|(?:选品(?:太多|过多)|(?:接口请求|请求|访问|操作)(?:过多|太多|频繁|太频繁|过于频繁))/i.test(combined)
   if (/\b11001\b/.test(combined)) {
-    // 业务码 11001 单独不能说明是网络错误还是频控；只按百应原始响应提示分类。
+    // 业务码 11001 单独不代表频控，错误正文或诊断必须提供明确证据。
+    if (hasRateLimitEvidence || /冷却|限流|频控/.test(combined)) return 'BAIYING_RATE_LIMIT'
     const platformMessage = combined.match(/(?:百应响应说明|BUSINESSMESSAGE)\s*[:：=]\s*([^；;\n]{0,160})/i)?.[1] ?? ''
-    if (/限流|频控|选品(?:太多|过多)|(?:请求|访问|操作)(?:过多|太多|频繁|太频繁|过于频繁)|RATE[_ -]?LIMIT|TOO MANY REQUESTS|FREQUENCY CONTROL/i.test(platformMessage)) {
-      return 'BAIYING_RATE_LIMIT'
-    }
     if (/网络(?:不稳定|错误|异常|故障|超时)|网络连接(?:失败|异常)/i.test(platformMessage)) {
       return 'BAIYING_NETWORK_ERROR'
     }
     return 'BAIYING_11001_UNCONFIRMED'
   }
-  if (
-    /BAIYING_RATE_LIMIT|RATE[_ -]?LIMIT|TOO MANY REQUESTS|TOO MANY SELECTIONS|REQUEST TOO FREQUENT|FREQUENCY CONTROL/i.test(combined) ||
-    /百应.{0,12}(限流|冷却|频控|选品太多|请求过多|请求太多|请求频繁|访问频繁|操作频繁)|(?:限流|冷却|频控|请求频繁|访问频繁|操作频繁).{0,12}百应|(?:选品太多|选品过多|请求过多|请求太多|接口请求过多|请求频繁|访问频繁|操作频繁|操作过于频繁)/i.test(combined)
-  ) {
-    return 'BAIYING_RATE_LIMIT'
-  }
+  if (hasRateLimitEvidence) return 'BAIYING_RATE_LIMIT'
   if (/SEARCHBOX_ZERO_EXHAUSTED/.test(combined)) return 'SEARCHBOX_ZERO_EXHAUSTED'
   if (/SEARCHBOX_CONTROL_EXHAUSTED/.test(combined)) return 'SEARCHBOX_CONTROL_EXHAUSTED'
   if (/PRODUCT_ID_MISMATCH|商品 ID.{0,12}(?:不一致|无法确认)|身份无法唯一确认|多个包含该商品/.test(combined)) {
@@ -191,7 +187,9 @@ export function toUserSelectionError(input: unknown): UserSelectionError {
     const pausedByUser = /手动暂停|等待点击.{0,8}继续选品/.test(extracted.message)
     const nextStep = pausedByUser
       ? '已手动暂停，等待点击“继续选品”。'
-      : `客户端约 ${seconds} 秒后自动续选。`
+      : seconds === 0
+        ? '冷却已结束，可以继续选品。'
+        : `客户端约 ${seconds} 秒后自动续选。`
     return {
       userMessage: networkError
         ? `百应返回 11001，平台提示网络错误；${nextStep}`

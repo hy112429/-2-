@@ -33,9 +33,9 @@ const {
   scheduleAutoResumeSelection,
   evaluateSelectionCooldownResume,
   compareRecoverySettings,
-  decideRecoverySettingsChange,
   getSelectionRecoveryMode,
   filterPendingRecoveryAccounts,
+  applyVisibleCategorySelection,
   buildSelectionCategoryPlan,
   resolveRecoveryCategorySelection
 } = moduleValue.exports
@@ -260,19 +260,30 @@ test('冷却恢复已启动时防重复，账号检查点失效时明确判过�
   assert.match(settingsViewSource, /renderer_auto_resume_retry_scheduled/)
 })
 
-test('自动恢复遇设置变化时按当前保存设置直续，手动恢复仍走确认流程', () => {
-  assert.equal(
-    decideRecoverySettingsChange(true, true),
-    'auto_continue_current_saved_settings'
-  )
-  assert.equal(decideRecoverySettingsChange(false, true), 'manual_confirmation')
-  assert.equal(decideRecoverySettingsChange(true, false), 'unchanged')
+test('新建和恢复选品直接执行，登录校验与已保存的设置仍生效', () => {
+  const start = settingsViewSource.indexOf('async function runSelectionBatch():')
+  const end = settingsViewSource.indexOf('let selectionStartUserInitiated', start)
+  assert.ok(start >= 0 && end > start)
+  const batchSource = settingsViewSource.slice(start, end)
+  assert.match(batchSource, /if \(isAutomaticRecovery\) \{[\s\S]{0,240}await loadGlobal\(\)/)
+  assert.match(batchSource, /if \(refreshableUpdate\?\.settingsChanged\) \{[\s\S]*?'batch', 'refresh-candidates'/)
+  assert.match(batchSource, /'batch', 'create'/)
+  assert.match(batchSource, /await collectAccountSwitchFailures\(/)
+  assert.doesNotMatch(batchSource, /window\.confirm|stage:\s*'已取消启动'|等待确认恢复设置/)
+  assert.match(settingsViewSource, /async function abandonStaleBatch\b[\s\S]*?window\.confirm\(/)
+})
 
-  assert.match(settingsViewSource, /if \(isAutomaticRecovery\) \{[\s\S]{0,240}await loadGlobal\(\)/)
-  assert.match(settingsViewSource, /traceSelectionCooldown\('settings_changed_auto_continue'/)
-  assert.match(settingsViewSource, /if \(isAutomaticRecovery\) \{\s*scopeConfirmationToResume = \{\s*fingerprint: recoveryScopeFingerprint/)
-  assert.match(settingsViewSource, /if \(!confirmSelectionScope\(recoveryScopeFingerprint/)
-  assert.doesNotMatch(settingsViewSource, /stage:\s*'等待确认恢复设置'/)
+test('排除类目切换父类目后，全选、反选、清空保留其他分支的勾选', () => {
+  const firstBranch = ['child-a1', 'child-a2']
+  const secondBranch = ['child-b1', 'child-b2']
+  const saved = ['child-b1']
+  const all = applyVisibleCategorySelection(saved, firstBranch, 'all')
+  assert.deepEqual(all, ['child-b1', 'child-a1', 'child-a2'])
+  const inverted = applyVisibleCategorySelection(all, secondBranch, 'invert')
+  assert.deepEqual(inverted, ['child-a1', 'child-a2', 'child-b2'])
+  assert.deepEqual(applyVisibleCategorySelection(inverted, firstBranch, 'clear'), ['child-b2'])
+  assert.deepEqual(applyVisibleCategorySelection(inverted, [], 'clear'), inverted)
+  assert.deepEqual(saved, ['child-b1'])
 })
 
 test('恢复上下文差异忽略 Windows 路径大小写和分隔符漂移', () => {

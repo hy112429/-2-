@@ -15,6 +15,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from selection_registry_local import historical_cart_has_local_lock, settle_historical_cart
+
 try:
     from .client_paths import DEFAULT_DB_PATH
 except ImportError:
@@ -406,7 +408,17 @@ def _pool_excluded_branches(settings: Dict[str, Any]) -> tuple[set[str], set[tup
     return blocked_roots, blocked_seconds
 
 
-def save_candidate_pool(connection: sqlite3.Connection, batch_id: str, value: Any) -> Dict[str, Any]:
+def _from_other_history_pool(row: Any, source_batch_id: str) -> bool:
+    if not isinstance(row, dict):
+        return False
+    origin = str(row.get("reusedFromBatchId") or "").strip()
+    return bool(origin and origin != source_batch_id)
+
+
+def save_candidate_pool(
+    connection: sqlite3.Connection, batch_id: str, value: Any, *,
+    history_scope: Optional[tuple[str, str]] = None,
+) -> Dict[str, Any]:
     """按商品 ID 增量保存本批只读候选；不保存账号凭证、原始响应或加车状态。"""
     if not isinstance(value, dict):
         raise ValueError("候选池检查点格式无效")
@@ -415,6 +427,8 @@ def save_candidate_pool(connection: sqlite3.Connection, batch_id: str, value: An
     ).fetchone()
     if not row or row["state"] not in {"in_progress", "needs_retry"}:
         raise ValueError("候选池所属批次不存在或已经结束")
+    if history_scope is not None and row["payload_json"] != history_scope[1]:
+        raise ValueError("候选池检查点已变化，请重新恢复原批次")
     payload = decode_json(row["payload_json"], {})
     if not isinstance(payload, dict):
         raise ValueError("选品批次快照无效")
@@ -446,6 +460,17 @@ def save_candidate_pool(connection: sqlite3.Connection, batch_id: str, value: An
     if previous.get("filterFingerprint") != fingerprint:
         previous = {}
     existing_rows = previous.get("rows") if isinstance(previous.get("rows"), list) else []
+    pending_rows = previous.get("revalidationRows") if isinstance(previous.get("revalidationRows"), list) else []
+    if history_scope is not None:
+        source_batch_id, _ = history_scope
+        payload["candidatePoolReuseBatchId"] = source_batch_id
+        payload.pop("candidatePoolReuseHints", None)
+        existing_rows = [item for item in existing_rows if not _from_other_history_pool(item, source_batch_id)]
+        pending_rows = [
+            item for item in pending_rows
+            if isinstance(item, dict) and not item.get("reusedFromBatchId")
+        ]
+    manual_source_id = str(payload.get("candidatePoolReuseBatchId") or "").strip()
     incoming_rows = value.get("rows")
     if not isinstance(incoming_rows, list):
         raise ValueError("候选池商品列表格式无效")
@@ -453,7 +478,6 @@ def save_candidate_pool(connection: sqlite3.Connection, batch_id: str, value: An
     if not isinstance(revalidate_ids, list) or any(not isinstance(item, str) or not item.isdigit() for item in revalidate_ids):
         raise ValueError("待重核商品 ID 格式无效")
     revalidate = set(revalidate_ids)
-    pending_rows = previous.get("revalidationRows") if isinstance(previous.get("revalidationRows"), list) else []
     pending_by_id = {
         str(item.get("productId")): item for item in pending_rows
         if isinstance(item, dict) and str(item.get("productId") or "").isdigit()
@@ -538,9 +562,14 @@ def save_candidate_pool(connection: sqlite3.Connection, batch_id: str, value: An
                 origin_payload = decode_json(origin_row["payload_json"], {}) if origin_row else {}
                 origin_pool = origin_payload.get("candidatePool") if isinstance(origin_payload, dict) else None
                 origin_rows = origin_pool.get("rows") if isinstance(origin_pool, dict) and origin_pool.get("status") in {"ready", "collecting"} else None
+                origin_rows = origin_rows if isinstance(origin_rows, list) else []
+                if origin_batch_id == manual_source_id and isinstance(origin_pool, dict):
+                    archived_rows = origin_pool.get("revalidationRows")
+                    if isinstance(archived_rows, list):
+                        origin_rows = [*archived_rows, *origin_rows]
                 origin_rows_by_batch[origin_batch_id] = {
                     str(item.get("productId")): item for item in origin_rows if isinstance(item, dict)
-                } if isinstance(origin_rows, list) else {}
+                }
             origin_candidate = origin_rows_by_batch[origin_batch_id].get(product_id)
             if not origin_candidate or origin_candidate.get("collectedByAccountId") != safe["collectedByAccountId"] or (
                 str(origin_candidate.get("capturedAt") or "") != safe["capturedAt"]
@@ -695,11 +724,16 @@ def save_candidate_pool(connection: sqlite3.Connection, batch_id: str, value: An
         "capturedAt": str(value.get("capturedAt") or now_text())[:40],
     }
     payload["candidatePool"] = pool
+    update_sql = ("UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=? "
+                  "AND state IN ('in_progress','needs_retry')")
+    update_values = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id)
+    if history_scope is not None:
+        update_sql += " AND payload_json=?"
+        update_values += (history_scope[1],)
     with connection:
-        connection.execute(
-            "UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=? AND state IN ('in_progress','needs_retry')",
-            (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id),
-        )
+        updated = connection.execute(update_sql, update_values)
+        if history_scope is not None and updated.rowcount != 1:
+            raise ValueError("候选池检查点已变化，请重新恢复原批次")
     return {"status": pool["status"], "count": len(by_product), "target": target}
 
 
@@ -851,10 +885,100 @@ def saved_candidate_pool_settings(connection: sqlite3.Connection, batch_id: str)
     }
 
 
+def _reuse_manual_candidate_pool(
+    connection: sqlite3.Connection, batch_id: str, current: Dict[str, Any], previous_json: str,
+    selected_pool: Dict[str, Any], source_batch_id: str, fingerprint: str,
+) -> Dict[str, Any]:
+    settings = current["settingsSnapshot"]
+    mode = settings.get("candidatePoolMode", "total")
+    target = settings.get("candidatePoolTarget")
+    if selected_pool.get("filterFingerprint") != fingerprint or selected_pool.get("mode", "total") != mode:
+        return {"count": 0, "reason": "selected_pool_settings_changed"}
+    if not isinstance(target, int) or not 1 <= target <= 2000:
+        raise ValueError("批次缺少有效的候选池目标数")
+    existing = current.get("candidatePool")
+    existing = existing if isinstance(existing, dict) else {}
+    if existing and existing.get("filterFingerprint") != fingerprint:
+        raise ValueError("现有候选池设置已变化，请沿用原批次快照恢复")
+    saved_rows = existing.get("rows") or []
+    retained = [
+        row for row in saved_rows
+        if isinstance(row, dict) and not _from_other_history_pool(row, source_batch_id)
+    ]
+    known_ids = {str(row.get("productId") or "") for row in retained}
+    excluded_ids = set(existing.get("excludedProductIds") or []) | set(selected_pool.get("excludedProductIds") or [])
+    quota_rules = settings.get("candidatePoolQuotas", []) if mode == "quota" else []
+    quota_transfers = existing.get("quotaTransfers") or []
+    remaining_by_rule = {rule["id"]: rule["target"] for rule in quota_rules}
+    for transfer in quota_transfers:
+        remaining_by_rule[transfer["fromRuleId"]] -= transfer["count"]
+        remaining_by_rule[transfer["toRuleId"]] += transfer["count"]
+    for row in retained:
+        if mode == "quota":
+            remaining_by_rule[row["quotaRuleId"]] -= 1
+
+    current_time = datetime.now(timezone.utc)
+    incoming: list[Dict[str, Any]] = []
+    for candidate in [*selected_pool["rows"], *(selected_pool.get("revalidationRows") or [])]:
+        if len(known_ids) >= target:
+            break
+        if not isinstance(candidate, dict):
+            continue
+        product_id = str(candidate.get("productId") or "").strip()
+        commodity_id = str(candidate.get("commodityId") or "").strip()
+        captured = _candidate_captured_at(candidate.get("capturedAt"))
+        if (product_id in known_ids or product_id in excluded_ids or
+                not re.fullmatch(r"\d{8,20}", product_id) or not re.fullmatch(r"\d{8,20}", commodity_id) or
+                not str(candidate.get("title") or "").strip() or
+                captured is None or captured > current_time or
+                candidate.get("analysisRejected") is True or candidate.get("titleFilterExcluded") is True):
+            continue
+        source_path = candidate.get("sourceCategoryIds")
+        if (not isinstance(source_path, list) or not 1 <= len(source_path) <= 3 or
+                any(_pool_category_id(part) in {"", "0"} for part in source_path) or
+                candidate.get("categoryStatus") not in {"source_level", "known"}):
+            continue
+        if mode == "quota":
+            rule_id = candidate.get("quotaRuleId")
+            if remaining_by_rule.get(rule_id, 0) <= 0:
+                continue
+            remaining_by_rule[rule_id] -= 1
+        incoming.append({**candidate, "reusedFromBatchId": source_batch_id})
+        known_ids.add(product_id)
+
+    discarded_rows = len(saved_rows) - len(retained)
+    removed_pending = sum(
+        bool(row.get("reusedFromBatchId"))
+        for row in existing.get("revalidationRows") or [] if isinstance(row, dict)
+    )
+    removed_hints = len(current.get("candidatePoolReuseHints") or [])
+    result = {
+        "count": len(retained),
+        "status": existing.get("status", "collecting"),
+        "sourceBatchIds": [source_batch_id],
+        "importedCount": len(incoming),
+        "discardedHistoryHints": removed_hints,
+        "discardedHistoryRows": discarded_rows + removed_pending,
+    }
+    if incoming or discarded_rows or removed_pending or removed_hints:
+        collector_ids = settings["candidateCollectorAccountIds"]
+        saved = save_candidate_pool(
+            connection, batch_id,
+            {**existing, "target": target, "mode": mode, "quotaRules": quota_rules,
+             "quotaTransfers": quota_transfers, "collectorAccountIds": collector_ids,
+             "collectorAccountId": collector_ids[0], "filterFingerprint": fingerprint,
+             "capturedAt": existing.get("capturedAt") or selected_pool.get("capturedAt"),
+             "sourceState": existing.get("sourceState") or {"collectors": {}}, "rows": incoming},
+            history_scope=(source_batch_id, previous_json),
+        )
+        result.update(saved)
+    return result
+
+
 def reuse_candidate_pool(
     connection: sqlite3.Connection, batch_id: str, fingerprint: Any, source_batch_id: str = ""
 ) -> Dict[str, Any]:
-    """合并本机已存候选；旧值仅作重核线索，不复制采集游标或加车结果。"""
+    """手选时只复用该历史池，普通批次可合并本机旧候选。"""
     if not isinstance(fingerprint, str) or not fingerprint or len(fingerprint) > 100_000:
         raise ValueError("候选池复用缺少有效的筛选指纹")
     current_row = connection.execute(
@@ -865,8 +989,13 @@ def reuse_candidate_pool(
     current = decode_json(current_row["payload_json"], {})
     if not isinstance(current, dict):
         raise ValueError("候选池复用的目标批次快照无效")
+    saved_source_id = str(current.get("candidatePoolReuseBatchId") or "").strip()
+    source_batch_id = source_batch_id.strip()
+    if saved_source_id and source_batch_id and source_batch_id != saved_source_id:
+        raise ValueError("手选候选池来源与当前批次检查点不一致")
+    source_batch_id = saved_source_id or source_batch_id
     existing = current.get("candidatePool")
-    if isinstance(existing, dict):
+    if isinstance(existing, dict) and not source_batch_id:
         return {"count": 0, "reason": "current_pool_exists"}
     settings = current.get("settingsSnapshot")
     if not isinstance(settings, dict):
@@ -887,20 +1016,24 @@ def reuse_candidate_pool(
         ("sources", "thresholds", "filters", "bannedWords", "selectionMode", "categoryMode",
          "categorySelection", "excludedCategorySelection", "candidatePoolMode", "candidatePoolQuotas")
     )
+    if source_batch_id:
+        selected = connection.execute(
+            "SELECT batch_id,payload_json FROM selection_run_batches WHERE batch_id=? AND batch_id<>?",
+            (source_batch_id, batch_id),
+        ).fetchone()
+        selected_payload = decode_json(selected["payload_json"], {}) if selected else None
+        selected_pool = selected_payload.get("candidatePool") if isinstance(selected_payload, dict) else None
+        if (not isinstance(selected_pool, dict) or selected_pool.get("status") not in {"ready", "collecting"} or
+                not isinstance(selected_pool.get("rows"), list)):
+            return {"count": 0, "reason": "selected_pool_unavailable"}
+        return _reuse_manual_candidate_pool(
+            connection, batch_id, current, current_row["payload_json"], selected_pool, source_batch_id, fingerprint,
+        )
     historical_rows = connection.execute(
         "SELECT batch_id,payload_json FROM selection_run_batches "
         "WHERE batch_id<>? AND payload_json LIKE '%\"candidatePool\"%' "
         "ORDER BY updated_at DESC", (batch_id,),
     ).fetchall()
-    if source_batch_id:
-        if not any(row["batch_id"] == source_batch_id for row in historical_rows):
-            selected_row = connection.execute(
-                "SELECT batch_id,payload_json FROM selection_run_batches WHERE batch_id=? AND batch_id<>?",
-                (source_batch_id, batch_id),
-            ).fetchone()
-            if selected_row:
-                historical_rows.insert(0, selected_row)
-        historical_rows.sort(key=lambda row: row["batch_id"] != source_batch_id)
     rule_targets = {
         str(rule.get("id")): rule.get("target")
         for rule in settings.get("candidatePoolQuotas", []) if isinstance(rule, dict)
@@ -910,7 +1043,6 @@ def reuse_candidate_pool(
     recheck_ids: list[str] = []
     seen_ids: set[str] = set()
     source_batches: list[str] = []
-    selected_found = not source_batch_id
     target = int(settings.get("candidatePoolTarget") or 0)
     history_candidates: list[tuple[datetime, dict[str, Any], bool, bool, str]] = []
     for historical in historical_rows:
@@ -927,8 +1059,6 @@ def reuse_candidate_pool(
         if not isinstance(old_rows, list):
             continue
         pending_rows = old_pool.get("revalidationRows") if isinstance(old_pool.get("revalidationRows"), list) else []
-        if historical["batch_id"] == source_batch_id:
-            selected_found = True
         same_rules = (
             old_pool.get("filterFingerprint") == fingerprint and old_pool.get("mode", "total") == mode and
             all(settings.get(field) == old_settings.get(field) for field in comparable_fields) and
@@ -943,7 +1073,7 @@ def reuse_candidate_pool(
             captured = _candidate_captured_at(candidate.get("capturedAt"))
             history_candidates.append((captured or datetime.min.replace(tzinfo=timezone.utc),
                                        candidate, is_pending, same_rules, historical["batch_id"]))
-    history_candidates.sort(key=lambda entry: (entry[0], entry[4] == source_batch_id), reverse=True)
+    history_candidates.sort(key=lambda entry: entry[0], reverse=True)
     for captured, candidate, is_pending, same_rules, source_id in history_candidates:
         product_id = str(candidate.get("productId") or "").strip()
         if not product_id.isdigit() or product_id in seen_ids:
@@ -968,8 +1098,6 @@ def reuse_candidate_pool(
             direct_rows.append({**candidate, "reusedFromBatchId": source_id})
         elif len(recheck_ids) < 2000:
             recheck_ids.append(product_id)
-    if not selected_found:
-        return {"count": 0, "reason": "selected_pool_unavailable"}
     if not direct_rows and not recheck_ids:
         return {"count": 0, "reason": "no_saved_pool_items"}
     # 重核线索必须先随批次落盘；即使随后采集进程中断，下次仍能优先核对旧 ID。
@@ -1140,39 +1268,206 @@ def list_batches(
     }
 
 
-def batch_log_details(connection: sqlite3.Connection, batch_id: str) -> Dict[str, Any]:
-    """只返回日志页需要的批次摘要、账号状态和日志，不暴露候选快照或路径载荷。"""
+def _log_category_paths(tree: Any, parent: tuple[str, ...] = (), label: str = "") -> dict[tuple[str, ...], str]:
+    paths = {}
+    if not isinstance(tree, list):
+        return paths
+    for node in tree:
+        if not isinstance(node, dict) or not (category_id := _pool_category_id(node.get("id"))):
+            continue
+        path = (*parent, category_id)
+        name = sanitize_log_text(node.get("name"), 100).strip() or category_id
+        category_label = f"{label} / {name}" if label else name
+        paths[path] = category_label
+        if len(path) < 3:
+            paths.update(_log_category_paths(node.get("children"), path, category_label))
+    return paths
+
+
+def _log_commission_value(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        bound = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return bound if 0 <= bound <= 100 else None
+
+
+def _log_batch_settings(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    settings = payload.get("settingsSnapshot")
+    if not isinstance(settings, dict):
+        return None
+    thresholds = settings.get("thresholds")
+    commission = None
+    if isinstance(thresholds, dict):
+        base = _log_commission_value(thresholds.get("commissionRate"))
+        maximum = _log_commission_value(thresholds.get("commissionRateMax"))
+        legacy_upper = settings.get("commissionRateRule") != "minimum" and base is not None
+        commission = {"minimum": None if legacy_upper else base,
+                      "maximum": base if legacy_upper else maximum, "legacyUpper": legacy_upper}
+
+    pool = payload.get("candidatePool")
+    pool = pool if isinstance(pool, dict) else {}
+    rows = pool.get("rows")
+    saved_by_id = {}
+    if isinstance(rows, list):
+        for item in rows:
+            if isinstance(item, dict) and (product_id := str(item.get("productId") or "").strip()).isdigit():
+                saved_by_id.setdefault(product_id, item)
+    source_counts: dict[str, int] = {}
+    reuse_counts: dict[str, int] = {}
+    for item in saved_by_id.values():
+        source = str(item.get("sourceKey") or "")
+        source_counts[source] = source_counts.get(source, 0) + 1
+        origin = sanitize_log_text(item.get("reusedFromBatchId"), 120).strip()
+        if origin:
+            reuse_counts[origin] = reuse_counts.get(origin, 0) + 1
+
+    category_paths = _log_category_paths(settings.get("categoryTree"))
+    excluded = settings.get("excludedCategorySelection")
+    exclusions = None
+    if isinstance(excluded, dict):
+        exclusions = []
+        for level in (1, 2, 3):
+            ids = excluded.get(f"level{level}")
+            if not isinstance(ids, list):
+                continue
+            for item in ids:
+                parts = tuple(str(item or "").strip().split("__RC_CASCADER_SPLIT__"))
+                category_id = _pool_category_id(item)
+                if not category_id:
+                    continue
+                labels = [label for path, label in category_paths.items()
+                          if len(path) == level and path[-len(parts):] == parts]
+                exclusions.append({"level": level, "id": category_id,
+                                   "label": labels[0] if len(labels) == 1 else category_id})
+
+    raw_sources = settings.get("sources")
+    raw_quotas = settings.get("candidatePoolQuotas")
+    mode = settings.get("candidatePoolMode")
+    quotas = []
+    progress = {str(item.get("ruleId")): item for item in (pool.get("quotaProgress") or [])
+                if isinstance(item, dict)} if isinstance(pool.get("quotaProgress"), list) else {}
+    if mode == "quota" and isinstance(raw_quotas, list):
+        for rule in raw_quotas:
+            if not isinstance(rule, dict):
+                continue
+            raw_path = rule.get("categoryPath")
+            path = tuple(_pool_category_id(part) for part in raw_path) if isinstance(raw_path, list) else ()
+            state = progress.get(str(rule.get("id")), {})
+            quotas.append({
+                "source": sanitize_log_text(rule.get("sourceKey"), 32),
+                "rankBoard": sanitize_log_text(rule.get("rankBoard"), 32),
+                "category": (category_paths.get(path) or " / ".join(path)) if path else "",
+                "target": rule.get("target") if type(rule.get("target")) is int else None,
+                "effectiveTarget": state.get("effectiveTarget") if type(state.get("effectiveTarget")) is int else None,
+                "collected": state.get("collected") if type(state.get("collected")) is int else None,
+            })
+    target = settings.get("candidatePoolTarget")
+    collectors = settings.get("candidateCollectorAccountIds")
+    return {
+        "poolMode": mode if mode in ("total", "quota") else None,
+        "poolTarget": target if type(target) is int and target > 0 else None,
+        "collectorIds": [item for item in collectors if type(item) is int and item > 0]
+        if isinstance(collectors, list) else [],
+        "selectedPoolId": sanitize_log_text(payload.get("candidatePoolReuseBatchId"), 120),
+        "savedCount": len(saved_by_id) if isinstance(rows, list) else None,
+        "reuseOrigins": [{"batchId": origin, "count": count} for origin, count in sorted(reuse_counts.items())],
+        "sources": [
+            {"key": key, "enabled": raw_sources.get(f"{key}Enabled") is not False if isinstance(raw_sources, dict) else None,
+             "collected": source_counts.get(key, 0) if isinstance(rows, list) else None}
+            for key in ("hotSpot", "allianceRank", "selectionSquare")
+        ],
+        "quotaRules": quotas,
+        "exclusions": exclusions,
+        "commission": commission,
+    }
+
+
+def log_account_progress(completed: Any, target: Optional[int]) -> Optional[Dict[str, Any]]:
+    if not isinstance(completed, list):
+        return None
+    cart_ids = set()
+    published_ids = set()
+    for item in completed:
+        if not isinstance(item, dict) or item.get("cartAdded") is not True:
+            continue
+        product_id = str(item.get("productId") or "").strip()
+        if not product_id:
+            continue
+        cart_ids.add(product_id)
+        if item.get("skipped") is not True and item.get("publishQueueStatus") == "published":
+            published_ids.add(product_id)
+    return {"cartCount": len(cart_ids), "publishedCount": len(published_ids), "target": target}
+
+
+def batch_log_details(
+    connection: sqlite3.Connection, batch_id: str, account_summary: bool = False
+) -> Dict[str, Any]:
+    """只返回批次摘要、账号状态和日志，不暴露候选或路径载荷。"""
+    batch_fields = "batch_id, state, created_at, updated_at"
+    if account_summary:
+        batch_fields += ", payload_json"
     batch = connection.execute(
-        "SELECT batch_id, state, created_at, updated_at FROM selection_run_batches WHERE batch_id = ?",
+        f"SELECT {batch_fields} FROM selection_run_batches WHERE batch_id = ?",
         (batch_id,),
     ).fetchone()
     if not batch:
         raise ValueError("找不到选品批次")
+    account_fields = "account_id, account_name, sequence_no, state, stage, error, updated_at"
+    if account_summary:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(selection_run_accounts)")}
+        source_pool = "source_pool_state_json" if "source_pool_state_json" in columns else "NULL"
+        account_fields += f", completed_json, {source_pool} AS source_pool_state_json"
     accounts = connection.execute(
-        "SELECT account_id, account_name, sequence_no, state, stage, error, updated_at "
-        "FROM selection_run_accounts WHERE batch_id = ? ORDER BY sequence_no, account_id",
+        f"SELECT {account_fields} FROM selection_run_accounts WHERE batch_id = ? ORDER BY sequence_no, account_id",
         (batch_id,),
     ).fetchall()
+    batch_info = {
+        "batchId": batch["batch_id"],
+        "state": batch["state"],
+        "createdAt": batch["created_at"],
+        "updatedAt": batch["updated_at"],
+    }
+    account_details = [
+        {
+            "accountId": int(row["account_id"]),
+            "accountName": sanitize_log_text(row["account_name"], 120),
+            "sequence": int(row["sequence_no"]),
+            "state": row["state"],
+            "stage": row["stage"],
+            "error": sanitize_log_text(row["error"], 8000),
+            "updatedAt": row["updated_at"],
+        }
+        for row in accounts
+    ]
+    if account_summary:
+        payload = decode_json(batch["payload_json"], {})
+        payload = payload if isinstance(payload, dict) else {}
+        settings = payload.get("settingsSnapshot")
+        default_target = settings.get("candidateLimit") if isinstance(settings, dict) else None
+        contexts = payload.get("accountContexts")
+        paused = payload.get("manualPause")
+        batch_info["manuallyPaused"] = isinstance(paused, dict) and paused.get("active") is True
+        batch_info["settingsSummary"] = _log_batch_settings(payload)
+        for row, detail in zip(accounts, account_details):
+            context = contexts.get(str(row["account_id"])) if isinstance(contexts, dict) else None
+            settings = context.get("settings") if isinstance(context, dict) else None
+            target = settings.get("candidateLimit") if isinstance(settings, dict) else None
+            target_text = str(target if target is not None else default_target).strip()
+            saved_target = max(1, min(10, int(target_text))) if re.fullmatch(r"[0-9]{1,3}", target_text) else None
+            detail["selectionTarget"] = saved_target
+            source_pool = decode_json(row["source_pool_state_json"], {})
+            retry_at = source_pool.get("refillRetryAt") if isinstance(source_pool, dict) else None
+            detail["progress"] = log_account_progress(
+                decode_json(row["completed_json"], None), saved_target
+            )
+            detail["refillRetryAt"] = sanitize_log_text(retry_at, 40) if isinstance(retry_at, str) else ""
     logs = list_run_logs(connection, batch_id)
     return {
-        "batch": {
-            "batchId": batch["batch_id"],
-            "state": batch["state"],
-            "createdAt": batch["created_at"],
-            "updatedAt": batch["updated_at"],
-        },
-        "accounts": [
-            {
-                "accountId": int(row["account_id"]),
-                "accountName": sanitize_log_text(row["account_name"], 120),
-                "sequence": int(row["sequence_no"]),
-                "state": row["state"],
-                "stage": row["stage"],
-                "error": sanitize_log_text(row["error"], 8000),
-                "updatedAt": row["updated_at"],
-            }
-            for row in accounts
-        ],
+        "batch": batch_info,
+        "accounts": account_details,
         "runLogs": [
             {
                 **item,
@@ -1199,7 +1494,9 @@ def get_account(connection: sqlite3.Connection, batch_id: str, account_id: int) 
     return account_dict(row)
 
 
-def update_account(connection: sqlite3.Connection, batch_id: str, account_id: int, value: Any) -> Dict[str, Any]:
+def update_account(
+    connection: sqlite3.Connection, batch_id: str, account_id: int, value: Any, *, commit: bool = True
+) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("账号任务更新内容无效")
     batch = connection.execute(
@@ -1239,7 +1536,8 @@ def update_account(connection: sqlite3.Connection, batch_id: str, account_id: in
     connection.execute(
         "UPDATE selection_run_batches SET updated_at = ? WHERE batch_id = ?", (timestamp, batch_id)
     )
-    connection.commit()
+    if commit:
+        connection.commit()
     return get_account(connection, batch_id, account_id)
 
 
@@ -1272,6 +1570,15 @@ def _product_cart_state(item: Optional[Dict[str, Any]]) -> tuple[str, str]:
     if not item:
         return "pending", ""
     if item.get("skipped") is True:
+        if (
+            item.get("cartAttempted") is not True
+            and item.get("cartAdded") is not True
+            and (item.get("analysisRejected") is True or item.get("titleFilterExcluded") is True)
+        ):
+            reason = str(item.get("status") or "详情或筛选未通过；已废弃，不再参与本批候选分配")
+            if "已废弃" not in reason:
+                reason += "；已废弃，不再参与本批候选分配"
+            return "selection_failed", reason[:500]
         return "needs_review", str(item.get("status") or "本批被本机选品登记拦截，请核对后处理")[:500]
     if item.get("cartAdded") is True:
         return "cart_added", ""
@@ -1818,6 +2125,8 @@ def refresh_candidate_fetch_batch(
                 raise ValueError("任务已保存候选或执行结果，不能刷新原批次设置")
 
     refreshed_payload = dict(payload)
+    if previous_payload.get("candidatePoolReuseBatchId"):
+        refreshed_payload["candidatePoolReuseBatchId"] = previous_payload["candidatePoolReuseBatchId"]
     if isinstance(previous_pool, dict) and same_pool_inputs:
         refreshed_payload["candidatePool"] = previous_pool
         if isinstance(previous_payload.get("candidatePoolReuseHints"), list):
@@ -1967,8 +2276,10 @@ def record_quota_once(
     day = datetime.now().date().isoformat()
     event_key = f"{batch_id}:{account_id}:{normalized_product}:{event_type}"
     timestamp = now_text()
+    owns_transaction = not connection.in_transaction
     try:
-        connection.execute("BEGIN IMMEDIATE")
+        if owns_transaction:
+            connection.execute("BEGIN IMMEDIATE")
         batch = connection.execute(
             "SELECT state FROM selection_run_batches WHERE batch_id = ?", (batch_id,)
         ).fetchone()
@@ -1990,9 +2301,11 @@ def record_quota_once(
                 "video_count = selection_daily_usage.video_count + excluded.video_count, updated_at = excluded.updated_at",
                 (day, account_id, normalized_product, videos, timestamp),
             )
-        connection.commit()
+        if owns_transaction:
+            connection.commit()
     except Exception:
-        connection.rollback()
+        if owns_transaction:
+            connection.rollback()
         raise
 
     usage = connection.execute(
@@ -2001,6 +2314,65 @@ def record_quota_once(
     ).fetchone()
     return {"ok": True, "applied": applied, "eventKey": event_key,
             "usage": {"products": int(usage[0] or 0), "videos": int(usage[1] or 0)}}
+
+
+def historical_cart_checkpoint(
+    connection: sqlite3.Connection, batch_id: str, account_id: int, product_id: str, phase: str
+) -> Dict[str, Any]:
+    if not re.fullmatch(r"\d{8,20}", product_id):
+        raise ValueError("旧加车回核缺少有效商品 ID")
+    with connection:
+        # 原占用、配额和检查点必须一起落库，避免重启时重复计数。
+        connection.execute("BEGIN IMMEDIATE")
+        batch = connection.execute(
+            "SELECT state, payload_json FROM selection_run_batches WHERE batch_id=?", (batch_id,)
+        ).fetchone()
+        if not batch or batch["state"] not in {"in_progress", "needs_retry"}:
+            return {"ok": True, "reason": "原选品批次已结束"}
+        payload = decode_json(batch["payload_json"], {})
+        manual_pause = payload.get("manualPause") if isinstance(payload, dict) else None
+        if phase != "confirm" and isinstance(manual_pause, dict) and manual_pause.get("active") is True:
+            return {"ok": True, "reason": "原选品批次已暂停"}
+        account = get_account(connection, batch_id, account_id)
+        if account["state"] != "in_progress" or int((account.get("sourcePoolState") or {}).get("refillRound") or 0) < 1:
+            return {"ok": True, "reason": "原账号尚未进入批次末尾补齐"}
+        completed = account.get("completed") or []
+        matching = [item for item in completed if isinstance(item, dict) and item.get("productId") == product_id]
+        if len(matching) != 1 or not historical_cart_has_local_lock(connection, account_id, product_id):
+            return {"ok": True, "reason": "没有唯一的原商品检查点和本机占用"}
+        item = matching[0]
+        if not re.fullmatch(r"\d{8,20}", str(item.get("commodityId") or "")):
+            return {"ok": True, "reason": "原商品缺少可核对详情的推广 ID"}
+        if item.get("confirmedCartRejection") or item.get("skipped") or item.get("discardedFromPool") or item.get("publishQueueTaskId"):
+            return {"ok": True, "reason": "原商品已跳过、明确拒绝或已有发布任务"}
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='publish_queue'"
+        ).fetchone() and connection.execute(
+            "SELECT 1 FROM publish_queue WHERE product_id=? LIMIT 1",
+            (product_id,),
+        ).fetchone():
+            return {"ok": True, "reason": "原商品已有发布队列记录"}
+        if phase == "detail" or (phase == "confirm" and item.get("cartAdded") is True):
+            if item.get("cartAdded") is True and item.get("historicalCartConfirmed") is True:
+                return {"ok": True, "account": account, "item": item}
+            return {"ok": True, "reason": "旧商品尚未取得同账号选品车确认"}
+        if item.get("cartAttempted") is not True or item.get("cartAdded") is True:
+            return {"ok": True, "reason": "原商品已不属于待核查加车"}
+        if phase == "prepare":
+            item["historicalCartCheckedAt"] = now_text()
+            item["historicalCartCheckRound"] = int(account["sourcePoolState"]["refillRound"])
+        elif phase == "confirm" and item.get("historicalCartCheckedAt"):
+            settle_historical_cart(connection, account_id, product_id)
+            record_quota_once(connection, batch_id, account_id, product_id, "cart", 0)
+            item.update(
+                cartAdded=True, historicalCartConfirmed=True,
+                cartStatus="同账号选品车已按商品 ID 回核确认",
+                status="同账号选品车已确认旧商品；等待恢复详情素材",
+            )
+        else:
+            return {"ok": True, "reason": "未找到本次旧商品回核检查点"}
+        saved = update_account(connection, batch_id, account_id, {"completed": completed}, commit=False)
+        return {"ok": True, "account": saved, "item": item}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2032,6 +2404,7 @@ def build_parser() -> argparse.ArgumentParser:
     batch_list.add_argument("--end-date", default="")
     batch_logs = batch_sub.add_parser("logs", help="只读查看指定批次日志详情")
     batch_logs.add_argument("--batch-id", required=True)
+    batch_logs.add_argument("--account-summary", action="store_true", help="附带账号进度和补齐时间")
     create = batch_sub.add_parser("create")
     create.add_argument("--batch-id", required=True)
     refresh = batch_sub.add_parser("refresh-candidates")
@@ -2060,6 +2433,11 @@ def build_parser() -> argparse.ArgumentParser:
     save = account_sub.add_parser("update")
     save.add_argument("--batch-id", required=True)
     save.add_argument("--account-id", type=int, required=True)
+    historical = account_sub.add_parser("historical-cart")
+    historical.add_argument("--batch-id", required=True)
+    historical.add_argument("--account-id", type=int, required=True)
+    historical.add_argument("--product-id", required=True)
+    historical.add_argument("--phase", choices=["prepare", "confirm", "detail"], required=True)
 
     quota = commands.add_parser("quota-record-once")
     quota.add_argument("--batch-id", required=True)
@@ -2129,7 +2507,7 @@ def main() -> int:
                         connection, args.batch_id, args.query, args.limit, args.offset))
                 if args.action == "pool-settings":
                     return emit(saved_candidate_pool_settings(connection, args.batch_id))
-                return emit(batch_log_details(connection, args.batch_id))
+                return emit(batch_log_details(connection, args.batch_id, args.account_summary))
             finally:
                 connection.close()
 
@@ -2167,6 +2545,10 @@ def main() -> int:
             if args.command == "account" and args.action == "update":
                 value = json.load(sys.stdin)
                 return emit({"account": update_account(connection, args.batch_id, args.account_id, value)})
+            if args.command == "account" and args.action == "historical-cart":
+                return emit(historical_cart_checkpoint(
+                    connection, args.batch_id, args.account_id, args.product_id, args.phase
+                ))
             if args.command == "log" and args.action == "append":
                 value = json.load(sys.stdin)
                 return emit({"log": append_run_log(connection, args.batch_id, args.account_id, value)})

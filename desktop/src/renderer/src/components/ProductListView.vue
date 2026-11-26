@@ -61,11 +61,19 @@ let searchTimer: number | undefined
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const selectedRows = computed(() => rows.value.filter((row) => selectedKeys.value.has(rowKey(row))))
-const pendingSelected = computed(() => selectedRows.value.filter((row) => row.status === 'pending' || row.status === 'selection_failed'))
+const pendingSelected = computed(() => selectedRows.value.filter(canAddToCart))
 const pageLabel = computed(() => `${total.value ? (page.value - 1) * pageSize.value + 1 : 0}–${Math.min(page.value * pageSize.value, total.value)} / ${total.value}`)
 
 function rowKey(row: ProductRow): string { return `${row.accountId}:${row.productId}` }
-function statusLabel(status: string): string { return STATUS_LABELS[status as ProductState] ?? '待核查' }
+function isDiscarded(row: ProductRow): boolean {
+  return row.status === 'selection_failed' && String(row.failureReason || '').includes('已废弃')
+}
+function canAddToCart(row: ProductRow): boolean {
+  return row.status === 'pending' || (row.status === 'selection_failed' && !isDiscarded(row))
+}
+function statusLabel(row: ProductRow): string {
+  return isDiscarded(row) ? '已废弃' : (STATUS_LABELS[row.status as ProductState] ?? '待核查')
+}
 function displayDate(value: string): string {
   if (!value) return '—'
   const date = new Date(value)
@@ -380,7 +388,7 @@ async function addOneToCart(row: ProductRow): Promise<boolean> {
 
 async function runCart(rowsToAdd: ProductRow[], label: string): Promise<void> {
   const uniqueRows = [...new Map(rowsToAdd.map((row) => [rowKey(row), row])).values()]
-    .filter((row) => row.status === 'pending' || row.status === 'selection_failed')
+    .filter(canAddToCart)
   if (!uniqueRows.length || busy.value) return
   if (!window.confirm(`将使用每个商品所属账号的百应隔离登录态，逐个复核并加入 ${uniqueRows.length} 个商品。遇到登录失效、限流或结果不明时会停止并保留核查状态。继续？`)) return
   busy.value = true
@@ -511,7 +519,7 @@ onMounted(() => { void load() })
                   </div>
                 </div>
               </td>
-              <td><span class="status-pill" :class="`status-${row.status}`">{{ statusLabel(row.status) }}</span></td>
+              <td><span class="status-pill" :class="`status-${row.status}`">{{ statusLabel(row) }}</span></td>
               <td class="code-cell">
                 <div class="code-id-row">
                   <span :title="row.commodityId || '—'">{{ row.commodityId || '—' }}</span>
@@ -521,7 +529,7 @@ onMounted(() => { void load() })
               <td class="date-cell" :title="`更新时间：${displayDate(row.updatedAt)} · 选品时间：${displayDate(row.selectedAt)}`">{{ displayDate(row.updatedAt) }}</td>
               <td>
                 <div class="row-actions">
-                  <button v-if="row.status === 'pending' || row.status === 'selection_failed'" class="text-button" :disabled="busy" @click="runCart([row], '单品加车')">加车</button>
+                  <button v-if="canAddToCart(row)" class="text-button" :disabled="busy" @click="runCart([row], '单品加车')">加车</button>
                   <button v-if="row.materialCount" class="text-button" @click="openMaterialRecords(row)">查看素材质量</button>
                   <button class="text-button" disabled title="当前版本没有经验证的百应上架接口">上架</button>
                   <button v-if="row.recordSource === 'selection'" class="text-button" @click="openEdit(row)">编辑</button>

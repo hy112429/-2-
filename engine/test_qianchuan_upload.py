@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import db
+import post_publish_material
 import qianchuan_upload as qc
 
 
@@ -385,6 +386,40 @@ class QianchuanUploadTests(unittest.TestCase):
         self.assertEqual(deferred["jobs"][0]["scheduledDate"],
                          (TODAY + timedelta(days=1)).isoformat())
         self.assertEqual(qc.list_events(self.connection, job)["rows"][-1]["outcome"], "needs_review")
+
+    def test_old_handoff_without_receipt_releases_replacement_gate(self) -> None:
+        product = "4100000000000000001"
+        advertiser = "1800000000000000001"
+        self.connection.execute("UPDATE qianchuan_accounts SET qc_id=? WHERE id=?", (advertiser, self.qc_id))
+        old_asset = self.add_asset(product)
+        replacement = self.add_asset(product)
+        old_job = qc.enqueue(self.connection, self.account_id, [old_asset], today=TODAY)["jobs"][0]["id"]
+        claimed = qc.claim(self.connection, old_job, today=TODAY, track_handoff=True)["job"]
+        qc.mark_upload_handoff(self.connection, old_job, claimed["verificationName"], self.account_id,
+                               self.qc_id, product, Path(claimed["filePath"]), advertiser)
+        failed = qc.fail(self.connection, old_job, "回执丢失", "file_input")
+        self.assertEqual(failed["job"]["status"], "needs_review")
+        self.assertEqual(failed["job"]["verificationCheckedAt"], "")
+        progress = qc.product_progress(self.connection, self.account_id, product, self.qc_id)
+        self.assertEqual(progress["activePendingCount"], 0)
+        self.assertEqual(progress["needsReviewJobIds"], [old_job])
+
+        post_publish_material.ensure_schema(self.connection)
+        queue_id = self.connection.execute("SELECT MAX(id) FROM publish_queue").fetchone()[0]
+        self.connection.execute("""INSERT INTO post_publish_material_runs
+            (publish_queue_id,account_id,product_id,status,created_at,updated_at)
+            VALUES (?,?,?,'awaiting_upload',?,?)""", (queue_id, self.account_id, product,
+            "2026-11-01T00:00:00", "2026-11-01T00:00:00"))
+        qc._event(self.connection, old_job, "replacement_available", "retained", "旧规则信号")
+        self.connection.commit()
+        self.assertEqual(qc.signal_replacement_candidates(self.connection)["count"], 1)
+        self.assertEqual(qc.signal_replacement_candidates(self.connection)["count"], 0)
+        self.assertEqual(qc.enqueue(self.connection, self.account_id, [old_asset], today=TODAY)["acceptedCount"], 0)
+
+        new_job = qc.enqueue(self.connection, self.account_id, [replacement], today=TODAY)["jobs"][0]["id"]
+        self.assertEqual(qc.claim(self.connection, new_job, today=TODAY, track_handoff=True)["job"]["status"], "uploading")
+        old = qc._job_payload(qc._job(self.connection, old_job))
+        self.assertEqual((old["status"], old["verificationCheckedAt"]), ("needs_review", ""))
 
     def test_manual_review_requires_explicit_remote_absence_before_requeue(self) -> None:
         asset = self.add_asset("p-review")

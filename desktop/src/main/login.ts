@@ -14,7 +14,7 @@ import {
 } from './selection_registry'
 import { randomUUID } from 'crypto'
 import { fireCartVideoDownload } from './baiying_batch'
-import { runScript } from './engine'
+import { runEngineCommand, runScript } from './engine'
 
 const MAX_SELECTION_CANDIDATE_FALLBACKS = 50
 
@@ -713,6 +713,85 @@ export function registerLoginIpc(): void {
     return { ok: true, closed }
   })
 
+  ipcMain.handle('browser:recoverHistoricalCart', async (event, params: {
+    batchId: string
+    accountId: number
+    productId: string
+    mode: 'confirm' | 'detail'
+    downloadPath?: string
+    settings?: Record<string, unknown>
+  }) => {
+    if (!params || typeof params.batchId !== 'string' || !/^[\w-]{1,96}$/.test(params.batchId) ||
+        !Number.isInteger(params.accountId) || params.accountId < 1 ||
+        typeof params.productId !== 'string' || !/^\d{8,20}$/.test(params.productId) ||
+        (params.mode !== 'confirm' && params.mode !== 'detail')) {
+      throw new Error('旧加车核查请求缺少原批次、账号或商品 ID')
+    }
+    if (params.mode === 'detail' && (typeof params.downloadPath !== 'string' || !params.downloadPath.trim() ||
+        !params.settings || typeof params.settings !== 'object' || Array.isArray(params.settings))) {
+      throw new Error('旧商品详情恢复缺少下载目录或选品设置')
+    }
+    const dbArgs = ['--db', getClientPaths().databasePath]
+    type CartCheckpoint = {
+      ok: boolean
+      account?: { batchId: string; accountId: number }
+      item?: Record<string, unknown>
+      reason?: string
+    }
+    const checkpoint = async (phase: 'prepare' | 'confirm' | 'detail'): Promise<CartCheckpoint> => {
+      const outcome = await runEngineCommand('selection_recovery.py', [
+        ...dbArgs, 'account', 'historical-cart', '--batch-id', params.batchId,
+        '--account-id', String(params.accountId), '--product-id', params.productId, '--phase', phase
+      ])
+      if (!outcome.ok) throw new Error(outcome.error ?? '无法读取或保存原加车检查点')
+      const result = outcome.result as CartCheckpoint | undefined
+      if (result?.ok !== true || (result.item && (result.account?.batchId !== params.batchId ||
+          result.account.accountId !== params.accountId || result.item.productId !== params.productId))) {
+        throw new Error('旧加车回核检查点回执与原商品不一致')
+      }
+      return result
+    }
+    const saved = await checkpoint(params.mode === 'confirm' ? 'prepare' : 'detail')
+    if (!saved.item) return saved
+
+    const accountSettings = await runEngineCommand('selection_settings.py', [
+      ...dbArgs, 'get', '--account-id', String(params.accountId)
+    ])
+    const account = (accountSettings.result as { settings?: { account?: { browserProfilePath?: string } } } | undefined)
+      ?.settings?.account
+    if (!accountSettings.ok || !account) {
+      return { ...saved, reason: 'ACCOUNT_SWITCH_DISCONNECT：无法确认旧商品所属账号的浏览器配置' }
+    }
+    const options = { profileKey: 'account-' + params.accountId, profilePath: account.browserProfilePath?.trim() || undefined }
+    if (params.mode === 'detail') {
+      return commandManagedBrowser('run-selection', {
+        historicalCartDetail: true,
+        historicalCartCandidate: saved.item,
+        downloadPath: params.downloadPath,
+        settings: params.settings
+      }, options, (progress) => {
+        if (!event.sender.isDestroyed()) {
+          event.sender.send('browser:selectionProgress', { accountId: params.accountId, ...progress })
+        }
+      })
+    }
+    let receipt: Record<string, unknown>
+    try {
+      receipt = await commandManagedBrowser('run-selection', {
+        historicalCartRecheck: true,
+        accountId: params.accountId, productId: params.productId, title: saved.item.title
+      }, options)
+    } catch (cause) {
+      return { ok: true, account: saved.account, reason: cause instanceof Error ? cause.message : String(cause) }
+    }
+    if (receipt.ok !== true || receipt.confirmed !== true || receipt.accountId !== params.accountId ||
+        receipt.productId !== params.productId) {
+      return { ok: true, account: saved.account, reason: '本次回查没有取得原账号、原商品的唯一确认' }
+    }
+    const confirmed = await checkpoint('confirm')
+    return { ...confirmed, confirmed: confirmed.item?.historicalCartConfirmed === true }
+  })
+
   ipcMain.handle('browser:runBaiyingSelection', async (event, params: {
     profileKey: string
     profilePath?: string
@@ -736,6 +815,9 @@ export function registerLoginIpc(): void {
     }
     if (!params.settings || typeof params.settings !== 'object' || typeof params.downloadPath !== 'string') {
       throw new Error('百应选品设置或下载目录无效')
+    }
+    if ('historicalCartDetail' in params || 'historicalCartRecheck' in params) {
+      throw new Error('旧商品回核与详情必须从原批次检查点恢复')
     }
     const browserOptions = { profileKey: params.profileKey, profilePath: params.profilePath }
     const onProgress = (progress: ManagedBrowserProgress): void => {
@@ -910,6 +992,9 @@ export function registerLoginIpc(): void {
         Array.isArray(result.preCartUntouchedProductIds)
           ? result.preCartUntouchedProductIds.map(String) : []
       )
+      if (result.poolConsumerTimedOut === true && !Array.isArray(result.preCartUntouchedProductIds)) {
+        throw new Error('选品桥接超时，缺少未点击商品检查点；预占结果保持待核查。')
+      }
       if (result.poolConsumerRateLimit && !completed.some((item) => item.retryableRateLimit === true)) {
         throw new Error('百应搜索限流缺少逐商品检查点；预占结果保持待核查。')
       }
@@ -933,8 +1018,8 @@ export function registerLoginIpc(): void {
         const controlFailure = item?.cartFailureClass === 'CONTROL_FAILURE' &&
           item.cartAttempted !== true && item.skipped === true &&
           /加车前控件定位失败|未点击加车/.test(String(item.status ?? ''))
-        // 池消费执行器显式列出未搜索/未点击的商品。若某行既无结果也无
-        // “加车前未触碰”证明，不能仅凭缺席就释放预占。
+        // 池消费正常结束或确认超时桥接已退出后，都只按显式未点击证明释放。
+        // 若某行没有结果也没有未触碰证明，不能仅凭缺席就释放预占。
         const confirmedNotAttempted = item
           ? params.settings._poolConsumerOnly === true
             ? item.cartAttempted === false && item.skipped === true

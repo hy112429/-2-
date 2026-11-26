@@ -1,0 +1,36 @@
+#!/bin/sh
+# 推送前冒烟门禁：调用仓库根目录 scripts/smoke.ps1，失败则阻止推送。
+# 安装方式（每个克隆/每台电脑执行一次）：
+#   cp scripts/hooks/pre-push .git/hooks/pre-push
+# 临时跳过（必须先与用户确认）：git push --no-verify
+
+repo_root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
+script="$repo_root/scripts/smoke.ps1"
+
+if [ ! -f "$script" ]; then
+    echo "[pre-push] 未找到 scripts/smoke.ps1，跳过冒烟检查。"
+    exit 0
+fi
+
+if command -v powershell.exe >/dev/null 2>&1; then
+    PS=powershell.exe
+elif command -v pwsh >/dev/null 2>&1; then
+    PS=pwsh
+else
+    echo "[pre-push] 未找到 PowerShell，跳过冒烟检查。"
+    exit 0
+fi
+
+echo "[pre-push] 执行冒烟门禁：scripts/smoke.ps1"
+"$PS" -NoProfile -ExecutionPolicy Bypass -File "$script"
+status=$?
+
+if [ $status -ne 0 ]; then
+    echo ""
+    echo "[pre-push] 冒烟门禁未通过，推送已阻止。"
+    echo "[pre-push] 请先修复 FAIL 项；确需跳过时须与用户确认后使用 git push --no-verify。"
+    exit 1
+fi
+
+echo "[pre-push] 冒烟通过。"
+exit 0

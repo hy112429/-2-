@@ -3,11 +3,12 @@ import { mkdirSync } from 'fs'
 import { join } from 'path'
 import { getClientPaths } from './app-dirs'
 import { runEngineCommand } from './engine'
-import { existingManagedBrowserConnection } from './external_browser'
+import { prepareSharedQianchuanWorkbench } from './qianchuan_browser_session'
 import { releaseQianchuanAccount, reserveQianchuanAccount } from './qianchuan_account_lock'
 
 type Json = Record<string, unknown>
 
+const browserWaitingReasons = new Map<number, string>()
 const activeJobs = new Set<number>()
 const pendingJobs = new Set<number>()
 const activeQianchuanAccounts = new Set<number>()
@@ -70,11 +71,16 @@ export async function getPostPublishQuotaRemaining(accountId: number, productId:
   ])
 }
 
-export async function getPostPublishProductProgress(accountId: number, productId: string): Promise<Json> {
+export async function getPostPublishProductProgress(accountId: number, productId: string, qcId: number): Promise<Json> {
   return queueCommand('product-progress', [
     '--account-id', String(positiveId(accountId, '抖音账号 ID')),
-    '--product-id', String(productId)
+    '--product-id', String(productId),
+    '--qianchuan-account-id', String(positiveId(qcId, '千川账户 ID'))
   ])
+}
+
+export async function signalQianchuanReplacementCandidates(): Promise<void> {
+  await queueCommand('signal-replacement-candidates')
 }
 
 export async function getPostPublishEligibleAssets(accountId: number): Promise<Json> {
@@ -119,25 +125,29 @@ async function readJob(id: number): Promise<Json> {
   return job
 }
 
-/** 人工核清该账户全部待核查任务后，恢复本进程的自动上传。 */
-async function unblockAfterManualReview(qianchuanAccountId: number): Promise<void> {
-  try {
-    const result = await queueCommand('jobs', [
-      '--status', 'needs_review', '--qianchuan-account-id', String(qianchuanAccountId), '--limit', '1'
-    ])
-    const rows = Array.isArray(result['rows']) ? result['rows'] as Json[] : []
-    if (!rows.some((row) => Number(row['qianchuanAccountId'] ?? row['qianchuan_account_id']) === qianchuanAccountId)) {
-      schedulerBlockedQianchuanAccounts.delete(qianchuanAccountId)
-      void schedulerTick()
-    }
-  } catch (error) {
-    // 人工核查已经完成；后台恢复检查失败不应把已成功的操作回报为失败。
-    console.warn(`千川账户 ${qianchuanAccountId} 恢复自动上传检查失败：${error instanceof Error ? error.message : String(error)}`)
-  }
+function resumeVerifiedAccountUploads(qianchuanAccountId: number): void {
+  schedulerBlockedQianchuanAccounts.delete(qianchuanAccountId)
+  void schedulerTick()
 }
 
 function numericField(row: Json, camel: string, snake: string): number {
   return positiveId(row[camel] ?? row[snake], camel)
+}
+
+async function waitForUploadBrowser(id: number, qcId: number, reason: string,
+  manualActionRequired = false, loginRequired = false): Promise<Json> {
+  if (browserWaitingReasons.get(qcId) !== reason) {
+    browserWaitingReasons.set(qcId, reason)
+    console.warn(`[千川上传] 账户 ${qcId} 等待目标工作台：${reason}`)
+    try {
+      await queueCommand('event', ['--id', String(id), '--stage', 'browser_preflight',
+        '--outcome', 'waiting', '--reason', reason])
+    } catch (error) {
+      console.warn(`[千川上传] 任务 #${id} 等待记录写入失败：${String(error)}`)
+    }
+  }
+  return { ok: false, status: 'deferred', stage: 'browser_preflight', error: reason,
+    manualActionRequired, loginRequired }
 }
 
 async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
@@ -154,7 +164,9 @@ async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
   if (preflightQianchuanAccounts.has(qcId) || activeQianchuanAccounts.has(qcId)) {
     return { ok: false, error: '该千川账户正在上传或预检查中' }
   }
-  if (!reserveQianchuanAccount(qcId)) return { ok: false, error: '该千川账户正在处理素材，请稍后再试' }
+  if (!reserveQianchuanAccount(qcId)) {
+    return { ok: false, status: 'deferred', error: '共享千川浏览器正在执行其他任务' }
+  }
   preflightQianchuanAccounts.add(qcId)
   try {
   const accountId = numericField(jobBeforeClaim, 'accountId', 'account_id')
@@ -169,18 +181,17 @@ async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
   const binding = targetRows.find((row) => Number(row['account_id']) === accountId &&
     Number(row['qianchuan_account_id']) === qcId)
   const advertiserId = stringValue(binding?.['qc_id'])
-  if (!/^\d{8,20}$/.test(advertiserId)) {
-    return { ok: false, status: 'preflight_failed', error: '计划页上传前须先绑定有效的千川广告主 ID' }
+  const readiness = await prepareSharedQianchuanWorkbench(qcId, advertiserId)
+  if (!readiness.connection) {
+    return waitForUploadBrowser(id, qcId, readiness.reason || '目标千川工作台尚未就绪',
+      readiness.manualActionRequired, readiness.loginRequired)
   }
-  const dedicatedConnection = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-  // 同一抖音账号的专属浏览器若已登录目标千川，可复用其登录态；浏览器执行器还会
-  // 在选文件前核对页面显示的广告主 ID，绝不借用其他账号的登录态。
-  const accountConnection = !dedicatedConnection && /^\d{8,20}$/.test(advertiserId)
-    ? await existingManagedBrowserConnection(`account-${accountId}`) : null
-  const connection = dedicatedConnection ?? accountConnection
-  if (!connection) {
-    return { ok: false, error: `千川账户 ${qcId} 的专属浏览器未打开，且账号 ${accountId} 浏览器没有可复用的目标千川登录态` }
-  }
+  const connection = readiness.connection
+  const browserConnectionArgs = [
+    '--cdp-port', String(connection.port), '--profile-path', connection.profilePath,
+    '--qianchuan-account-id', String(qcId), '--advertiser-id', advertiserId
+  ]
+  browserWaitingReasons.delete(qcId)
 
   activeJobs.add(id)
   activeQianchuanAccounts.add(qcId)
@@ -188,39 +199,39 @@ async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
   activeCount += 1
   let claimed = false
   try {
-    const response = await queueCommand('claim', ['--id', String(id)], true)
+    const response = await queueCommand('claim', ['--id', String(id), '--track-handoff'], true)
     if (response['deferred'] === true) return { ok: false, status: 'deferred', error: response['error'], job: response['job'] }
     if (response['rejected'] === true) return { ok: false, status: 'rejected_quality', error: response['error'], job: response['job'] }
     const job = asObject(response['job'])
     if (!Object.keys(job).length) throw new Error('任务未能取得上传锁')
     claimed = true
     const filePath = stringValue(job['filePath'] ?? job['file_path'])
-    const materialName = stringValue(job['materialName'] ?? job['material_name'])
+    const verificationName = stringValue(job['verificationName'])
+    if (!/^TG-[0-9a-f]{24}$/.test(verificationName)) throw new Error('上传任务没有有效核验标识')
     const claimedQcId = numericField(job, 'qianchuanAccountId', 'qianchuan_account_id')
     if (claimedQcId !== qcId || !filePath) throw new Error('任务归属或素材路径在领取后发生变化')
 
     const diagnosticsDir = join(getClientPaths().dataDir, 'diagnostics', 'qianchuan-upload')
     mkdirSync(diagnosticsDir, { recursive: true })
     const browserArgs = [
-      'upload',
-      '--cdp-port', String(connection.port),
-      '--profile-path', connection.profilePath,
-      '--qianchuan-account-id', String(qcId),
+      'upload', ...browserConnectionArgs, '--prepared-workbench',
       '--asset-path', filePath,
-      '--asset-name', materialName,
+      '--asset-name', verificationName,
+      '--checkpoint-db', getClientPaths().databasePath,
+      '--job-id', String(id),
+      '--account-id', String(accountId),
       '--product-id', String(job['productId'] ?? job['product_id'] ?? ''),
       '--diagnostics-dir', diagnosticsDir,
       '--min-delay-ms', String(limits['minStepDelayMs'] ?? 800),
       '--max-delay-ms', String(limits['maxStepDelayMs'] ?? 2000)
     ]
-    if (/^\d{8,20}$/.test(advertiserId)) browserArgs.push('--advertiser-id', advertiserId)
-    if (accountConnection) browserArgs.push('--douyin-account-id', String(accountId))
     const browserOutcome = await runEngineCommand('qianchuan_browser.py', browserArgs)
     // 子进程异常退出时无法证明提交是否已发生，隔离待核查，避免重复上传。
     if (!browserOutcome.ok) {
       const reason = browserOutcome.error ?? '浏览器上传进程异常结束，提交状态未知'
-      await queueCommand('fail', ['--id', String(id), '--reason', reason, '--stage', 'browser_process', '--submit-attempted'])
-      return { ok: false, status: 'needs_review', stage: 'browser_process', error: reason }
+      const failed = await queueCommand('fail', ['--id', String(id), '--reason', reason, '--stage', 'browser_process', '--submit-attempted'])
+      const status = asObject(failed['job'])['status']
+      return { ok: false, status, stage: 'browser_process', error: reason, job: failed['job'] }
     }
     const browser = asObject(browserOutcome.result)
     const diagnostic = stringValue(browser['diagnosticPath'])
@@ -232,7 +243,10 @@ async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
     }
     const remoteId = stringValue(browser['remoteMaterialId'] ?? browser['remote_material_id'])
     if (browser['status'] === 'succeeded' && remoteId) {
-      const completed = await queueCommand('complete', ['--id', String(id), '--remote-material-id', remoteId])
+      const completed = await queueCommand('complete', [
+        '--id', String(id), '--remote-material-id', remoteId, '--verification-name', verificationName,
+        ...(browser['verificationNameApplied'] === true ? [] : ['--keep-material-name'])
+      ])
       return { ok: true, status: 'succeeded', stage: browser['stage'], job: completed['job'], remoteMaterialId: remoteId }
     }
     const reason = stringValue(browser['reason']) || '千川未返回可确认的素材标识'
@@ -242,14 +256,16 @@ async function runOneUploadCore(rawJobId: unknown): Promise<Json> {
     if (browser['submitAttempted'] === true || browser['status'] === 'needs_review') failArgs.push('--submit-attempted')
     if (browser['manualActionRequired'] === true) failArgs.push('--manual-action-required')
     const failed = await queueCommand('fail', failArgs)
-    return { ok: false, status: asObject(failed['job'])['status'] ?? browser['status'] ?? 'failed', stage: browser['stage'],
+    const status = asObject(failed['job'])['status'] ?? browser['status'] ?? 'failed'
+    return { ok: false, status, stage: browser['stage'],
       manualActionRequired: browser['manualActionRequired'] === true, error: reason, screenshotPath: screenshot, job: failed['job'] }
   } catch (error) {
     const reason = String(error)
     if (claimed) {
       try {
         // claim 之后的未知异常可能发生在平台提交后，按待核查隔离。
-        await queueCommand('fail', ['--id', String(id), '--reason', reason, '--stage', 'orchestration', '--submit-attempted'])
+        const failed = await queueCommand('fail', ['--id', String(id), '--reason', reason, '--stage', 'orchestration', '--submit-attempted'])
+        return { ok: false, status: asObject(failed['job'])['status'], stage: 'orchestration', error: reason, job: failed['job'] }
       } catch {
         // 队列中仍是 uploading；下次启动由队列恢复逻辑隔离。
       }
@@ -303,16 +319,14 @@ async function refreshMaterialStatusCore(rawJobId: unknown): Promise<Json> {
         Number(row['qianchuan_account_id']) === qcId)
       const advertiserId = stringValue(binding?.['qc_id'])
       if (!/^\d{8,20}$/.test(advertiserId)) throw new Error('该账号没有已核实的千川广告主 ID')
-      const dedicated = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-      const accountBrowser = dedicated ? null : await existingManagedBrowserConnection(`account-${accountId}`)
-      const connection = dedicated ?? accountBrowser
-      if (!connection) throw new Error('目标千川账户的专属浏览器未打开')
+      const preparation = await prepareSharedQianchuanWorkbench(qcId, advertiserId, false)
+      const connection = preparation.connection
+      if (!connection) throw new Error(preparation.reason || '共享千川工作台尚未就绪')
       const args = [
         '--db', getClientPaths().databasePath, '--job-id', String(job['id']),
         '--profile-path', connection.profilePath, '--cdp-port', String(connection.port),
         '--advertiser-id', advertiserId
       ]
-      if (accountBrowser) args.push('--douyin-account-id', String(accountId))
       const outcome = await runEngineCommand('qianchuan_material_status.py', args)
       if (!outcome.ok) throw new Error(outcome.error ?? '千川素材判定读取失败')
       const result = asObject(outcome.result)
@@ -381,7 +395,7 @@ export function registerQianchuanUploadIpc(): void {
     const id = jobIdFrom(params?.id)
     const job = await readJob(id)
     const resolved = await queueCommand('resolve-review-absent', ['--id', String(id), '--note', note])
-    await unblockAfterManualReview(numericField(job, 'qianchuanAccountId', 'qianchuan_account_id'))
+    resumeVerifiedAccountUploads(numericField(job, 'qianchuanAccountId', 'qianchuan_account_id'))
     return resolved
   }))
   ipcMain.handle('qianchuan:upload:reviewPresent', (_event, params: { id: unknown; remoteMaterialId: unknown }) => reply(async () => {
@@ -393,7 +407,7 @@ export function registerQianchuanUploadIpc(): void {
     await queueCommand('event', ['--id', String(id), '--stage', 'manual_review', '--outcome', 'remote_present',
       '--reason', `人工在千川确认素材 ID：${remoteId}`])
     const completed = await queueCommand('complete', ['--id', String(id), '--remote-material-id', remoteId])
-    await unblockAfterManualReview(numericField(job, 'qianchuanAccountId', 'qianchuan_account_id'))
+    resumeVerifiedAccountUploads(numericField(job, 'qianchuanAccountId', 'qianchuan_account_id'))
     return completed
   }))
   ipcMain.handle('qianchuan:upload:quotaConfig', (_event, accountId?: unknown) => reply(() =>
@@ -437,9 +451,6 @@ async function schedulerTick(): Promise<void> {
   schedulerRunning = true
   try {
     await queueCommand('recover-interrupted', ['--older-than-minutes', '30'])
-    const review = await queueCommand('review-accounts')
-    const reviewBlocked = new Set((Array.isArray(review['qianchuanAccountIds'])
-      ? review['qianchuanAccountIds'] as unknown[] : []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))
     const duePage = async (afterId: number): Promise<Json[]> => {
       const result = await queueCommand('jobs', [
         '--status', 'queued', '--due-only', '--after-id', String(afterId), '--limit', '500'
@@ -455,36 +466,15 @@ async function schedulerTick(): Promise<void> {
     const today = new Date().toLocaleDateString('sv-SE')
     const ordered = rows
     const processed = new Set<number>()
-    let targetRows: Json[] | null = null
-    const browserAvailability = new Map<string, boolean>()
-    const hasBrowser = async (key: string): Promise<boolean> => {
-      if (!browserAvailability.has(key)) {
-        browserAvailability.set(key, Boolean(await existingManagedBrowserConnection(key)))
-      }
-      return browserAvailability.get(key) === true
-    }
-    for (const job of ordered) {
+    const waitingAccounts = new Set<number>()
+    jobsLoop: for (const job of ordered) {
       const jobId = jobIdFrom(job['id'])
       if (processed.has(jobId)) continue
       if (stringValue(job['scheduledDate']) > today) continue
       const retryAt = stringValue(job['nextRetryAt'])
       if (retryAt && retryAt > new Date().toLocaleString('sv-SE').replace(' ', 'T')) continue
       const qcId = numericField(job, 'qianchuanAccountId', 'qianchuan_account_id')
-      if (schedulerBlockedQianchuanAccounts.has(qcId) || reviewBlocked.has(qcId)) continue
-      let available = await hasBrowser(`qianchuan-${qcId}`)
-      if (!available) {
-        const accountId = numericField(job, 'accountId', 'account_id')
-        if (!targetRows) {
-          const targets = await queueCommand('targets')
-          targetRows = Array.isArray(targets['rows']) ? targets['rows'] as Json[] : []
-        }
-        const binding = targetRows.find((row) => Number(row['account_id']) === accountId &&
-          Number(row['qianchuan_account_id']) === qcId)
-        if (/^\d{8,20}$/.test(stringValue(binding?.['qc_id']))) {
-          available = await hasBrowser(`account-${accountId}`)
-        }
-      }
-      if (!available) continue
+      if (schedulerBlockedQianchuanAccounts.has(qcId) || waitingAccounts.has(qcId)) continue
       const group = ordered.filter((candidate) =>
         !processed.has(jobIdFrom(candidate['id'])) &&
         candidate['status'] === 'queued' &&
@@ -497,23 +487,23 @@ async function schedulerTick(): Promise<void> {
       ).slice(0, 10)
       group.forEach((candidate) => processed.add(jobIdFrom(candidate['id'])))
       // 计划页须逐件核对投放商品、素材所属商品及上传回执；旧素材库批量入口不再调用。
-      // 每件素材各自取得远端 ID；出现待核查时停止本组后续上传。
-      const outcomes: Json[] = []
+      // 每件素材独立保存回执；旧素材结果不明时继续本组的其他素材。
       for (const candidate of group) {
-        const single = await runOneUpload(candidate['id'])
-        outcomes.push(single)
-        if (single['status'] === 'needs_review' || single['manualActionRequired'] === true) break
-      }
-      for (const outcome of outcomes) {
-        if (outcome['status'] === 'needs_review' || outcome['manualActionRequired'] === true) {
+        const outcome = await runOneUpload(candidate['id'])
+        if (outcome['status'] === 'deferred') {
+          if (outcome['loginRequired'] === true) break jobsLoop
+          if (outcome['stage'] === 'browser_preflight') waitingAccounts.add(qcId)
+          break
+        }
+        const stage = stringValue(outcome['stage'])
+        const error = stringValue(outcome['error'])
+        if (outcome['manualActionRequired'] === true ||
+          (outcome['ok'] === false && (/登录|验证码|无权限/.test(error) || /login|captcha/.test(stage)))) {
           schedulerBlockedQianchuanAccounts.add(qcId)
           break
         }
-        if (outcome['ok'] !== false || outcome['status'] === 'deferred') continue
-        const stage = stringValue(outcome['stage'])
-        const error = stringValue(outcome['error'])
-        if (/登录|验证码|无权限/.test(error) || /login|captcha/.test(stage)) {
-          schedulerBlockedQianchuanAccounts.add(qcId)
+        if (outcome['ok'] === false && ['connect', 'profile', 'account', 'navigate'].includes(stage)) {
+          waitingAccounts.add(qcId)
           break
         }
       }

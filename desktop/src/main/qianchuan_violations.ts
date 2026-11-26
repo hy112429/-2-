@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync } from 'fs'
 import { basename, isAbsolute, join, relative, resolve } from 'path'
 import { getClientPaths } from './app-dirs'
 import { runEngineCommand } from './engine'
-import { existingManagedBrowserConnection } from './external_browser'
+import { existingSharedQianchuanBrowser } from './qianchuan_browser_session'
 import { releaseQianchuanAccount, reserveQianchuanAccount } from './qianchuan_account_lock'
 
 type Data = Record<string, unknown>
@@ -25,8 +25,8 @@ async function command(action: string, args: string[] = [], allowBusinessFailure
 }
 
 async function connectionArgs(qcId: number): Promise<string[]> {
-  const connection = await existingManagedBrowserConnection(`qianchuan-${qcId}`)
-  if (!connection) throw new Error(`千川账户 ${qcId} 的专属浏览器未连接，请先打开并登录`)
+  const connection = await existingSharedQianchuanBrowser()
+  if (!connection) throw new Error('请先打开并登录共享千川浏览器')
   return ['--qianchuan-account-id', String(qcId), '--profile-path', connection.profilePath,
     '--cdp-port', String(connection.port)]
 }

@@ -186,8 +186,14 @@ class SelectionCandidateFilterTests(unittest.TestCase):
     def test_commission_range_rejects_confirm_without_result_chip(self):
         page = MagicMock()
         page.is_closed.return_value = False
+        minimum = MagicMock()
+        minimum.count.return_value = 1
+        minimum.input_value.return_value = "10"
+        maximum = MagicMock()
+        maximum.count.return_value = 1
+        maximum.input_value.return_value = "50"
         menu = MagicMock()
-        menu.locator.return_value.count.return_value = 1
+        menu.locator.side_effect = [minimum, maximum]
         menu.get_by_text.return_value.count.return_value = 1
         with patch.object(browser_cdp, "_wait_filter_dropdown_closed"), \
              patch.object(browser_cdp, "_wait_filter_summary_text", return_value=False), \
@@ -203,8 +209,14 @@ class SelectionCandidateFilterTests(unittest.TestCase):
     def test_commission_range_accepts_result_chip_after_click_timeout(self):
         page = MagicMock()
         page.is_closed.return_value = False
+        minimum = MagicMock()
+        minimum.count.return_value = 1
+        minimum.input_value.return_value = "10"
+        maximum = MagicMock()
+        maximum.count.return_value = 1
+        maximum.input_value.return_value = "50"
         menu = MagicMock()
-        menu.locator.return_value.count.return_value = 1
+        menu.locator.side_effect = [minimum, maximum]
         menu.get_by_text.return_value.count.return_value = 1
         with patch.object(browser_cdp, "_wait_filter_dropdown_closed"), \
              patch.object(browser_cdp, "_wait_filter_summary_text", side_effect=[False, True]), \
@@ -235,6 +247,17 @@ class SelectionCandidateFilterTests(unittest.TestCase):
             "allianceRank": [promotion_row("rank-bad", ("1", "201", "302"), 5, 4.8)],
             "selectionSquare": [promotion_row("square-blocked", ("1", "202", "309"), 10, 4.9)],
         }
+        for source_rows in rows.values():
+            for row in source_rows:
+                category = row["base_model"]["product_info"].get("category", {})
+                category_ids = [category[key] for key in ("first", "second", "third")]
+                row["_sourceCategory"] = {
+                    "categoryIds": category_ids,
+                    "id": category_ids[-1],
+                    "level": 3,
+                    "selected": True,
+                    "selectionConfirmed": True,
+                }
         membership = {key: {row["product_id"] for row in values} for key, values in rows.items()}
         result = browser_cdp._visible_source_candidate_result(
             None,
@@ -257,7 +280,8 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertIn("rank-bad", rejected)
         self.assertIn("佣金率 5 低于设定下限 10", rejected["rank-bad"]["thresholdReasons"])
         self.assertIn("square-blocked", rejected)
-        self.assertIn("命中当前设置中排除的类目", rejected["square-blocked"]["thresholdReasons"])
+        self.assertEqual(rejected["square-blocked"]["categoryStatus"], "unknown")
+        self.assertTrue(rejected["square-blocked"]["thresholdReasons"])
         self.assertEqual(result["candidates"][0]["sourceKey"], "hotSpot")
         self.assertEqual(result["candidates"][0]["sourcePolicy"], "hotspot_category_and_shared_threshold_recheck")
 
@@ -290,7 +314,7 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertEqual(candidates, [])
         self.assertEqual([item["productId"] for item in rejected], ["hot-low"])
         self.assertIn("佣金率 1 低于设定下限 10", rejected[0]["thresholdReasons"])
-        self.assertIn("体验分 2 低于阈值 4.5", rejected[0]["thresholdReasons"])
+        self.assertIn("体验分 2 低于设定阈值 4.5", rejected[0]["thresholdReasons"])
 
     def test_rank_keeps_configured_thresholds_while_square_rechecks_them_locally(self):
         rank = promotion_row("rank-low", ("1", "201", "301"), 5, 4.8)
@@ -342,19 +366,19 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertEqual(evidence["status"], "known")
         self.assertEqual(evidence["categorySource"], "material_list")
         self.assertEqual(evidence["categoryIds"], ["1", "201", "201__RC_CASCADER_SPLIT__301"])
-        page = type("FakePage", (), {"evaluate": lambda self, script, args: [
+        page = type("FakePage", (), {"evaluate": lambda self, script, *args: [
             {"index": 0, "name": "分类", "categoryId": "1", "selected": True}
         ]})()
         tabs = browser_cdp._source_category_tabs(page, "hotSpot", tree)
         self.assertEqual(tabs[0]["categoryIds"], ["1"])
         self.assertEqual(tabs[0]["level"], 1)
         named_tree = [{"id": "1", "name": "分类", "children": []}]
-        name_only_page = type("NameOnlyPage", (), {"evaluate": lambda self, script, args: [
+        name_only_page = type("NameOnlyPage", (), {"evaluate": lambda self, script, *args: [
             {"index": 0, "name": "分类", "categoryId": "", "selected": False}
         ]})()
         name_only_tabs = browser_cdp._source_category_tabs(name_only_page, "hotSpot", named_tree)
-        self.assertEqual(name_only_tabs[0]["status"], "request_pending")
-        self.assertEqual(name_only_tabs[0]["categoryIds"], ["1"])
+        self.assertEqual(name_only_tabs[0]["status"], "unresolved")
+        self.assertEqual(name_only_tabs[0]["categoryIds"], [])
 
     def test_general_square_category_paths_skip_excluded_levels_before_query(self):
         settings = self.settings(
@@ -414,10 +438,12 @@ class SelectionCandidateFilterTests(unittest.TestCase):
              patch.object(browser_cdp, "_apply_one_category_and_collect_candidates", side_effect=collect), \
              patch.object(browser_cdp, "_page_applied_filter_signature", return_value=""), \
              patch.object(browser_cdp, "_can_reuse_applied_non_category_filters", return_value=True), \
-             patch.object(browser_cdp, "_get_cached_material_list", return_value=None), \
+             patch.object(browser_cdp, "_get_cached_material_list", return_value={
+                 "data": {"summary_promotions": [{"product_id": "1", "title": "商品"}]}
+             }), \
              patch.object(browser_cdp, "_rendered_material_payload", return_value={}), \
-             patch.object(browser_cdp, "_promotion_items", return_value=[]), \
-             patch.object(browser_cdp, "_scroll_selection_square_rows", return_value=([], [])), \
+             patch.object(browser_cdp, "_promotion_items", side_effect=lambda payload: payload["data"]["summary_promotions"]), \
+             patch.object(browser_cdp, "_scroll_selection_square_rows", return_value=([], [], False)), \
              patch.object(browser_cdp, "_row_category_evidence", return_value={"status": "known", "categoryIds": ["1", "102", "102__RC_CASCADER_SPLIT__303"]}):
             rows, _result = browser_cdp._collect_selection_square_rows(page, settings)
 
@@ -524,7 +550,10 @@ class SelectionCandidateFilterTests(unittest.TestCase):
 
     def test_general_mode_accepts_source_category_for_root_only_exclusions(self):
         row = promotion_row("source-level", None, 3, 3.1)
-        row["_sourceCategory"] = {"name": "允许类目", "id": "1", "categoryIds": ["1"], "level": 1}
+        row["_sourceCategory"] = {
+            "name": "允许类目", "id": "1", "categoryIds": ["1"], "level": 1,
+            "selected": True, "selectionConfirmed": True,
+        }
         page = type("FakePage", (), {"context": object()})()
         settings = self.settings(
             thresholds={},
@@ -577,6 +606,11 @@ class SelectionCandidateFilterTests(unittest.TestCase):
 
     def test_detail_reads_stop_after_target_and_leave_checkpoint_cursor(self):
         rows = [promotion_row(str(index), None, 8, 4.8) for index in range(1, 41)]
+        for row in rows:
+            row["_sourceCategory"] = {
+                "categoryIds": ["1"], "id": "1", "level": 1,
+                "selected": True, "selectionConfirmed": True,
+            }
         page = type("FakePage", (), {"context": object()})()
         with patch.object(browser_cdp, "_probe_source_card_category", return_value={
             "status": "category_from_source_card", "categoryIds": ["1", "201", "301"],
@@ -597,7 +631,7 @@ class SelectionCandidateFilterTests(unittest.TestCase):
 
     def test_scrolled_react_cards_supply_new_id_without_extra_api_request(self):
         page = type("FakePage", (), {
-            "evaluate": lambda self, script: {"moved": True, "kind": "card_ancestor", "top": 800, "height": 2000},
+            "evaluate": lambda self, script, *args: {"moved": True, "kind": "card_ancestor", "top": 800, "height": 2000},
             "wait_for_timeout": lambda self, ms: None,
         })()
         row = promotion_row("123456789", ("1", "201", "301"), 8, 4.8)
@@ -606,7 +640,7 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         ), patch.object(browser_cdp, "_rendered_material_payload", return_value={
             "data": {"summary_promotions": [row]}
         }):
-            rows, reads = browser_cdp._scroll_selection_square_rows(page, self.settings(), set(), max_steps=1)
+            rows, reads, _limited = browser_cdp._scroll_selection_square_rows(page, self.settings(), set(), max_steps=1)
         self.assertEqual([item["product_id"] for item in rows], ["123456789"])
         self.assertEqual(rows[0]["_categorySourceHint"], "react_card")
         self.assertEqual(reads[0]["reactNewProductIds"], 1)

@@ -3,7 +3,11 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { onProductCaptured } from './probe'
 import { runEngineCommand, runScript } from './engine'
-import { commandManagedBrowser, validateManagedProfilePath } from './external_browser'
+import {
+  commandManagedBrowser,
+  inspectManagedBrowserPages,
+  validateManagedProfilePath
+} from './external_browser'
 import { getClientPaths, getDownloadDir } from './app-dirs'
 import { withCartDownloadSlot } from './cart_download_slots'
 
@@ -21,6 +25,7 @@ import { withCartDownloadSlot } from './cart_download_slots'
  * 否则前端只渲染应用壳、不发起 pack_detail。构造规则见 buildDetailUrl。
  */
 
+const BAIYING_SELECTION_LIBRARY = 'https://buyin.jinritemai.com/dashboard/merch-picking-library'
 const DETAIL_ROUTE = 'https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting'
 
 /** 单商品最大等待时间：等待详情接口响应 */
@@ -357,7 +362,7 @@ async function resolvePromotionOwner(productId: string, accounts: BaiyingCapture
 
 const CART_DOWNLOAD_ACTIVE = new Set<string>()
 const CART_DOWNLOAD_TAILS = new Map<number, Promise<void>>()
-const CART_DOWNLOAD_JOBS = new Map<string, Promise<void>>()
+let cartCollectorTail = Promise.resolve()
 let cartDownloadTimer: ReturnType<typeof setInterval> | null = null
 let cartDownloadSchedulerRunning = false
 
@@ -410,7 +415,44 @@ async function existingCartVideos(dbPath: string, accountId: number, productId: 
   return { videoIds: result.videoIds ?? [], files: result.files ?? [] }
 }
 
-/** 加车成功后下载同款作品；状态落库，重启后可续做，失败不回滚加车。 */
+// 不同素材归属账号可以复用同一采集浏览器，页面命令串行，文件下载仍由原工作槽控制。
+function withCartCollector<T>(work: () => Promise<T>): Promise<T> {
+  const result = cartCollectorTail.then(work)
+  cartCollectorTail = result.then(() => undefined, () => undefined)
+  return result
+}
+
+async function findCartCollectors(accounts: BaiyingCaptureAccount[]): Promise<Array<{
+  accountId: number; profilePath: string; baiyingOpen: boolean
+}>> {
+  const available = []
+  const configured = []
+  const profileErrors = []
+  for (const account of accounts) {
+    const options = { profileKey: `account-${account.id}`, profilePath: account.profilePath }
+    try {
+      const profilePath = validateManagedProfilePath(options.profileKey, options.profilePath)
+      const { inspectable, baiyingOpen } = await inspectManagedBrowserPages(options)
+      configured.push({ accountId: account.id, options, profilePath })
+      if (inspectable) available.push({ accountId: account.id, profilePath, baiyingOpen })
+    } catch (error) {
+      profileErrors.push(`采集账号 ${account.id}：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (available.length) return available.sort((a, b) => Number(b.baiyingOpen) - Number(a.baiyingOpen))
+
+  const first = configured[0]
+  if (!first) throw new Error(profileErrors.join('；') || '没有可用的已配置百应采集账号')
+  try {
+    await commandManagedBrowser('open', { url: BAIYING_SELECTION_LIBRARY }, first.options)
+  } catch (error) {
+    throw new Error(`打开采集账号 ${first.accountId} 的百应浏览器失败：${error instanceof Error ? error.message : String(error)}`)
+  }
+  console.info(`[加车后视频] 已打开采集账号 ${first.accountId} 的百应浏览器，继续检查已有登录态`)
+  return [{ accountId: first.accountId, profilePath: first.profilePath, baiyingOpen: true }]
+}
+
+/** 加车成功后采集同款作品，按原账号记录下载和去重，失败不回滚加车。 */
 async function runCartVideoDownload(accountId: number, productId: string, commodityId: string, minimumUniqueCount = 0): Promise<void> {
   if (!Number.isSafeInteger(accountId) || accountId < 1 || !/^\d{8,20}$/.test(productId)) {
     throw new Error('加车下载的账号或商品 ID 无效')
@@ -427,9 +469,9 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
   let failure = ''
   let sourceExhausted = false
   try {
-    const account = (await loadBaiyingCaptureAccounts()).find((row) => row.id === accountId)
-    if (!account) throw new Error(`选品账号 ${accountId} 已停用或不存在`)
-    const profilePath = validateManagedProfilePath(`account-${accountId}`, account.profilePath)
+    const accounts = (await loadBaiyingCaptureAccounts()).sort((a, b) => a.id - b.id)
+    const owner = accounts.find((row) => row.id === accountId)
+    if (!owner) throw new Error(`素材归属账号 ${accountId} 已停用或不存在`)
     const existing = await existingCartVideos(dbPath, accountId, productId)
     const downloadedIds = new Set(existing.videoIds)
     if (existing.files.length) {
@@ -454,60 +496,87 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
     if (uniqueCount < target) {
       const attempt = Number((claim['job'] as { attemptCount?: number } | undefined)?.attemptCount ?? 1)
       const candidateLimit = Math.min(500, target + 40 * Math.max(1, attempt))
-      const args = ['--db', dbPath, '--account-id', String(accountId), '--product-id', productId,
-        '--profile-path', profilePath, '--candidate-limit', String(candidateLimit)]
-      if (/^\d{8,20}$/.test(commodityId)) args.push('--commodity-id', commodityId)
-      const discovered = await runScript('baiying_promotion_videos.py', {
-        internal: true, args, onEvent: () => undefined
-      }).promise
-      if (!discovered.ok || !discovered.result) throw new Error(discovered.error ?? '百应没有返回带货视频')
-      const found = discovered.result as { available?: number; videos?: Array<{ videoId: string; url: string; publishTime?: number }> }
-      const videos = Array.isArray(found.videos) ? found.videos : []
-      availableCount = Math.max(videos.length, Number(found.available ?? videos.length))
-      sourceExhausted = availableCount <= candidateLimit || videos.length < candidateLimit
-      const accountRoot = account.downloadPath || join(getDownloadDir(), safePathSegment(account.name, `账号-${accountId}`))
+      const collectors = await withCartCollector(() => findCartCollectors(accounts))
+      const candidateIds = new Set<string>()
+      const accountRoot = owner.downloadPath || join(getDownloadDir(), safePathSegment(owner.name, `账号-${accountId}`))
       const folder = join(accountRoot, cartDownloadDate(), productId)
-      for (const [index, video] of videos.entries()) {
+      let previousDiscoveryError = ''
+      sourceExhausted = true
+      for (const collector of collectors) {
         if (uniqueCount >= target) break
-        if (!/^\d{8,25}$/.test(video.videoId) || !/^https:\/\//.test(video.url) || downloadedIds.has(video.videoId)) continue
-        const task = {
-          id: `cart-${accountId}-${productId}-${video.videoId}`,
-          product_id: productId, account_id: accountId, verify_video: true,
-          visual_dedupe: true, url: video.url,
-          dest: cartDownloadDestination(folder, productId, video.videoId, index + 1, video.publishTime)
+        const collectorId = collector.accountId
+        const args = ['--db', dbPath, '--account-id', String(accountId), '--product-id', productId,
+          '--profile-path', collector.profilePath, '--candidate-limit', String(candidateLimit)]
+        // 推广 ID 由当前采集会话自己确认，原账号的旧 ID 不能交给另一个账号。
+        if (collectorId === accountId && /^\d{8,20}$/.test(commodityId)) args.push('--commodity-id', commodityId)
+        const outcome = await withCartCollector(() => runScript('baiying_promotion_videos.py', {
+          internal: true, args, onEvent: () => undefined
+        }).promise)
+        const found = outcome.result as {
+          ok?: boolean; productId?: string; available?: number
+          videos?: Array<{ videoId: string; url: string; publishTime?: number }>
+        } | undefined
+        if (!outcome.ok || found?.ok !== true || found.productId !== productId || !Array.isArray(found.videos)) {
+          const reason = outcome.error ?? '百应未确认目标商品的同款视频响应'
+          const accountError = `采集账号 ${collectorId}：${reason}`
+          failure ||= accountError
+          sourceExhausted = false
+          console.warn(`[加车后视频] 归属账号 ${accountId} 商品 ${productId}：${accountError}`)
+          if (reason === previousDiscoveryError || /11001|限流|频控|冷却|验证码|扫码|安全验证|too many requests/i.test(reason)) break
+          previousDiscoveryError = reason
+          continue
         }
-        let skipReason = ''
-        const outcome = await runScript('download_queue.py', {
-          internal: true, args: ['--db', dbPath, '--workers', '1', '--max-retries', '2'],
-          stdinJson: [task],
-          onEvent: (event) => {
-            const taskEvent = event as unknown as { type: string; status?: string; message?: string }
-            if (taskEvent.type === 'task' && taskEvent.status === 'skipped') {
-              skipReason = taskEvent.message ?? ''
-            }
+        previousDiscoveryError = ''
+        const videos = found.videos
+        for (const video of videos) {
+          if (/^\d{8,25}$/.test(video.videoId)) candidateIds.add(video.videoId)
+        }
+        const reported = Math.max(videos.length, Number(found.available ?? videos.length))
+        availableCount = Math.max(availableCount, reported, candidateIds.size)
+        sourceExhausted &&= reported <= candidateLimit
+        console.info(`[加车后视频] 归属账号 ${accountId} 商品 ${productId}：采集账号 ${collectorId} 返回 ${videos.length} 条同款视频`)
+        for (const [index, video] of videos.entries()) {
+          if (uniqueCount >= target) break
+          if (!/^\d{8,25}$/.test(video.videoId) || !/^https:\/\//.test(video.url) || downloadedIds.has(video.videoId)) continue
+          const task = {
+            id: `cart-${accountId}-${productId}-${video.videoId}`,
+            product_id: productId, account_id: accountId, verify_video: true,
+            visual_dedupe: true, url: video.url,
+            dest: cartDownloadDestination(folder, productId, video.videoId, index + 1, video.publishTime)
           }
-        }).promise
-        if (!outcome.ok) {
-          failure ||= outcome.error ?? `视频 ${video.videoId} 下载失败`
-          continue
-        }
-        const queue = outcome.result as { data?: { success?: number; skipped?: number } } | undefined
-        if (queue?.data?.skipped) {
+          let skipReason = ''
+          const outcome = await runScript('download_queue.py', {
+            internal: true, args: ['--db', dbPath, '--workers', '1', '--max-retries', '2'],
+            stdinJson: [task],
+            onEvent: (event) => {
+              const taskEvent = event as unknown as { type: string; status?: string; message?: string }
+              if (taskEvent.type === 'task' && taskEvent.status === 'skipped') {
+                skipReason = taskEvent.message ?? ''
+              }
+            }
+          }).promise
+          if (!outcome.ok) {
+            failure ||= outcome.error ?? `视频 ${video.videoId} 下载失败`
+            continue
+          }
+          const queue = outcome.result as { data?: { success?: number; skipped?: number } } | undefined
+          if (queue?.data?.skipped) {
+            downloadedIds.add(video.videoId)
+            console.info(`[加车后视频] 账号 ${accountId} 商品 ${productId}：视频 ${video.videoId} ${skipReason || '已跳过'}，继续下一条`)
+            continue
+          }
+          if (queue?.data?.success !== 1) {
+            failure ||= `视频 ${video.videoId} 没有取得明确的下载成功结果`
+            continue
+          }
+          const registered = await existingCartVideos(dbPath, accountId, productId)
+          if (!registered.videoIds.includes(video.videoId)) {
+            failure ||= `视频 ${video.videoId} 文件未登记到同账号素材库`
+            continue
+          }
           downloadedIds.add(video.videoId)
-          console.info(`[加车后视频] 账号 ${accountId} 商品 ${productId}：视频 ${video.videoId} ${skipReason || '已跳过'}，继续下一条`)
-          continue
+          uniqueCount += 1
         }
-        if (queue?.data?.success !== 1) {
-          failure ||= `视频 ${video.videoId} 没有取得明确的下载成功结果`
-          continue
-        }
-        const registered = await existingCartVideos(dbPath, accountId, productId)
-        if (!registered.videoIds.includes(video.videoId)) {
-          failure ||= `视频 ${video.videoId} 文件未登记到同账号素材库`
-          continue
-        }
-        downloadedIds.add(video.videoId)
-        uniqueCount += 1
       }
     }
     console.info(`[加车后视频] 账号 ${accountId} 商品 ${productId}：不同内容 ${uniqueCount}/${target}，候选 ${availableCount}`)
@@ -518,7 +587,7 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
     '--unique-count', String(uniqueCount), '--available-count', String(availableCount), '--error', failure,
     ...(sourceExhausted ? ['--source-exhausted'] : [])
   ])
-  if (failure) throw new Error(failure)
+  if (failure && uniqueCount < target) throw new Error(failure)
 }
 
 /** 选品回调只负责触发，视频下载与后续选品、图转视频和发布并行。 */
@@ -532,11 +601,9 @@ export function fireCartVideoDownload(accountId: number, productId: string, comm
     .catch((error) => console.error(`[加车后视频] 账号 ${accountId} 商品 ${productId}：${error instanceof Error ? error.message : String(error)}`))
     .finally(() => {
       CART_DOWNLOAD_ACTIVE.delete(key)
-      CART_DOWNLOAD_JOBS.delete(key)
       if (CART_DOWNLOAD_TAILS.get(accountId) === current) CART_DOWNLOAD_TAILS.delete(accountId)
     })
   CART_DOWNLOAD_TAILS.set(accountId, current)
-  CART_DOWNLOAD_JOBS.set(key, current)
 }
 
 async function cartDownloadSchedulerTick(): Promise<void> {
@@ -561,21 +628,19 @@ export function startCartVideoDownloadScheduler(): void {
   setTimeout(() => { void cartDownloadSchedulerTick() }, 15_000)
 }
 
-/** 发布后先等同商品的加车下载结束，再决定是否需要调用千川接口重新下载。 */
-export async function waitForCartVideoDownload(accountId: number, productId: string): Promise<void> {
-  await CART_DOWNLOAD_JOBS.get(`${accountId}:${productId}`)
-}
-
-/** 发布后缺素材时按原账号补下载；远端合并重复素材时可追加一个新内容。 */
-export async function retryCartVideoDownload(accountId: number, productId: string, additionalUnique = 0): Promise<void> {
-  await waitForCartVideoDownload(accountId, productId)
-  const owner = await resolvePromotionOwner(productId, await loadBaiyingCaptureAccounts())
-  if (!owner) throw new Error('发布商品缺少可核验的选品账号，已停止补下载')
-  if (owner.account.id !== accountId) throw new Error('商品选品账号与发布账号不一致，已停止补下载')
-  const current = await cartState('get', accountId, productId)
-  const job = current['job'] as { uniqueCount?: number } | null
-  const requested = additionalUnique > 0 ? Number(job?.uniqueCount ?? 0) + additionalUnique : 0
-  await runCartVideoDownload(accountId, productId, owner.commodityId, requested)
+/** 先登记续采目标，再交给原下载队列，确保重启后能恢复。 */
+export async function scheduleCartVideoTopUp(
+  accountId: number, productId: string, job: Record<string, unknown> | null,
+  accountLimit: number, additionalUnique: number
+): Promise<void> {
+  if (job?.['status'] === 'running' || CART_DOWNLOAD_ACTIVE.has(`${accountId}:${productId}`)) return
+  const target = Math.min(500, Math.max(accountLimit, Number(job?.['uniqueCount'] ?? 0) + additionalUnique))
+  if (job?.['status'] === 'completed' && Number(job['uniqueCount']) >= target) return
+  const commodityId = String(job?.['commodityId'] ?? '')
+  if (!job || target > Number(job['targetCount'])) {
+    await cartState('schedule', accountId, productId, ['--commodity-id', commodityId, '--target-count', String(target)])
+  }
+  fireCartVideoDownload(accountId, productId, commodityId, target)
 }
 
 export async function getCartVideoDownloadStatus(accountId: number, productId: string): Promise<Record<string, unknown> | null> {

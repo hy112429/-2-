@@ -23,7 +23,7 @@ class VideoVisualDedupeTests(unittest.TestCase):
             "mostly-same": original[:8] + different[:4],
             "separate-work": different,
         }
-        with patch("video_visual_dedupe.video_signature", side_effect=lambda path: signatures[str(path)]):
+        with patch("video_visual_dedupe.video_signature", side_effect=lambda path, samples: signatures[str(path)]):
             result = select_unique([], [
                 {"id": 1, "path": "first"},
                 {"id": 2, "path": "same-with-another-id"},
@@ -41,7 +41,7 @@ class VideoVisualDedupeTests(unittest.TestCase):
     def test_existing_upload_is_an_anchor_for_the_next_candidate(self) -> None:
         original = [frame(index) for index in range(12)]
         signatures = {"uploaded": original, "new-id": original, "unreadable": []}
-        with patch("video_visual_dedupe.video_signature", side_effect=lambda path: signatures[str(path)]):
+        with patch("video_visual_dedupe.video_signature", side_effect=lambda path, samples: signatures[str(path)]):
             result = select_unique([{"id": "job:20", "path": "uploaded"}], [
                 {"id": 6, "path": "new-id"}, {"id": 7, "path": "unreadable"}
             ], 1)
