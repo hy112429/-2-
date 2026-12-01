@@ -79,7 +79,7 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "bannedWords": DEFAULT_BANNED_WORDS,
     "bannedWordsSeedVersion": BANNED_WORDS_SEED_VERSION,
     "execution": {"publishMode": "自动", "pinTime": "", "randomIntervalMin": 1, "randomIntervalMax": 5},
-    "quota": {"perProductVideos": 10, "perAccountProducts": 5, "perAccountVideos": 50},
+    "quota": {"perProductVideos": 10, "perAccountVideos": 50},
 }
 
 
@@ -262,7 +262,90 @@ def load_settings(connection: sqlite3.Connection, account_id: Optional[int]) -> 
     return {"global": global_settings, "account": account_settings, "inherited": not bool(row)}
 
 
-def save_settings(connection: sqlite3.Connection, account_id: Optional[int], value: Any) -> Dict[str, Any]:
+def _account_publish_target(settings: Dict[str, Any]) -> Optional[int]:
+    overrides = settings.get("filterOverrides")
+    target = overrides.get("candidateLimit") if isinstance(overrides, dict) else None
+    # 兼容早期以字符串保存的账号目标。
+    if isinstance(target, str) and target.strip().isascii() and target.strip().isdecimal() and len(target.strip()) <= 3:
+        target = int(target)
+    return target if type(target) is int and 1 <= target <= 10 else None
+
+
+def _set_account_publish_target(settings: Dict[str, Any], target: Optional[int]) -> None:
+    stored = settings.get("filterOverrides")
+    if stored is not None and not isinstance(stored, dict):
+        raise ValueError("账号筛选设置无法读取")
+    overrides = dict(stored or {})
+    if target is None:
+        overrides.pop("candidateLimit", None)
+    else:
+        overrides["candidateLimit"] = target
+    if overrides:
+        settings["filterOverrides"] = overrides
+    else:
+        settings.pop("filterOverrides", None)
+
+
+def _write_settings(connection: sqlite3.Connection, settings_scope: str, value: Dict[str, Any]) -> None:
+    connection.execute(
+        "INSERT INTO selection_settings(scope_key, settings_json, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(scope_key) DO UPDATE SET settings_json=excluded.settings_json, updated_at=excluded.updated_at",
+        (settings_scope, json.dumps(value, ensure_ascii=False), now_text()),
+    )
+
+
+def list_account_publish_targets(connection: sqlite3.Connection) -> Dict[str, Any]:
+    rows = connection.execute(
+        "SELECT a.id, s.settings_json FROM accounts a "
+        "LEFT JOIN selection_settings s ON s.scope_key = 'account:' || a.id ORDER BY a.id"
+    ).fetchall()
+    return {"ok": True, "targets": [
+        {"accountId": row["id"], "target": _account_publish_target(json.loads(row["settings_json"] or "{}"))}
+        for row in rows
+    ]}
+
+
+def save_account_publish_targets(connection: sqlite3.Connection, changes: Any) -> Dict[str, Any]:
+    if not isinstance(changes, list):
+        raise ValueError("账号发布目标列表格式无效")
+    validated: dict[int, tuple[Optional[int], Optional[int]]] = {}
+    for change in changes:
+        if not isinstance(change, dict) or not {"accountId", "target", "expectedTarget"}.issubset(change):
+            raise ValueError("账号发布目标缺少必要字段")
+        account_id, target, expected = change["accountId"], change["target"], change["expectedTarget"]
+        if type(account_id) is not int or not 1 <= account_id <= 2**63 - 1 or account_id in validated:
+            raise ValueError("账号 ID 无效或重复")
+        if any(value is not None and (type(value) is not int or not 1 <= value <= 10)
+               for value in (target, expected)):
+            raise ValueError("单独发布目标须为 1–10 的整数")
+        validated[account_id] = (target, expected)
+
+    with connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for account_id, (target, expected) in validated.items():
+            key = scope_key(account_id)
+            row = connection.execute(
+                "SELECT s.settings_json FROM accounts a LEFT JOIN selection_settings s ON s.scope_key = ? WHERE a.id = ?",
+                (key, account_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"账号 ID {account_id} 已不存在，请刷新账号")
+            settings = json.loads(row["settings_json"] or "{}")
+            current = _account_publish_target(settings)
+            if current == target:
+                continue
+            if current != expected:
+                raise ValueError(f"账号 ID {account_id} 的发布目标已更新，请刷新账号后再保存")
+            _set_account_publish_target(settings, target)
+            _write_settings(connection, key, settings)
+    return {"ok": True, "targets": [
+        {"accountId": account_id, "target": target} for account_id, (target, _) in validated.items()
+    ]}
+
+
+def save_settings(
+    connection: sqlite3.Connection, account_id: Optional[int], value: Any, *, preserve_publish_target: bool = False,
+) -> Dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("设置内容必须是 JSON 对象")
     incoming_thresholds = value.get("thresholds") if account_id is None else (
@@ -423,12 +506,15 @@ def save_settings(connection: sqlite3.Connection, account_id: Optional[int], val
         value.setdefault("categoryMode", "inherit")
         if value.get("categoryMode") not in {"inherit", "auto", "manual"}:
             raise ValueError("账号类目模式必须是继承、自动或手动")
-    connection.execute(
-        "INSERT INTO selection_settings(scope_key, settings_json, updated_at) VALUES (?, ?, ?) "
-        "ON CONFLICT(scope_key) DO UPDATE SET settings_json=excluded.settings_json, updated_at=excluded.updated_at",
-        (settings_scope, json.dumps(value, ensure_ascii=False), now_text()),
-    )
-    connection.commit()
+    with connection:
+        if account_id is not None and preserve_publish_target:
+            connection.execute("BEGIN IMMEDIATE")
+            stored = connection.execute(
+                "SELECT settings_json FROM selection_settings WHERE scope_key = ?", (settings_scope,)
+            ).fetchone()
+            current = _account_publish_target(json.loads(stored[0])) if stored else None
+            _set_account_publish_target(value, current)
+        _write_settings(connection, settings_scope, value)
     return {"ok": True, "scope": settings_scope, "settings": value}
 
 
@@ -882,6 +968,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     get_parser.add_argument("--account-id", type=int)
     save_parser = commands.add_parser("save")
     save_parser.add_argument("--account-id", type=int)
+    save_parser.add_argument("--preserve-publish-target", action="store_true")
+    targets_parser = commands.add_parser("publish-targets")
+    targets_parser.add_argument("action", choices=("list", "save"))
     catalog_parser = commands.add_parser("catalog")
     catalog_parser.add_argument("action", choices=("get", "save", "filters-get", "filters-save", "selections-prune"))
     catalog_parser.add_argument("--mode", choices=("merge", "root-snapshot", "children"), default="merge")
@@ -905,7 +994,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw = sys.stdin.readline()
             if not raw:
                 raise ValueError("未收到设置 JSON")
-            return emit(save_settings(connection, args.account_id, json.loads(raw)))
+            return emit(save_settings(connection, args.account_id, json.loads(raw),
+                                      preserve_publish_target=args.preserve_publish_target))
+        if args.command == "publish-targets":
+            if args.action == "list":
+                return emit(list_account_publish_targets(connection))
+            raw = sys.stdin.readline()
+            if not raw:
+                raise ValueError("未收到账号发布目标 JSON")
+            return emit(save_account_publish_targets(connection, json.loads(raw)))
         if args.command == "catalog" and args.action == "get":
             seed_or_supplement_catalog(connection)
             return emit({"ok": True, "categories": read_effective_category_catalog(connection)})

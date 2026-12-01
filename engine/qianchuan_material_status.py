@@ -179,16 +179,22 @@ def refresh_status(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str
         raise ValueError("仅能查询已有远端素材 ID 的成功上传任务")
     qc_id = int(job["qianchuan_account_id"])
     account_id = int(job["account_id"])
-    binding = db.execute(
-        "SELECT q.qc_id FROM account_qianchuan aq "
-        "JOIN qianchuan_accounts q ON q.id=aq.qianchuan_row_id "
-        "WHERE aq.account_row_id=? AND q.id=?", (account_id, qc_id),
-    ).fetchone()
-    if binding is None or binding["qc_id"] != args.advertiser_id:
-        raise ValueError("上传任务的抖音账号与目标千川广告主绑定不一致")
+    principal_id = int(job["principal_account_id"] or 0)
+    advertiser_id = str(job["advertiser_id"] or "").strip()
+    if principal_id < 1 or not REMOTE_ID.fullmatch(advertiser_id):
+        raise ValueError("历史上传任务缺少主体和广告主快照，需人工核对后再查询")
+    if args.principal_account_id and args.principal_account_id != principal_id:
+        raise ValueError("所选主体与上传任务保存的主体不一致")
+    if args.advertiser_id != advertiser_id:
+        raise ValueError("所选广告主与上传任务保存的广告主不一致")
+    profile = db.execute("SELECT qc_id FROM qianchuan_accounts WHERE id=?", (qc_id,)).fetchone()
+    principal = db.execute("SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)).fetchone()
+    if not profile or str(profile["qc_id"] or "").strip() != advertiser_id or not principal:
+        raise ValueError("上传任务保存的主体或广告主档案已不存在或发生变化")
     if args.douyin_account_id and args.douyin_account_id != account_id:
         raise ValueError("浏览器资料目录与上传任务账号不一致")
-    port = read_verified_port(args.profile_path, args.cdp_port, qc_id, args.douyin_account_id)
+    port = read_verified_port(args.profile_path, args.cdp_port, qc_id,
+                              args.douyin_account_id, principal_id)
     if verifying and not begin_upload_verification(db, args.job_id, verification_name):
         return {"ok": True, "confirmed": False, "reason": "上传核验状态已发生变化"}
     from playwright.sync_api import sync_playwright
@@ -221,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile-path", type=Path, required=True)
     parser.add_argument("--cdp-port", type=int, required=True)
     parser.add_argument("--advertiser-id", required=True)
+    parser.add_argument("--principal-account-id", type=int, default=0)
     parser.add_argument("--douyin-account-id", type=int, default=0)
     parser.add_argument("--recover-upload", action="store_true")
     args = parser.parse_args(argv)

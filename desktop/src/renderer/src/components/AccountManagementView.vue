@@ -10,7 +10,7 @@ import { useAppRefresh } from '../utils/app_refresh'
  * 数据链路：
  *  - CRUD/统计/分组/千川 → engine:run 拉起 engine/account_manager.py
  *  - 账号级浏览器/登录态 → window.api.account.*（一账号一分区 + 指纹 + 加密备份）
- *  - 千川登录态 → 账号绑定页复用抖音账号的托管 Chrome profile，其他入口保留千川独立 profile
+ *  - 千川登录态 → 按百应账号绑定的主体 ID 使用独立托管 Chrome profile
  */
 
 // ---------------------------------------------------------------- 类型
@@ -21,6 +21,9 @@ interface AccountRow {
   platform: string
   douyin_id: string | null
   qianchuan_id: string | null
+  qianchuan_principal_id: number | null
+  qianchuan_principal_name: string | null
+  qianchuan_binding_state: string
   category: string | null
   selection_category: string
   success_count: number | null
@@ -35,6 +38,8 @@ interface AccountRow {
   qc_bind_count: number
   material_count: number
   pending_publish: number
+  today_douyin_published: number | null
+  today_qianchuan_published: number | null
   publish_rate: number | null
   karl_rate: number | null
   ad_count: number | null
@@ -59,6 +64,15 @@ interface QcRow {
   bound_account_ids: number[]
 }
 
+interface PrincipalRow {
+  id: number
+  name: string
+  subject: string | null
+  remark: string | null
+  bind_count: number
+  bound_account_ids: number[]
+}
+
 interface StatsRow {
   account_count: number
   grouped_count: number
@@ -74,21 +88,30 @@ interface AccountBrowserPageStatus {
 }
 
 const DB_PATH = 'D:\\software\\投广客户端\\data\\ad_client.db'
-const TABS = ['账号列表', '账号分组', '千川账户'] as const
+const TABS = ['账号列表', '账号分组', '主体千川账号', '广告主档案'] as const
 
-const props = defineProps<{ initialTab?: (typeof TABS)[number] }>()
+const props = defineProps<{ initialTab?: string }>()
+
+function normalizeTab(tab?: string): (typeof TABS)[number] {
+  if (tab === '千川账户') return '主体千川账号'
+  return TABS.includes(tab as (typeof TABS)[number]) ? tab as (typeof TABS)[number] : '账号列表'
+}
 
 // ---------------------------------------------------------------- 状态
 
-const activeTab = ref<(typeof TABS)[number]>(props.initialTab ?? '账号列表')
-watch(() => props.initialTab, (tab) => { if (tab) activeTab.value = tab }, { immediate: true })
+const activeTab = ref<(typeof TABS)[number]>(normalizeTab(props.initialTab))
+watch(() => props.initialTab, (tab) => { if (tab) activeTab.value = normalizeTab(tab) }, { immediate: true })
 const stats = ref<StatsRow | null>(null)
 const accounts = ref<AccountRow[]>([])
 const groups = ref<GroupRow[]>([])
 const qcs = ref<QcRow[]>([])
+const principals = ref<PrincipalRow[]>([])
 const selected = ref<Set<number>>(new Set())
 const accountPage = ref(1)
 const accountPageSize = ref(10)
+const accountGroupId = ref(0)
+const accountStatsDate = ref('')
+const expandedAccountId = ref<number | null>(null)
 const compactLayout = ref(window.innerWidth <= 2400)
 function updateCompactLayout(): void { compactLayout.value = window.innerWidth <= 2400 }
 const busy = ref(false)
@@ -108,12 +131,15 @@ const accountForm = reactive({
   name: '',
   douyin_id: '',
   qianchuan_id: '',
+  qianchuan_principal_id: '0',
   category: '',
   phone: '',
   remark: '',
   status: 'active'
 })
 const showAccountForm = ref(false)
+const qianchuanBindingForm = reactive({ accountId: 0, accountName: '', advertiserId: '', principalId: '0' })
+const showQianchuanBindingForm = ref(false)
 
 // 分组表单
 const groupForm = reactive({ id: 0, name: '', remark: '' })
@@ -122,6 +148,8 @@ const showGroupForm = ref(false)
 // 千川表单 + 绑定弹层
 const qcForm = reactive({ id: 0, qc_name: '', qc_id: '', subject: '', remark: '' })
 const showQcForm = ref(false)
+const principalForm = reactive({ id: 0, name: '', subject: '', remark: '' })
+const showPrincipalForm = ref(false)
 const bindTarget = ref<QcRow | null>(null)
 const bindSelected = ref<Set<number>>(new Set())
 const showBindPanel = ref(false)
@@ -130,13 +158,24 @@ const showBindPanel = ref(false)
 const moveGroupId = ref<number | null>(null)
 const selectionSettingsAccountId = ref<number | null>(null)
 
-const accountPageCount = computed(() => Math.max(1, Math.ceil(accounts.value.length / accountPageSize.value)))
+const filteredAccounts = computed(() => {
+  if (accountGroupId.value === 0) return accounts.value
+  const group = groups.value.find((item) => item.id === accountGroupId.value)
+  return group ? accounts.value.filter((account) => account.groups.includes(group.name)) : []
+})
+const selectedIds = computed(() => filteredAccounts.value
+  .filter((account) => selected.value.has(account.id))
+  .map((account) => account.id))
+const filteredAccountsSelected = computed(() =>
+  filteredAccounts.value.length > 0 && selectedIds.value.length === filteredAccounts.value.length
+)
+const accountPageCount = computed(() => Math.max(1, Math.ceil(filteredAccounts.value.length / accountPageSize.value)))
 const visibleAccounts = computed(() => {
   const start = (accountPage.value - 1) * accountPageSize.value
-  return accounts.value.slice(start, start + accountPageSize.value)
+  return filteredAccounts.value.slice(start, start + accountPageSize.value)
 })
-const accountRangeStart = computed(() => accounts.value.length ? (accountPage.value - 1) * accountPageSize.value + 1 : 0)
-const accountRangeEnd = computed(() => Math.min(accountPage.value * accountPageSize.value, accounts.value.length))
+const accountRangeStart = computed(() => filteredAccounts.value.length ? (accountPage.value - 1) * accountPageSize.value + 1 : 0)
+const accountRangeEnd = computed(() => Math.min(accountPage.value * accountPageSize.value, filteredAccounts.value.length))
 const accountListViewport = ref<HTMLDivElement | null>(null)
 const visibleAccountsSelected = computed(() =>
   visibleAccounts.value.length > 0 && visibleAccounts.value.every((account) => selected.value.has(account.id))
@@ -148,9 +187,15 @@ const accountsWithUnlinkedQianchuanId = computed(() => accounts.value.filter((ac
   })()
 ))
 
-watch([() => accounts.value.length, accountPageSize], () => {
+watch(accountPageCount, () => {
   accountPage.value = Math.min(accountPage.value, accountPageCount.value)
 })
+watch(accountGroupId, () => {
+  accountPage.value = 1
+  selected.value.clear()
+  expandedAccountId.value = null
+  if (accountListViewport.value) accountListViewport.value.scrollTop = 0
+}, { flush: 'sync' })
 watch(accountPage, () => {
   if (accountListViewport.value) accountListViewport.value.scrollTop = 0
 })
@@ -221,6 +266,10 @@ async function loadStats(): Promise<void> {
 async function loadAccounts(): Promise<void> {
   const data = await runCli(['--db', DB_PATH, 'account-list'])
   accounts.value = (data.accounts ?? []) as AccountRow[]
+  accountStatsDate.value = typeof data.stats_date === 'string' ? data.stats_date : ''
+  const currentIds = new Set(filteredAccounts.value.map((account) => account.id))
+  selected.value.forEach((id) => { if (!currentIds.has(id)) selected.value.delete(id) })
+  if (expandedAccountId.value !== null && !currentIds.has(expandedAccountId.value)) expandedAccountId.value = null
   accountPage.value = Math.min(accountPage.value, accountPageCount.value)
 }
 
@@ -236,6 +285,9 @@ function metricLabel(value: number | null): string {
 async function loadGroups(): Promise<void> {
   const data = await runCli(['--db', DB_PATH, 'group-list'])
   groups.value = (data.groups ?? []) as GroupRow[]
+  if (accountGroupId.value !== 0 && !groups.value.some((group) => group.id === accountGroupId.value)) {
+    accountGroupId.value = 0
+  }
 }
 
 async function loadQcs(): Promise<void> {
@@ -243,10 +295,15 @@ async function loadQcs(): Promise<void> {
   qcs.value = (data.qianchuan_accounts ?? []) as QcRow[]
 }
 
+async function loadPrincipals(): Promise<void> {
+  const data = await runCli(['--db', DB_PATH, 'qianchuan-principal-list'])
+  principals.value = (data.principals ?? []) as PrincipalRow[]
+}
+
 async function loadAll(): Promise<void> {
   browserProfilePathCache.clear()
   await withBusy(async () => {
-    await Promise.all([loadStats(), loadAccounts(), loadGroups(), loadQcs()])
+    await Promise.all([loadStats(), loadAccounts(), loadGroups(), loadQcs(), loadPrincipals()])
   })
   void refreshOpenBrowserPages()
 }
@@ -303,7 +360,7 @@ watch(
 
 function openAddAccount(): void {
   Object.assign(accountForm, {
-    id: 0, name: '', douyin_id: '', qianchuan_id: '', category: '', phone: '', remark: '', status: 'active'
+    id: 0, name: '', douyin_id: '', qianchuan_id: '', qianchuan_principal_id: '0', category: '', phone: '', remark: '', status: 'active'
   })
   showAccountForm.value = true
 }
@@ -314,12 +371,49 @@ function openEditAccount(row: AccountRow): void {
     name: row.name,
     douyin_id: row.douyin_id ?? '',
     qianchuan_id: row.qianchuan_id ?? '',
+    qianchuan_principal_id: String(row.qianchuan_principal_id ?? 0),
     category: row.category ?? '',
     phone: row.phone ?? '',
     remark: row.remark ?? '',
     status: row.status
   })
   showAccountForm.value = true
+}
+
+function openQianchuanBinding(row: AccountRow): void {
+  Object.assign(qianchuanBindingForm, {
+    accountId: row.id,
+    accountName: row.name,
+    advertiserId: row.qianchuan_id ?? '',
+    principalId: String(row.qianchuan_principal_id ?? 0)
+  })
+  errorMsg.value = ''
+  showQianchuanBindingForm.value = true
+}
+
+function addPrincipalForBinding(): void {
+  showQianchuanBindingForm.value = false
+  activeTab.value = '主体千川账号'
+  openPrincipalForm()
+}
+
+async function saveQianchuanBinding(): Promise<void> {
+  const advertiserId = qianchuanBindingForm.advertiserId.trim()
+  if (advertiserId && !/^\d{8,20}$/.test(advertiserId)) {
+    errorMsg.value = '千川广告主 ID 必须是 8–20 位数字。'
+    return
+  }
+  await withBusy(async () => {
+    const result = await runCli([
+      '--db', DB_PATH, 'account-update', '--id', String(qianchuanBindingForm.accountId),
+      '--qianchuan-id', advertiserId,
+      '--qianchuan-principal-id', qianchuanBindingForm.principalId || '0'
+    ])
+    if (result.ok !== true) throw new Error(String(result.error ?? '保存千川绑定失败'))
+    showQianchuanBindingForm.value = false
+    await Promise.all([loadAccounts(), loadPrincipals(), loadStats()])
+    setNotice(`已更新百应账号「${qianchuanBindingForm.accountName}」的千川广告主与主体绑定。`)
+  })
 }
 
 async function saveAccount(): Promise<void> {
@@ -330,6 +424,7 @@ async function saveAccount(): Promise<void> {
         '--name', accountForm.name,
         '--douyin-id', accountForm.douyin_id,
         '--qianchuan-id', accountForm.qianchuan_id,
+        '--qianchuan-principal-id', accountForm.qianchuan_principal_id,
         '--category', accountForm.category,
         '--phone', accountForm.phone,
         '--remark', accountForm.remark,
@@ -374,7 +469,8 @@ async function saveAccount(): Promise<void> {
       const args = ['--db', DB_PATH, 'account-update', '--id', String(accountForm.id)]
       if (accountForm.name) args.push('--name', accountForm.name)
       if (accountForm.douyin_id) args.push('--douyin-id', accountForm.douyin_id)
-      if (accountForm.qianchuan_id) args.push('--qianchuan-id', accountForm.qianchuan_id)
+      args.push('--qianchuan-id', accountForm.qianchuan_id)
+      args.push('--qianchuan-principal-id', accountForm.qianchuan_principal_id || '0')
       if (accountForm.category) args.push('--category', accountForm.category)
       if (accountForm.phone) args.push('--phone', accountForm.phone)
       if (accountForm.remark) args.push('--remark', accountForm.remark)
@@ -404,16 +500,14 @@ async function toggleStatus(row: AccountRow): Promise<void> {
 
 // ---------------------------------------------------------------- 批量控制（FR-G6-01）
 
-const selectedIds = computed(() => Array.from(selected.value))
-
 function toggleSelect(id: number): void {
   if (selected.value.has(id)) selected.value.delete(id)
   else selected.value.add(id)
 }
 
 function toggleSelectAll(): void {
-  if (selected.value.size === accounts.value.length) selected.value.clear()
-  else accounts.value.forEach((a) => selected.value.add(a.id))
+  if (filteredAccountsSelected.value) selected.value.clear()
+  else filteredAccounts.value.forEach((account) => selected.value.add(account.id))
 }
 
 /** 批量启用/停用 */
@@ -462,6 +556,7 @@ async function batchDelete(): Promise<void> {
 function resetSettings(): void {
   selected.value.clear()
   moveGroupId.value = null
+  accountGroupId.value = 0
   setNotice('已重置勾选与批量设置')
 }
 
@@ -549,6 +644,42 @@ async function deleteQc(row: QcRow): Promise<void> {
     await runCli(['--db', DB_PATH, 'qianchuan-delete', '--id', String(row.id)])
     await loadQcs()
   })
+}
+
+function openPrincipalForm(row?: PrincipalRow): void {
+  Object.assign(principalForm, row
+    ? { id: row.id, name: row.name, subject: row.subject ?? '', remark: row.remark ?? '' }
+    : { id: 0, name: '', subject: '', remark: '' })
+  showPrincipalForm.value = true
+}
+
+async function savePrincipal(): Promise<void> {
+  const name = principalForm.name.trim()
+  if (!name) { errorMsg.value = '主体千川账号名称不能为空。'; return }
+  await withBusy(async () => {
+    if (principalForm.id === 0) {
+      await runCli(['--db', DB_PATH, 'qianchuan-principal-add', '--name', name,
+        '--subject', principalForm.subject, '--remark', principalForm.remark])
+    } else {
+      await runCli(['--db', DB_PATH, 'qianchuan-principal-update', '--id', String(principalForm.id),
+        '--name', name, '--subject', principalForm.subject, '--remark', principalForm.remark])
+    }
+    showPrincipalForm.value = false
+    await Promise.all([loadPrincipals(), loadAccounts(), loadStats()])
+  })
+}
+
+async function deletePrincipal(row: PrincipalRow): Promise<void> {
+  if (!window.confirm(`确定删除主体千川账号「${row.name}」？已绑定账号或历史任务引用时系统会阻止删除。`)) return
+  await withBusy(async () => {
+    const result = await runCli(['--db', DB_PATH, 'qianchuan-principal-delete', '--id', String(row.id)])
+    if (result.ok !== true) throw new Error(String(result.error ?? '删除主体失败'))
+    await Promise.all([loadPrincipals(), loadStats()])
+  })
+}
+
+function principalAccounts(row: PrincipalRow): AccountRow[] {
+  return accounts.value.filter((account) => account.qianchuan_principal_id === row.id)
 }
 
 function openBindPanel(row: QcRow): void {
@@ -666,11 +797,11 @@ function copyText(text: string): void {
   )
 }
 
-async function openQcLogin(row: QcRow): Promise<void> {
+async function openAccountQcLogin(row: AccountRow): Promise<void> {
   await withBusy(async () => {
     const result = await window.api.qianchuan.openLogin(row.id)
-    if (!result.ok) throw new Error(result.error ?? '打开共享千川浏览器失败')
-    setNotice('已打开共享千川浏览器。用可管理子广告主的千川账号登录一次，任务会按绑定的广告主 ID 切换。')
+    if (!result.ok) throw new Error(result.error ?? '打开主体千川浏览器失败')
+    setNotice(`已打开「${row.qianchuan_principal_name}」的专属千川浏览器，并按广告主 ID ${row.qianchuan_id} 核对目标。`)
   })
 }
 
@@ -824,6 +955,18 @@ function statusText(row: AccountRow): string {
   return row.status === 'active' ? '启用' : '停用'
 }
 
+function qianchuanBindingLabel(row: AccountRow): string {
+  const labels: Record<string, string> = {
+    ready: '绑定完成',
+    principal_required: '待绑定主体千川账号',
+    advertiser_missing: '待填写广告主 ID',
+    advertiser_ambiguous: '广告主档案重复，待核对',
+    advertiser_unresolved: '广告主档案未唯一匹配',
+    legacy_ambiguous: '旧多绑关系待人工处理'
+  }
+  return labels[row.qianchuan_binding_state] ?? '绑定待核对'
+}
+
 // 旧库的 login_state 默认是 offline，新增档案并不会检查专属 Chrome。
 // 只有带最近校验时间的记录才能显示上次结果，不能把默认值当作当前离线。
 function qcLoginLabel(row: QcRow): string {
@@ -840,8 +983,8 @@ function boundQianchuanAccounts(account: AccountRow): QcRow[] {
 }
 
 function openQianchuanBindings(): void {
-  activeTab.value = '千川账户'
-  setNotice('可核对并关联账号里已填写的千川 ID；也可新增千川账户后点击“绑定账号”。')
+  activeTab.value = '主体千川账号'
+  setNotice('主体账号只保存独立网页登录身份；请在百应账号编辑表单中绑定广告主 ID 和主体。')
 }
 
 /** 千川绑定弹层的账号勾选（与表格勾选独立） */
@@ -859,7 +1002,7 @@ function toggleSelectBind(id: number): void {
       <div class="stat-card"><div class="num">{{ stats?.grouped_count ?? 0 }}</div><div class="label">已分组</div></div>
       <div class="stat-card"><div class="num">{{ stats?.material_count ?? 0 }}</div><div class="label">素材数</div></div>
       <div class="stat-card"><div class="num warn">{{ stats?.pending_publish ?? 0 }}</div><div class="label">待发布</div></div>
-      <div class="stat-card"><div class="num">{{ stats?.qianchuan_count ?? 0 }}</div><div class="label">已建千川档案</div></div>
+      <div class="stat-card"><div class="num">{{ stats?.qianchuan_count ?? 0 }}</div><div class="label">主体千川账号</div></div>
     </div>
 
     <!-- 工具栏 -->
@@ -871,40 +1014,52 @@ function toggleSelectBind(id: number): void {
           type="button"
           class="tab"
           :class="{ active: activeTab === tab }"
+          :data-workspace-section-trigger="tab === '账号列表' ? 'account-list' : tab === '账号分组' ? 'account-groups' : 'account-qc'"
+          data-workspace-section-stage="0"
           @click="activeTab = tab"
         >{{ tab }}</button>
       </div>
       <div class="spacer" />
       <button v-if="activeTab === '账号列表'" type="button" class="btn primary" :disabled="busy" @click="openAddAccount">新建账号</button>
-        <button type="button" class="btn" :disabled="busy" @click="loadAll">刷新</button>
+      <button type="button" class="btn" :disabled="busy" @click="loadAll">刷新</button>
     </div>
 
     <div v-if="errorMsg" class="error-bar">{{ errorMsg }}</div>
     <div v-if="notice" class="notice-bar">{{ notice }}</div>
 
     <!-- ==================== 账号列表 Tab ==================== -->
-    <div v-if="activeTab === '账号列表'" class="account-tab-content">
-      <!-- 批量控制条（FR-G6-01） -->
-      <div class="batch-bar">
-        <label class="check-all">
-          <input type="checkbox" :checked="selected.size === accounts.length && accounts.length > 0" @change="toggleSelectAll" />
-          全选
+    <div v-if="activeTab === '账号列表'" class="account-tab-content" data-workspace-section="account-list">
+      <div class="account-filter-bar">
+        <label>
+          显示分组
+          <select v-model.number="accountGroupId" class="mini-select" :disabled="busy">
+            <option :value="0">全部账号</option>
+            <option v-for="group in groups" :key="group.id" :value="group.id">{{ group.name }}</option>
+          </select>
         </label>
-        <button type="button" class="btn mini" @click="batchSetStatus('active')">批量启用</button>
-        <button type="button" class="btn mini" @click="batchSetStatus('disabled')">批量停用</button>
-        <select v-model.number="moveGroupId" class="mini-select">
+        <span v-if="accountStatsDate" class="muted">统计日期 {{ accountStatsDate }}</span>
+      </div>
+      <!-- 批量控制条（FR-G6-01） -->
+      <div class="batch-bar" data-workspace-section="account-groups">
+        <label class="check-all">
+          <input type="checkbox" :checked="filteredAccountsSelected" :disabled="busy || !filteredAccounts.length" @change="toggleSelectAll" />
+          全选筛选结果
+        </label>
+        <button type="button" class="btn mini" :disabled="busy" @click="batchSetStatus('active')">批量启用</button>
+        <button type="button" class="btn mini" :disabled="busy" @click="batchSetStatus('disabled')">批量停用</button>
+        <select v-model.number="moveGroupId" class="mini-select" :disabled="busy" aria-label="批量分组目标">
           <option :value="null">移动到分组…</option>
           <option v-for="g in groups" :key="g.id" :value="g.id">{{ g.name }}</option>
         </select>
-        <button type="button" class="btn mini" @click="batchMoveGroup">设置分组</button>
-        <button type="button" class="btn mini" @click="batchDelete">批量删除</button>
-        <button type="button" class="btn mini" @click="confirmExecute">确认执行</button>
-        <button type="button" class="btn mini" @click="resetSettings">重置设置</button>
-        <span class="batch-info">已选 {{ selected.size }} 个</span>
+        <button type="button" class="btn mini" :disabled="busy" @click="batchMoveGroup">设置分组</button>
+        <button type="button" class="btn mini" :disabled="busy" @click="batchDelete">批量删除</button>
+        <button type="button" class="btn mini" :disabled="busy" @click="confirmExecute">确认执行</button>
+        <button type="button" class="btn mini" :disabled="busy" @click="resetSettings">重置设置</button>
+        <span class="batch-info">已选 {{ selectedIds.length }} 个</span>
       </div>
 
       <div class="pagination-bar">
-        <span>共 {{ accounts.length }} 个账号，当前显示 {{ accountRangeStart }}–{{ accountRangeEnd }}，已选 {{ selected.size }} 个</span>
+        <span>共 {{ accounts.length }} 个账号<span v-if="accountGroupId"> · 筛选后 {{ filteredAccounts.length }} 个</span> · 当前 {{ accountRangeStart }}–{{ accountRangeEnd }}</span>
         <label>每页
           <select v-model.number="accountPageSize" @change="accountPage = 1">
             <option v-for="size in [10, 20, 30, 40, 50, 80, 100]" :key="size" :value="size">{{ size }}</option>
@@ -916,173 +1071,96 @@ function toggleSelectBind(id: number): void {
         <button type="button" class="btn mini" :disabled="accountPage >= accountPageCount" @click="accountPage++">下一页</button>
       </div>
 
-      <div ref="accountListViewport" class="account-list-viewport" @scroll="onScroll">
-        <!-- 账号表格 -->
-        <div v-if="!compactLayout" class="table-wrap account-table-wrap">
-        <table class="grid">
-          <thead>
-            <tr>
-              <th style="width: 36px"><input type="checkbox" :checked="visibleAccountsSelected" @change="toggleVisibleAccountSelection" /></th>
-              <th>序号</th>
-              <th>名称</th>
-              <th>抖音号</th>
-              <th>千川ID</th>
-              <th>类目</th>
-              <th>成功数</th>
-              <th>运营分类</th>
-              <th>手机号</th>
-              <th>账号状态</th>
-              <th>素材数</th>
-              <th>计划发布率</th>
-              <th>卡优率</th>
-              <th>广告条数</th>
-              <th>分组</th>
-              <th>客户端缓存态</th>
-              <th title="每 10 秒只读检查账号专属 Chrome 的页面标签，不检查登录状态">托管浏览器页面</th>
-              <th style="width: 330px">账号级操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="(row, index) in visibleAccounts" :key="row.id">
-              <td><input type="checkbox" :checked="selected.has(row.id)" @change="toggleSelect(row.id)" /></td>
-              <td>{{ (accountPage - 1) * accountPageSize + index + 1 }}</td>
-              <td>
-                <div class="cell-main">{{ row.name }}</div>
-                <div v-if="row.nickname" class="cell-sub">{{ row.nickname }} · 粉丝 {{ fmtCount(row.follower_count) }} · 作品 {{ fmtCount(row.aweme_count) }}</div>
-              </td>
-              <td>{{ row.douyin_id ?? '—' }}</td>
-              <td>
-                <div v-for="qc in boundQianchuanAccounts(row)" :key="qc.id">
-                  {{ qc.qc_name || '千川账户' }} · {{ qc.qc_id || '未填写 ID' }}
-                </div>
-                <span v-if="boundQianchuanAccounts(row).length === 0" class="muted">
-                  {{ row.qianchuan_id ? `${row.qianchuan_id}（尚未绑定档案）` : '未绑定' }}
-                </span>
-              </td>
-              <td class="selection-category" :title="row.selection_category">
-                <details v-if="selectionCategoryDisplay(row.selection_category).paths.length" class="selection-category-details">
-                  <summary>{{ selectionCategoryDisplay(row.selection_category).summary }}</summary>
-                  <ul>
-                    <li v-for="path in selectionCategoryDisplay(row.selection_category).paths" :key="path">{{ path }}</li>
-                  </ul>
-                </details>
-                <span v-else>{{ selectionCategoryDisplay(row.selection_category).summary }}</span>
-              </td>
-              <td :title="row.success_count === null ? '本机尚无可用的成功加车事件记录' : '按账号内成功加车商品去重统计'">{{ row.success_count ?? '—' }}</td>
-              <td>{{ row.category ?? '—' }}</td>
-              <td>{{ row.phone ?? '—' }}</td>
-              <td>
-                <span class="tag" :class="row.status === 'active' ? 'ok' : 'muted'">{{ statusText(row) }}</span>
-              </td>
-              <td>{{ row.material_count }}</td>
-              <td>{{ metricLabel(row.publish_rate) }}</td>
-              <td>{{ metricLabel(row.karl_rate) }}</td>
-              <td>{{ metricLabel(row.ad_count) }}</td>
-              <td>
-                <span v-for="g in row.groups" :key="g" class="tag ok">{{ g }}</span>
-                <span v-if="row.groups.length === 0" class="muted">未分组</span>
-              </td>
-              <td>
-                <span class="tag" :class="loginMap[row.id]?.loggedIn ? 'ok' : 'muted'">
-                  {{ loginMap[row.id] ? (loginMap[row.id]!.loggedIn ? '有客户端凭证' : '无客户端凭证') : '未检查' }}
-                </span>
-              </td>
-              <td :title="browserPageStatus[row.id]?.state === 'unavailable' ? '当前账号浏览器没有可读取的 CDP 会话；页面状态未知，不代表未打开。' : '仅表示页面已打开，不代表已登录。'">
-                <template v-if="browserPageStatus[row.id]?.state === 'checking'">检测中…</template>
-                <span v-else-if="browserPageStatus[row.id]?.state === 'unavailable'" class="muted">暂不可读取</span>
-                <template v-else-if="browserPageStatus[row.id]?.state === 'checked'">
-                  <span v-if="browserPageStatus[row.id]?.baiyingOpen" class="tag ok">百应已打开</span>
-                  <span v-if="browserPageStatus[row.id]?.creatorCenterOpen" class="tag ok">创作者已打开</span>
-                  <span v-if="!browserPageStatus[row.id]?.baiyingOpen && !browserPageStatus[row.id]?.creatorCenterOpen" class="muted">目标页面未打开</span>
-                </template>
-                <span v-else class="muted">等待检测</span>
-              </td>
-              <td class="ops">
-                <button type="button" class="btn mini" :disabled="busy" @click="openJingxuan(row)">打开百应</button>
-                <button v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" type="button" class="btn mini" :disabled="busy" :title="`千川广告主 ID：${qc.qc_id || '未填写'}`" @click="openQcLogin(qc)">打开千川·{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }}</button>
-                <button v-if="boundQianchuanAccounts(row).length === 0" type="button" class="btn mini" @click="openQianchuanBindings">绑定千川</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="openBrowser(row)">抖音主站</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="openCreatorCenter(row)">打开创作者中心</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="openSelectionSettings(row)">选品设置</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="pullInfo(row)">拉取信息</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="openMaterialFolder(row)">素材夹</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="checkAccountLogin(row)">查客户端缓存</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="openEditAccount(row)">编辑</button>
-                <button type="button" class="btn mini" :disabled="busy" @click="toggleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</button>
-                <button type="button" class="btn mini danger" :disabled="busy" @click="deleteAccount(row)">删除</button>
-              </td>
-            </tr>
-            <tr v-if="accounts.length === 0">
-              <td colspan="18" class="empty">暂无账号，点右上「新建账号」开始</td>
-            </tr>
-          </tbody>
-        </table>
-        </div>
-
-        <!-- 普通窗口宽度下把操作放在账号信息旁，避免横向滚动才能找到按钮。 -->
-        <div v-if="compactLayout" class="compact-list account-card-list">
-        <article v-for="(row, index) in visibleAccounts" :key="row.id" class="compact-card">
-          <div class="compact-head">
-            <label class="compact-identity">
-              <input type="checkbox" :checked="selected.has(row.id)" @change="toggleSelect(row.id)" />
-              <span><strong>{{ (accountPage - 1) * accountPageSize + index + 1 }}. {{ row.name }}</strong><small>{{ row.nickname || row.douyin_id || '未填写抖音号' }} · ID {{ row.id }}</small></span>
-            </label>
-            <span class="tag" :class="row.status === 'active' ? 'ok' : 'muted'">{{ statusText(row) }}</span>
-          </div>
-          <div class="compact-summary">
-            <span>千川 {{ boundQianchuanAccounts(row).length ? `已绑定 ${boundQianchuanAccounts(row).length} 个` : '未绑定' }}</span>
-            <span>成功 {{ row.success_count ?? '—' }}</span>
-            <span>素材 {{ row.material_count }}</span>
-            <span>{{ row.groups.length ? row.groups.join('、') : '未分组' }}</span>
-          </div>
-          <div class="account-login-grid">
-            <div class="account-login-entry">
-              <strong>百应选品</strong>
-              <span class="muted">{{ browserPageStatus[row.id]?.state === 'checked' && browserPageStatus[row.id]?.baiyingOpen ? '页面已打开，登录请在网页确认' : '登录请在网页确认' }}</span>
-              <button type="button" class="btn mini primary" :disabled="busy" @click="openJingxuan(row)">打开百应</button>
-            </div>
-            <div class="account-login-entry">
-              <strong>千川投放</strong>
-              <template v-if="boundQianchuanAccounts(row).length">
-                <div v-for="qc in boundQianchuanAccounts(row)" :key="qc.id" class="account-qc-entry">
-                  <span :title="`千川广告主 ID：${qc.qc_id || '未填写'}`">{{ qc.qc_name || qc.qc_id || `档案 #${qc.id}` }} · {{ qcLoginLabel(qc) }}</span>
-                  <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(qc)">打开千川</button>
-                </div>
+      <div ref="accountListViewport" class="account-list-viewport" role="region" aria-label="账号列表，可滚动查看更多" tabindex="0" @scroll="onScroll">
+        <div class="table-wrap account-table-wrap">
+          <table class="grid account-grid">
+            <thead>
+              <tr>
+                <th scope="col"><input type="checkbox" aria-label="选择当前页账号" :checked="visibleAccountsSelected" :disabled="busy" @change="toggleVisibleAccountSelection" /></th>
+                <th scope="col">账号与分组</th>
+                <th scope="col">千川 ID</th>
+                <th scope="col">账号状态</th>
+                <th scope="col" class="account-count">素材</th>
+                <th scope="col" class="account-count">待发布</th>
+                <th scope="col" class="account-count" title="按本机已确认的抖音发布回执统计，审核中不计入">今日抖音发布</th>
+                <th scope="col" class="account-count account-plan-count" title="按今天首次收到的有效千川计划 ID 去重统计。本指标记录计划创建回执。">今日千川计划成功</th>
+                <th scope="col">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="row in visibleAccounts" :key="row.id">
+                <tr>
+                  <td><input type="checkbox" :aria-label="'选择账号 ' + row.name" :checked="selected.has(row.id)" :disabled="busy" @change="toggleSelect(row.id)" /></td>
+                  <td class="account-identity-cell">
+                    <div class="account-identity-name">
+                      <span class="cell-main account-text" :title="row.name">{{ row.name }}</span>
+                      <span v-if="row.groups.length" class="tag ok account-text" :title="row.groups.join('、')">{{ row.groups.join('、') }}</span>
+                    </div>
+                    <div class="cell-sub account-text" :title="[row.nickname, row.douyin_id].filter(Boolean).join(' · ')">{{ [row.nickname, row.douyin_id].filter(Boolean).join(' · ') || '未填写抖音号' }}</div>
+                  </td>
+                  <td class="account-qc-cell">
+                    <div class="account-text">广告主 ID：{{ row.qianchuan_id || '未填写' }}</div>
+                    <small class="cell-sub account-text">主体：{{ row.qianchuan_principal_name || '未绑定' }}</small>
+                    <small class="cell-sub" :class="row.qianchuan_binding_state === 'ready' ? 'account-positive' : 'account-unbound'">{{ qianchuanBindingLabel(row) }}</small>
+                  </td>
+                  <td><span class="tag" :class="row.status === 'active' ? 'ok' : 'muted'">{{ statusText(row) }}</span></td>
+                  <td class="account-count">{{ row.material_count }}</td>
+                  <td class="account-count">{{ row.pending_publish }}</td>
+                  <td class="account-count" :class="{ 'account-positive': (row.today_douyin_published ?? 0) > 0 }">{{ metricLabel(row.today_douyin_published) }}</td>
+                  <td class="account-count account-plan-count" :class="{ 'account-positive': (row.today_qianchuan_published ?? 0) > 0 }">{{ metricLabel(row.today_qianchuan_published) }}</td>
+                  <td>
+                    <div class="account-row-actions">
+                      <button type="button" class="btn mini" :disabled="busy" @click="openJingxuan(row)">百应</button>
+                      <button type="button" class="btn mini" :disabled="busy" title="打开创作者中心" @click="openCreatorCenter(row)">创作</button>
+                      <button type="button" class="btn mini" :class="{ primary: row.qianchuan_binding_state !== 'ready' }" :disabled="busy" title="为该百应账号选择千川广告主 ID 和主体登录账号" @click="openQianchuanBinding(row)">{{ row.qianchuan_binding_state === 'ready' ? '改绑定' : '绑定千川' }}</button>
+                      <button type="button" class="btn mini" :aria-expanded="expandedAccountId === row.id" :aria-controls="'account-details-' + row.id" @click="expandedAccountId = expandedAccountId === row.id ? null : row.id">{{ expandedAccountId === row.id ? '收起' : '详情' }}</button>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="expandedAccountId === row.id" :id="'account-details-' + row.id" class="account-detail-row">
+                  <td colspan="9">
+                    <div class="compact-fields">
+                      <span>账号 ID：{{ row.id }} · {{ row.groups.join('、') || '未分组' }}</span>
+                      <span>运营分类：{{ row.category ?? '—' }} · 手机号：{{ row.phone ?? '—' }}</span>
+                      <span>粉丝：{{ fmtCount(row.follower_count) }} · 作品：{{ fmtCount(row.aweme_count) }}</span>
+                      <span>已加车商品：{{ metricLabel(row.success_count) }}</span>
+                      <span>选品类目：{{ selectionCategoryDisplay(row.selection_category).summary }}</span>
+                      <span>计划发布率：{{ metricLabel(row.publish_rate) }} · 卡优率：{{ metricLabel(row.karl_rate) }} · 广告条数：{{ metricLabel(row.ad_count) }}</span>
+                      <span>客户端缓存：{{ loginMap[row.id] ? (loginMap[row.id]!.loggedIn ? '有客户端凭证' : '无客户端凭证') : '未检查' }}</span>
+                      <span>托管浏览器：
+                        <template v-if="browserPageStatus[row.id]?.state === 'checked'">
+                          <template v-if="browserPageStatus[row.id]?.baiyingOpen">百应已打开 </template>
+                          <template v-if="browserPageStatus[row.id]?.creatorCenterOpen">创作者中心已打开</template>
+                          <template v-if="!browserPageStatus[row.id]?.baiyingOpen && !browserPageStatus[row.id]?.creatorCenterOpen">目标页面未打开</template>
+                        </template>
+                        <template v-else>{{ browserPageStatus[row.id]?.state === 'checking' ? '检测中' : '暂不可读取' }}</template>
+                      </span>
+                    </div>
+                    <ul v-if="selectionCategoryDisplay(row.selection_category).paths.length" class="compact-category-paths">
+                      <li v-for="path in selectionCategoryDisplay(row.selection_category).paths" :key="path">{{ path }}</li>
+                    </ul>
+                    <div class="compact-actions account-qc-actions">
+                      <button type="button" class="btn mini primary" :disabled="busy || row.qianchuan_binding_state !== 'ready'" @click="openAccountQcLogin(row)">按绑定打开千川并核对广告主</button>
+                      <span class="muted">主体登录态独立保存；更换绑定不会改写已创建任务的目标。</span>
+                    </div>
+                    <div class="compact-actions">
+                      <button type="button" class="btn mini" :disabled="busy" @click="openBrowser(row)">抖音主站</button>
+                      <button type="button" class="btn mini" :disabled="busy" @click="openSelectionSettings(row)">选品设置</button>
+                      <button type="button" class="btn mini" :disabled="busy" @click="pullInfo(row)">拉取信息</button>
+                      <button type="button" class="btn mini" :disabled="busy" @click="openMaterialFolder(row)">素材夹</button>
+                      <button type="button" class="btn mini" :disabled="busy" @click="checkAccountLogin(row)">查客户端缓存</button>
+                      <button type="button" class="btn mini" :disabled="busy" @click="openEditAccount(row)">编辑</button>
+                      <button type="button" class="btn mini" :disabled="busy" @click="toggleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</button>
+                      <button type="button" class="btn mini danger" :disabled="busy" @click="deleteAccount(row)">删除</button>
+                    </div>
+                  </td>
+                </tr>
               </template>
-              <template v-else>
-                <span class="muted">{{ row.qianchuan_id ? '已填写千川 ID，尚未绑定档案' : '尚未绑定千川账户' }}</span>
-                <button type="button" class="btn mini" @click="openQianchuanBindings">去绑定千川</button>
-              </template>
-            </div>
-          </div>
-          <div class="compact-actions">
-            <button type="button" class="btn mini" :disabled="busy" @click="openCreatorCenter(row)">创作者中心</button>
-            <button type="button" class="btn mini" :disabled="busy" @click="openSelectionSettings(row)">选品设置</button>
-            <button type="button" class="btn mini" :disabled="busy" @click="openEditAccount(row)">编辑</button>
-          </div>
-          <details class="compact-details">
-            <summary>详细信息与更多操作</summary>
-            <div class="compact-fields">
-              <span>抖音号：{{ row.douyin_id ?? '—' }}</span><span>类目：{{ selectionCategoryDisplay(row.selection_category).summary }}</span>
-              <span v-if="row.nickname">粉丝：{{ fmtCount(row.follower_count) }} · 作品：{{ fmtCount(row.aweme_count) }}</span>
-              <span>运营分类：{{ row.category ?? '—' }}</span><span>手机号：{{ row.phone ?? '—' }}</span>
-              <span>计划发布率：{{ metricLabel(row.publish_rate) }}</span><span>卡优率：{{ metricLabel(row.karl_rate) }}</span>
-              <span>广告条数：{{ metricLabel(row.ad_count) }}</span>
-              <span>客户端：{{ loginMap[row.id] ? (loginMap[row.id]!.loggedIn ? '有凭证' : '无凭证') : '未检查' }}</span>
-              <span>浏览器：{{ browserPageStatus[row.id]?.state === 'checked' ? (browserPageStatus[row.id]?.baiyingOpen ? '百应已打开' : browserPageStatus[row.id]?.creatorCenterOpen ? '创作者已打开' : '目标页面未打开') : '未检查' }}</span>
-            </div>
-            <ul v-if="selectionCategoryDisplay(row.selection_category).paths.length" class="compact-category-paths"><li v-for="path in selectionCategoryDisplay(row.selection_category).paths" :key="path">{{ path }}</li></ul>
-            <div class="compact-actions">
-              <button type="button" class="btn mini" :disabled="busy" @click="openBrowser(row)">抖音主站</button>
-              <button type="button" class="btn mini" :disabled="busy" @click="pullInfo(row)">拉取信息</button>
-              <button type="button" class="btn mini" :disabled="busy" @click="openMaterialFolder(row)">素材夹</button>
-              <button type="button" class="btn mini" :disabled="busy" @click="checkAccountLogin(row)">查客户端缓存</button>
-              <button type="button" class="btn mini" :disabled="busy" @click="toggleStatus(row)">{{ row.status === 'active' ? '停用' : '启用' }}</button>
-              <button type="button" class="btn mini danger" :disabled="busy" @click="deleteAccount(row)">删除</button>
-            </div>
-          </details>
-        </article>
-        <p v-if="accounts.length === 0" class="empty">暂无账号，点「新建账号」开始</p>
+              <tr v-if="!filteredAccounts.length">
+                <td colspan="9" class="empty">{{ accounts.length ? '该分组下暂无账号' : '暂无账号，可点击「新建账号」' }}</td>
+              </tr>
+            </tbody>
+          </table>
         </div>
 
         <!-- 浏览器视图宿主（覆盖图层，位置由本容器上报） -->
@@ -1097,7 +1175,7 @@ function toggleSelectBind(id: number): void {
 
     <!-- ==================== 账号分组 Tab ==================== -->
     <template v-else-if="activeTab === '账号分组'">
-      <div class="batch-bar">
+      <div class="batch-bar" data-workspace-section="account-qc">
         <button type="button" class="btn mini" @click="groupForm.id = 0; groupForm.name = ''; groupForm.remark = ''; showGroupForm = true">新建分组</button>
         <button type="button" class="btn mini" @click="autoGroup">自动分组（按运营分类）</button>
       </div>
@@ -1126,28 +1204,62 @@ function toggleSelectBind(id: number): void {
       </div>
     </template>
 
-    <!-- ==================== 千川账户 Tab ==================== -->
+    <!-- ==================== 主体千川账号 Tab ==================== -->
+    <template v-else-if="activeTab === '主体千川账号'">
+      <div class="batch-bar">
+        <button type="button" class="btn mini primary" @click="openPrincipalForm()">新增主体千川账号</button>
+      </div>
+      <p class="qc-login-guide">每个主体都有独立的 Chrome 登录资料，可供多个百应账号共用。登录并核对广告主时，请从已绑定主体的百应账号点击“按绑定打开千川并核对广告主”。</p>
+      <div v-if="!compactLayout" class="table-wrap qc-table-wrap">
+        <table class="grid">
+          <thead><tr><th>主体账号</th><th>主体说明</th><th>已绑定百应账号</th><th>备注</th><th>操作</th></tr></thead>
+          <tbody>
+            <tr v-for="row in principals" :key="row.id">
+              <td>{{ row.name }} <small class="cell-sub">ID {{ row.id }}</small></td>
+              <td>{{ row.subject || '—' }}</td>
+              <td>
+                <span v-for="account in principalAccounts(row)" :key="account.id" class="tag account-principal-tag">
+                  {{ account.name }} · {{ account.qianchuan_id || '缺广告主 ID' }}
+                </span>
+                <span v-if="!row.bind_count" class="muted">暂未绑定百应账号</span>
+              </td>
+              <td>{{ row.remark || '—' }}</td>
+              <td class="ops">
+                <button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button>
+                <button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button>
+              </td>
+            </tr>
+            <tr v-if="!principals.length"><td colspan="5" class="empty">暂无主体千川账号，请新增登录身份后在百应账号中绑定。</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div v-else class="compact-list qc-card-list">
+        <article v-for="row in principals" :key="row.id" class="compact-card">
+          <div class="compact-head"><strong>{{ row.name }}</strong><span class="muted">ID {{ row.id }}</span></div>
+          <div class="compact-summary"><span>{{ row.subject || '未填写主体说明' }}</span><span>绑定 {{ row.bind_count }} 个百应账号</span></div>
+          <div class="compact-fields"><span v-for="account in principalAccounts(row)" :key="account.id">{{ account.name }} · 广告主 {{ account.qianchuan_id || '未填写' }}</span></div>
+          <div class="compact-actions"><button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button><button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button></div>
+        </article>
+        <p v-if="!principals.length" class="empty">暂无主体千川账号。</p>
+      </div>
+    </template>
+
+    <!-- ==================== 广告主档案（旧任务设置兼容） ==================== -->
     <template v-else>
       <div class="batch-bar">
-        <button type="button" class="btn mini" @click="qcForm.id = 0; qcForm.qc_name = ''; qcForm.qc_id = ''; qcForm.subject = ''; qcForm.remark = ''; showQcForm = true">新增千川账户</button>
-        <button v-if="accountsWithUnlinkedQianchuanId.length" type="button" class="btn mini primary" :disabled="busy" @click="linkSavedQianchuanIds">核对并同步已填千川 ID（{{ accountsWithUnlinkedQianchuanId.length }}）</button>
+        <button type="button" class="btn mini" @click="qcForm.id = 0; qcForm.qc_name = ''; qcForm.qc_id = ''; qcForm.subject = ''; qcForm.remark = ''; showQcForm = true">新增广告主档案</button>
       </div>
-      <p v-if="qcs.length === 0" class="qc-login-guide">账号卡片中的千川 ID 只是已填写的号码，尚未建立可登录的千川档案。{{ accountsWithUnlinkedQianchuanId.length ? '请先核对上方账号和 ID，再点击“核对并同步已填千川 ID”。' : '请点击“新增千川账户”，然后绑定对应抖音账号。' }}</p>
-      <p v-else class="qc-login-guide">账号绑定页的千川登录会复用对应抖音账号的百应浏览器。同一千川绑定多个账号时，可先选择要共用的账号；打开后请在千川网页右上角确认广告主 ID。</p>
-      <div v-if="accountsWithUnlinkedQianchuanId.length" class="unlinked-qc-list">
-        <strong>账号中已填写、需要同步或核对的千川 ID</strong>
-        <span v-for="account in accountsWithUnlinkedQianchuanId" :key="account.id">{{ account.name }}：{{ account.qianchuan_id }}</span>
-      </div>
+      <p class="qc-login-guide">这是旧版广告主配置档案，用于兼容已有的计划设置和历史记录；网页登录身份请在“主体千川账号”中管理，账号绑定在百应账号编辑表单中维护。</p>
       <div v-if="!compactLayout" class="table-wrap qc-table-wrap">
         <table class="grid">
           <thead>
             <tr>
-              <th>千川账户名</th>
-              <th>千川ID</th>
+              <th>广告主档案名</th>
+              <th>广告主 ID</th>
               <th>所属主体</th>
-              <th>登录记录</th>
-              <th>内置缓存（与网页登录分开）</th>
-              <th>绑定账号数</th>
+              <th>旧关联账号数</th>
+              <th>网页登录身份</th>
+              <th>绑定状态</th>
               <th>最近校验</th>
               <th>备注</th>
               <th style="width: 300px">操作</th>
@@ -1162,20 +1274,15 @@ function toggleSelectBind(id: number): void {
               </td>
               <td>{{ row.subject ?? '—' }}</td>
               <td>
-                <span class="tag" :class="qcLoginConfirmed(row) ? 'ok' : 'muted'">{{ qcLoginLabel(row) }}</span>
+                <span class="muted">仅供历史任务兼容</span>
               </td>
               <td>
-                <span class="tag" :class="qcLoginMap[row.id]?.loggedIn ? 'ok' : 'muted'">
-                  {{ qcLoginMap[row.id] ? (qcLoginMap[row.id]!.loggedIn ? '有内置缓存' : '无内置缓存') : '未检查' }}
-                </span>
+                <span class="muted">不存于此档案</span>
               </td>
               <td>{{ row.bind_count }}</td>
               <td class="muted">{{ row.last_check ? new Date(row.last_check).toLocaleString('zh-CN') : '—' }}</td>
               <td>{{ row.remark ?? '—' }}</td>
               <td class="ops">
-                <button type="button" class="btn mini" :disabled="busy" @click="openQcLogin(row)">打开共享千川</button>
-                <button type="button" class="btn mini" @click="checkQcLogin(row)">查内置缓存</button>
-                <button type="button" class="btn mini" @click="openBindPanel(row)">绑定账号</button>
                 <button type="button" class="btn mini" @click="qcForm.id = row.id; qcForm.qc_name = row.qc_name ?? ''; qcForm.qc_id = row.qc_id ?? ''; qcForm.subject = row.subject ?? ''; qcForm.remark = row.remark ?? ''; showQcForm = true">编辑</button>
                 <button type="button" class="btn mini danger" @click="deleteQc(row)">删除</button>
               </td>
@@ -1188,16 +1295,14 @@ function toggleSelectBind(id: number): void {
       </div>
       <div v-if="compactLayout" class="compact-list qc-card-list">
         <article v-for="row in qcs" :key="row.id" class="compact-card">
-          <div class="compact-head"><strong>{{ row.qc_name || '未命名千川账户' }}</strong><span class="tag" :class="qcLoginConfirmed(row) ? 'ok' : 'muted'">{{ qcLoginLabel(row) }}</span></div>
+          <div class="compact-head"><strong>{{ row.qc_name || '未命名广告主档案' }}</strong><span class="tag muted">历史配置档案</span></div>
           <div class="compact-summary"><span>千川 ID：{{ row.qc_id || '—' }}</span><span>绑定 {{ row.bind_count }} 个账号</span><span>{{ row.subject || '未填写主体' }}</span></div>
           <div class="compact-actions">
-            <button type="button" class="btn mini primary" :disabled="busy" @click="openQcLogin(row)">打开共享千川</button>
-            <button type="button" class="btn mini" @click="openBindPanel(row)">绑定账号</button>
             <button type="button" class="btn mini" @click="qcForm.id = row.id; qcForm.qc_name = row.qc_name ?? ''; qcForm.qc_id = row.qc_id ?? ''; qcForm.subject = row.subject ?? ''; qcForm.remark = row.remark ?? ''; showQcForm = true">编辑</button>
           </div>
           <details class="compact-details"><summary>详细信息与更多操作</summary>
             <div class="compact-fields"><span>内置缓存（与网页登录分开）：{{ qcLoginMap[row.id] ? (qcLoginMap[row.id]!.loggedIn ? '有记录' : '无记录') : '未检查' }}</span><span>最近登录记录：{{ row.last_check ? new Date(row.last_check).toLocaleString('zh-CN') : '—' }}</span><span>备注：{{ row.remark || '—' }}</span></div>
-            <div class="compact-actions"><button v-if="row.qc_id" type="button" class="btn mini" @click="copyText(row.qc_id!)">复制 ID</button><button type="button" class="btn mini" @click="checkQcLogin(row)">查内置缓存</button><button type="button" class="btn mini danger" @click="deleteQc(row)">删除</button></div>
+            <div class="compact-actions"><button v-if="row.qc_id" type="button" class="btn mini" @click="copyText(row.qc_id!)">复制 ID</button><button type="button" class="btn mini danger" @click="deleteQc(row)">删除</button></div>
           </details>
         </article>
         <p v-if="qcs.length === 0" class="empty">暂无千川账户，点「新增千川账户」开始</p>
@@ -1212,7 +1317,14 @@ function toggleSelectBind(id: number): void {
         <div class="form-grid">
           <label>名称 *<input v-model="accountForm.name" placeholder="账号名（也是素材目录名）" /></label>
           <label>抖音号<input v-model="accountForm.douyin_id" placeholder="抖音号 / sec_uid" /></label>
-          <label>千川ID<input v-model="accountForm.qianchuan_id" placeholder="快捷绑定千川ID" /></label>
+          <label>千川广告主 ID<input v-model="accountForm.qianchuan_id" inputmode="numeric" maxlength="20" placeholder="8–20 位数字" /></label>
+          <label>主体千川账号
+            <select v-model="accountForm.qianchuan_principal_id">
+              <option value="0">暂不绑定</option>
+              <option v-for="principal in principals" :key="principal.id" :value="String(principal.id)">{{ principal.name }}（{{ principal.bind_count }} 个账号共用）</option>
+            </select>
+          </label>
+          <p class="full qc-login-guide">主体登录态独立保存。一个主体可以供多个百应账号使用；每个百应账号仍需填写自己的广告主 ID。</p>
           <label>运营分类<input v-model="accountForm.category" placeholder="如：美妆、食品" /></label>
           <label>绑定手机号<input v-model="accountForm.phone" /></label>
           <label>状态
@@ -1226,6 +1338,31 @@ function toggleSelectBind(id: number): void {
         <div class="modal-ops">
           <button type="button" class="btn" @click="showAccountForm = false">取消</button>
           <button type="button" class="btn primary" :disabled="busy || !accountForm.name" @click="saveAccount">保存</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 弹层：百应账号千川绑定 ==================== -->
+    <div v-if="showQianchuanBindingForm" class="modal-mask" @click.self="showQianchuanBindingForm = false">
+      <div class="modal">
+        <h3>绑定千川 · {{ qianchuanBindingForm.accountName }}</h3>
+        <p class="muted">每个百应账号填写自己的广告主 ID，并选择登录用的主体千川账号。</p>
+        <div class="form-grid">
+          <label class="full">千川广告主 ID
+            <input v-model="qianchuanBindingForm.advertiserId" inputmode="numeric" maxlength="20" placeholder="8–20 位数字" />
+          </label>
+          <label class="full">主体千川账号
+            <select v-model="qianchuanBindingForm.principalId">
+              <option value="0">暂不绑定主体</option>
+              <option v-for="principal in principals" :key="principal.id" :value="String(principal.id)">{{ principal.name }}（{{ principal.bind_count }} 个百应账号共用）</option>
+            </select>
+          </label>
+        </div>
+        <p v-if="!principals.length" class="qc-login-guide">还没有主体登录身份。请先新增主体账号，再回来绑定。</p>
+        <div class="modal-ops">
+          <button v-if="!principals.length" type="button" class="btn" :disabled="busy" @click="addPrincipalForBinding">新增主体账号</button>
+          <button type="button" class="btn" @click="showQianchuanBindingForm = false">取消</button>
+          <button type="button" class="btn primary" :disabled="busy" @click="saveQianchuanBinding">保存绑定</button>
         </div>
       </div>
     </div>
@@ -1255,7 +1392,7 @@ function toggleSelectBind(id: number): void {
           <label>所属主体<input v-model="qcForm.subject" /></label>
           <label>备注<input v-model="qcForm.remark" /></label>
         </div>
-        <p class="qc-login-guide">千川计划页读取这里保存的广告主 ID。账号卡片里单独填写的千川 ID，需要在账户列表点击“核对并同步已填千川 ID”。</p>
+        <p class="qc-login-guide">此处是旧计划配置使用的广告主档案。新账号绑定请在百应账号编辑表单填写广告主 ID 和主体千川账号。</p>
         <div class="modal-ops">
           <button type="button" class="btn" @click="showQcForm = false">取消</button>
           <button type="button" class="btn primary" :disabled="busy" @click="saveQc">保存</button>
@@ -1263,19 +1400,19 @@ function toggleSelectBind(id: number): void {
       </div>
     </div>
 
-    <!-- ==================== 弹层：千川绑定账号 ==================== -->
-    <div v-if="showBindPanel && bindTarget" class="modal-mask" @click.self="showBindPanel = false">
+    <!-- ==================== 弹层：主体千川账号 ==================== -->
+    <div v-if="showPrincipalForm" class="modal-mask" @click.self="showPrincipalForm = false">
       <div class="modal">
-        <h3>绑定账号到「{{ bindTarget.qc_name ?? bindTarget.qc_id ?? '千川账户' }}」（一个千川可关联多个抖音号）</h3>
-        <div class="bind-list">
-          <label v-for="a in accounts" :key="a.id" class="bind-item">
-            <input type="checkbox" :checked="bindSelected.has(a.id)" @change="toggleSelectBind(a.id)" />
-            {{ a.name }}（{{ a.douyin_id ?? '无抖音号' }}）
-          </label>
+        <h3>{{ principalForm.id === 0 ? '新增主体千川账号' : '编辑主体千川账号' }}</h3>
+        <div class="form-grid">
+          <label>主体账号名称 *<input v-model="principalForm.name" placeholder="例如：公司主体千川账号" /></label>
+          <label>主体说明<input v-model="principalForm.subject" placeholder="可选，便于识别登录身份" /></label>
+          <label class="full">备注<input v-model="principalForm.remark" /></label>
         </div>
+        <p class="qc-login-guide">此处只维护登录身份。请先保存，再到各百应账号编辑页分别填写广告主 ID 并选择此主体。</p>
         <div class="modal-ops">
-          <button type="button" class="btn" @click="showBindPanel = false">取消</button>
-          <button type="button" class="btn primary" :disabled="busy" @click="saveBind">保存绑定</button>
+          <button type="button" class="btn" @click="showPrincipalForm = false">取消</button>
+          <button type="button" class="btn primary" :disabled="busy || !principalForm.name.trim()" @click="savePrincipal">保存</button>
         </div>
       </div>
     </div>
@@ -1389,8 +1526,25 @@ function toggleSelectBind(id: number): void {
   gap: 8px;
 }
 
+.account-filter-bar,
+.account-filter-bar label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.account-filter-bar {
+  justify-content: space-between;
+  font-size: 12px;
+  flex-shrink: 0;
+}
+
+.account-filter-bar select { max-width: min(280px, 100%); }
+
 .account-list-viewport {
   flex: 1 1 auto;
+  min-width: 0;
   min-height: 160px;
   overflow: auto;
   overscroll-behavior: contain;
@@ -1482,6 +1636,27 @@ function toggleSelectBind(id: number): void {
   background: #fafbfc;
 }
 
+.account-table-wrap {
+  min-width: 850px;
+  overflow: visible;
+}
+
+.account-grid th, .account-grid td { padding: 7px 9px; }
+.account-identity-cell { width: 24%; max-width: 270px; }
+.account-identity-name { display: flex; align-items: center; gap: 6px; }
+.account-identity-name .tag { font-size: 11px; max-width: 90px; margin-right: 0; }
+.account-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.account-qc-cell { font-variant-numeric: tabular-nums; }
+.account-unbound { display: block; }
+.account-grid .account-count { text-align: right; font-variant-numeric: tabular-nums; }
+.account-grid .account-plan-count { background: var(--brand-soft); }
+.account-grid .account-positive { color: var(--success); font-weight: 600; }
+.account-row-actions { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; white-space: nowrap; }
+.account-row-actions .btn { flex: 0 0 auto; padding: 2px 4px; font-size: 11px; }
+.account-grid .account-detail-row td { padding: 10px 14px; white-space: normal; background: var(--bg-app); }
+.account-detail-row .compact-fields { grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); margin-top: 0; }
+.account-qc-actions { margin-bottom: 7px; font-size: 12px; }
+
 .cell-main {
   font-weight: 600;
 }
@@ -1520,18 +1695,6 @@ function toggleSelectBind(id: number): void {
   flex-wrap: wrap;
   gap: 4px;
 }
-
-.selection-category {
-  min-width: 130px;
-  max-width: 170px;
-  white-space: nowrap !important;
-  line-height: 1.45;
-}
-
-.selection-category-details { max-width: 170px; }
-.selection-category-details > summary { overflow: hidden; cursor: pointer; text-overflow: ellipsis; white-space: nowrap; }
-.selection-category-details ul { max-height: 180px; margin: 5px 0; padding-left: 18px; overflow: auto; white-space: normal; }
-.selection-category-details li { margin: 2px 0; line-height: 1.4; }
 
 .pagination-bar {
   display: flex;
@@ -1599,21 +1762,11 @@ function toggleSelectBind(id: number): void {
 .compact-list { display: none; }
 .compact-card { min-width: 0; padding: 13px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
 .compact-card:hover { border-color: #bacced; }
-.compact-head, .compact-identity, .compact-summary, .compact-actions { display: flex; align-items: center; gap: 8px; }
+.compact-head, .compact-summary, .compact-actions { display: flex; align-items: center; gap: 8px; }
 .compact-head { justify-content: space-between; }
 .compact-head strong { font-size: 14px; color: var(--text); }
-.compact-identity { min-width: 0; cursor: pointer; }
-.compact-identity span { display: flex; flex-direction: column; min-width: 0; }
-.compact-identity strong, .compact-identity small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.compact-identity small { color: var(--text-muted); font-size: 11px; }
 .compact-summary { flex-wrap: wrap; margin: 8px 0; color: var(--text-muted); font-size: 12px; }
 .compact-summary span + span::before { content: '·'; margin-right: 8px; }
-.account-login-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin: 10px 0; }
-.account-login-entry { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; min-width: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-app); font-size: 12px; }
-.account-login-entry strong { color: var(--text); font-size: 13px; }
-.account-login-entry > span, .account-qc-entry span { overflow-wrap: anywhere; }
-.account-qc-entry { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px; width: 100%; }
-.account-qc-entry + .account-qc-entry { border-top: 1px solid var(--border); padding-top: 6px; }
 .compact-actions { flex-wrap: wrap; }
 .compact-details { margin-top: 9px; border-top: 1px solid var(--border); padding-top: 8px; }
 .compact-details summary { color: var(--brand); cursor: pointer; font-size: 12px; }
@@ -1621,7 +1774,7 @@ function toggleSelectBind(id: number): void {
 .compact-category-paths { max-height: 120px; margin: 0 0 9px; padding-left: 20px; overflow: auto; color: var(--text-muted); font-size: 12px; }
 
 @media (max-width: 2400px) {
-  .account-table-wrap, .qc-table-wrap { display: none; }
+  .qc-table-wrap { display: none; }
   .compact-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 8px; flex: none; }
 }
 @media (max-width: 1200px) {
@@ -1629,7 +1782,7 @@ function toggleSelectBind(id: number): void {
   .batch-info { margin-left: 0; }
 }
 @media (max-width: 520px) {
-  .account-login-grid { grid-template-columns: minmax(0, 1fr); }
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .error-bar {
@@ -1801,7 +1954,8 @@ function toggleSelectBind(id: number): void {
 }
 .acct-view { gap: 12px; padding: 14px; }
 .stats { gap: 10px; }
-.stat-card { padding: 14px; }
+.stat-card { padding: 10px 12px; }
+.stat-card .num { font-size: 20px; }
 .stat-card:first-child { background: var(--bg-panel); border-color: var(--border); }
 .btn { min-height: 32px; border-radius: var(--radius-control); }
 .btn.primary { border-color: var(--brand); background: var(--brand); color: #fff; }

@@ -14,7 +14,8 @@ from pathlib import Path
 class SelectionCandidatePoolReuseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.source = Path(__file__).resolve().parents[1] / "desktop/src/renderer/src/utils/selection_candidates.ts"
+        cls.desktop = Path(__file__).resolve().parents[1] / "desktop"
+        cls.source = cls.desktop / "src/renderer/src/utils/selection_candidates.ts"
 
     def run_node(self, expression: str):
         node = shutil.which("node")
@@ -30,14 +31,14 @@ class SelectionCandidatePoolReuseTests(unittest.TestCase):
             output = Path(temp_dir) / "selection_candidates.cjs"
             script = f"""
 const fs = require('fs');
-const ts = require('D:/投广管理客户端-2/desktop/node_modules/typescript');
+const ts = require('typescript');
 const source = fs.readFileSync({json.dumps(str(self.source))}, 'utf8');
 const compiled = ts.transpileModule(source, {{ compilerOptions: {{ module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }}}}).outputText;
 fs.writeFileSync({json.dumps(str(output))}, compiled, 'utf8');
 const mod = require({json.dumps(str(output))});
 {expression}
 """
-            result = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True)
+            result = subprocess.run([node, "-e", script], cwd=self.desktop, capture_output=True, text=True, check=True)
             return json.loads(result.stdout)
 
     def test_same_conditions_reuse_and_condition_changes_split(self):

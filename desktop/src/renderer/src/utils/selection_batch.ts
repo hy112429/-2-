@@ -15,8 +15,27 @@ export function hasBatchCandidatePoolReachedThreshold(validCount: number, target
 
 export function hasPreparedBatchVideo(item: Record<string, unknown>): boolean {
   return item.batchVideoReady === true && item.cartAdded === true && item.skipped !== true &&
+    item.publishPermanentFailure !== true && item.publishQueueStatus !== 'published' &&
     item.videoProcessingFailed !== true && item.publishQueueUnknown !== true &&
     typeof item.video9x16 === 'string' && item.video9x16.trim().length > 0
+}
+
+export function batchPublicationProgress(items: readonly Record<string, unknown>[]) {
+  const published = new Set<string>()
+  const pending = new Set<string>()
+  for (const item of items) {
+    const id = String(item.productId ?? '').trim()
+    if (!id || item.cartAdded !== true) continue
+    if (item.publishQueueStatus === 'published') published.add(id)
+    else if (item.publishPermanentFailure !== true) pending.add(id)
+  }
+  for (const id of published) pending.delete(id)
+  return { published: published.size, pending: pending.size }
+}
+
+export function remainingBatchPublishSlots(items: readonly Record<string, unknown>[], target: number): number {
+  const { published, pending } = batchPublicationProgress(items)
+  return Math.max(0, target - published - pending)
 }
 
 export type SelectionAccountState = '排队中' | '执行中' | '完成' | '部分完成' | '失败' | '未执行'
@@ -461,16 +480,12 @@ export function getSelectionRecoveryMode(
   const hasCartFailure = completed.some((item) => item.cartAdded !== true && item.skipped !== true)
   const hasConfirmedCart = completed.some((item) => item.cartAdded === true)
   const isAfterCartStage = stage === 'quota_cart' || stage === 'video_pending'
-  const publishedCount = completed.filter((item) => item.skipped !== true && item.cartAdded === true &&
-    item.publishQueueStatus === 'published').length
   const hasUnprocessedCart = completed.some((item) => item.skipped !== true && item.cartAdded === true &&
+    item.publishPermanentFailure !== true && item.publishQueueStatus !== 'published' &&
     item.videoProcessingFailed !== true && item.publishQueueUnknown !== true &&
     (typeof item.video9x16 !== 'string' || !item.publishQueueTaskId))
-  const hasPendingPublication = completed.some((item) => item.skipped !== true && item.cartAdded === true &&
-    !item.publishQueueError &&
-    ['scheduled', 'awaiting_confirmation', 'queued', 'publishing'].includes(String(item.publishQueueStatus ?? '')))
-  const needsPublishReplacement = stage === 'video_pending' && hasCandidateCheckpoint &&
-    publishTarget > 0 && publishedCount < publishTarget && !hasUnprocessedCart && !hasPendingPublication
+  const needsPublishReplacement = isAfterCartStage &&
+    publishTarget > 0 && remainingBatchPublishSlots(completed, publishTarget) > 0 && !hasUnprocessedCart
   return {
     resumeAfterCart: (isAfterCartStage && hasConfirmedCart && !hasCartFailure && !needsPublishReplacement) ||
       (stage === 'candidate_refilling' && hasConfirmedCart && hasUnprocessedCart),
@@ -482,10 +497,10 @@ export function getSelectionRecoveryMode(
 
 export const MAX_SELECTION_REFILL_ROUNDS = 5
 
-/** 首轮逐账号结束后，对仍缺发布回执的账号安排有界补齐。 */
+/** 五轮短退避之后，保留任务并降低续查频率。 */
 export function selectionRefillDelayMinutes(round: number): number | null {
-  if (!Number.isInteger(round) || round < 1 || round > MAX_SELECTION_REFILL_ROUNDS) return null
-  return [1, 2, 4, 8, 15][round - 1]
+  if (!Number.isInteger(round) || round < 1) return null
+  return [1, 2, 4, 8, 15][round - 1] ?? 60
 }
 
 /** 仅百应频控、暂时性网络错误或原因未确认的 11001 进入自动续跑；账号级阻塞由串行调度器处理。 */

@@ -210,7 +210,7 @@ onMounted(() => void refresh())
 
 <template>
   <section class="dashboard">
-    <header class="dashboard-heading">
+    <header class="dashboard-heading" data-workspace-section="dashboard-today">
       <div>
         <div class="eyebrow">工作台</div>
         <h1>今天的工作</h1>
@@ -240,7 +240,7 @@ onMounted(() => void refresh())
       </article>
     </section>
 
-    <section class="workflow-card" aria-label="业务流程">
+    <section class="workflow-card" aria-label="业务流程" data-workspace-section="dashboard-actions">
       <div class="section-heading">
         <div>
           <h2>常用操作</h2>
@@ -267,7 +267,7 @@ onMounted(() => void refresh())
       </div>
     </section>
 
-    <section class="task-card">
+    <section class="task-card" data-workspace-section="dashboard-attention">
       <div class="task-heading">
         <div>
           <h2>需要你处理</h2>

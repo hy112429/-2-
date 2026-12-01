@@ -11,10 +11,20 @@ import { refreshMountedViews } from './utils/app_refresh'
 // 当前选中的顶部菜单与左侧导航。
 const activeTop = ref('百应工作台')
 const activeNav = ref('投放看板')
+const activeSection = ref('')
+const sectionRequestId = ref(0)
 
 function activateNav(value: string): void {
   activeNav.value = value
   activeTop.value = '百应工作台'
+  activeSection.value = ''
+}
+
+function activateSection(nav: string, section: string): void {
+  activeNav.value = nav
+  activeTop.value = '百应工作台'
+  activeSection.value = section
+  sectionRequestId.value += 1
 }
 
 // 状态栏数据。素材库记录数从 SQLite 实时查询；扫描/删除后由素材库界面广播刷新。
@@ -180,10 +190,10 @@ onBeforeUnmount(() => {
     <TopMenu v-model:active="activeTop" :refreshing="refreshing" :refresh-disabled="!startupReady" @refresh="refreshApp" />
 
     <div class="body">
-      <SideNav :active="activeTop === '商品查询' ? '' : activeNav" @update:active="activateNav" />
+      <SideNav :active="activeTop === '商品查询' ? '' : activeNav" :active-section="activeSection" @update:active="activateNav" @select-section="activateSection" />
       <div v-if="startupError" class="startup-state error">本地数据初始化失败：{{ startupError }}</div>
       <div v-else-if="!startupReady" class="startup-state">正在准备本机数据目录…</div>
-      <WorkArea v-else :top="activeTop" :nav="activeNav" @navigate="activateNav" />
+      <WorkArea v-else :top="activeTop" :nav="activeNav" :section="activeSection" :section-request-id="sectionRequestId" @navigate="activateNav" />
     </div>
 
     <StatusBar

@@ -6,7 +6,7 @@ interface Violation { remoteMaterialId: string; materialName: string; verdict: s
 interface Item { id: number; remote_material_id: string; material_name: string; status: string; outcome_reason: string; screenshot_path: string }
 interface Batch { id: number; status: string; manifest_path: string }
 interface History { id: number; status: string; item_count: number; deleted_count: number; created_at: string }
-const props = defineProps<{ qianchuanAccountId: number }>()
+const props = defineProps<{ accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }>()
 const rows = ref<Violation[]>([])
 const selected = ref<Set<string>>(new Set())
 const batch = ref<Batch | null>(null)
@@ -22,7 +22,7 @@ const sizes = [10, 20, 30, 40, 50, 80, 100]
 const pages = computed(() => Math.max(1, Math.ceil(rows.value.length / pageSize.value)))
 const visible = computed(() => rows.value.slice((page.value - 1) * pageSize.value, page.value * pageSize.value))
 const selectedIds = computed(() => rows.value.filter(row => row.deletable && selected.value.has(row.remoteMaterialId)).map(row => row.remoteMaterialId))
-watch(() => props.qianchuanAccountId, () => {
+watch(() => [props.accountId, props.qianchuanAccountId, props.principalAccountId, props.advertiserId], () => {
   rows.value = []; selected.value = new Set(); batch.value = null; items.value = []; complete.value = false; page.value = 1
   pastBatches.value = []; if (props.qianchuanAccountId) void loadHistory()
 }, { immediate: true })
@@ -45,10 +45,13 @@ async function openBatch(id: number): Promise<void> {
   catch (error) { message.value = String(error) }
 }
 async function scan(): Promise<void> {
-  if (!props.qianchuanAccountId || busy.value) return
+  if (!props.accountId || !props.qianchuanAccountId || !props.principalAccountId || !props.advertiserId || busy.value) return
   busy.value = true; message.value = ''; selected.value = new Set(); batch.value = null; items.value = []
   try {
-    const data = checked(await window.api.qianchuan.scanViolations(props.qianchuanAccountId))
+    const data = checked(await window.api.qianchuan.scanViolations({
+      accountId: props.accountId, qianchuanAccountId: props.qianchuanAccountId,
+      principalAccountId: props.principalAccountId, advertiserId: props.advertiserId
+    }))
     rows.value = Array.isArray(data.rows) ? data.rows as Violation[] : []
     complete.value = data.complete === true; page.value = 1
     message.value = `读取到 ${rows.value.length} 条劣质或违规素材。${complete.value ? '' : '列表未完整读取，删除已禁用。'}`
@@ -59,7 +62,10 @@ async function prepare(): Promise<void> {
   if (!complete.value || !selectedIds.value.length || busy.value) return
   busy.value = true
   try {
-    const data = checked(await window.api.qianchuan.prepareViolationDeletion({ qianchuanAccountId: props.qianchuanAccountId, ids: selectedIds.value }))
+    const data = checked(await window.api.qianchuan.prepareViolationDeletion({ target: {
+      accountId: props.accountId, qianchuanAccountId: props.qianchuanAccountId,
+      principalAccountId: props.principalAccountId, advertiserId: props.advertiserId
+    }, ids: selectedIds.value }))
     batch.value = data.batch as Batch; items.value = data.items as Item[]
     message.value = `已生成 ${items.value.length} 条删除清单，保存在本机；可导出 CSV。`
     await loadHistory()

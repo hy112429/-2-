@@ -16,8 +16,8 @@ from typing import Any
 
 from db import DEFAULT_DB_PATH, connect, emit, now_text
 from qianchuan_browser import (
-    MATERIAL_NAV_LABELS, SHARED_PROFILE, UploadStopped, _check_page_gate, _check_upload_account, _material_context,
-    _named_control, _one_visible, _select_page, _upload_workbench, read_verified_port,
+    MATERIAL_NAV_LABELS, UploadStopped, _check_page_gate, _check_upload_account, _material_context,
+    _named_control, _one_visible, _select_page, _upload_workbench, is_managed_qianchuan_profile, read_verified_port,
 )
 
 REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -31,10 +31,12 @@ CREATE TABLE IF NOT EXISTS qianchuan_violation_materials (
   PRIMARY KEY(qianchuan_account_id, remote_material_id)
 );
 CREATE TABLE IF NOT EXISTS qianchuan_violation_scans (
-  qianchuan_account_id INTEGER PRIMARY KEY, completed_at TEXT NOT NULL, complete INTEGER NOT NULL
+  qianchuan_account_id INTEGER PRIMARY KEY, completed_at TEXT NOT NULL, complete INTEGER NOT NULL,
+  account_id INTEGER, principal_account_id INTEGER, advertiser_id TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS qianchuan_violation_batches (
   id INTEGER PRIMARY KEY AUTOINCREMENT, qianchuan_account_id INTEGER NOT NULL,
+  account_id INTEGER, principal_account_id INTEGER, advertiser_id TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL, manifest_path TEXT NOT NULL, created_at TEXT NOT NULL,
   completed_at TEXT
 );
@@ -58,6 +60,16 @@ def ensure_schema(db: sqlite3.Connection) -> None:
     columns = {row["name"] for row in db.execute("PRAGMA table_info(qianchuan_violation_materials)")}
     if "deletable" not in columns:
         db.execute("ALTER TABLE qianchuan_violation_materials ADD COLUMN deletable INTEGER NOT NULL DEFAULT 0")
+    scan_columns = {row["name"] for row in db.execute("PRAGMA table_info(qianchuan_violation_scans)")}
+    for name, declaration in (("account_id", "INTEGER"), ("principal_account_id", "INTEGER"),
+                              ("advertiser_id", "TEXT NOT NULL DEFAULT ''")):
+        if name not in scan_columns:
+            db.execute(f"ALTER TABLE qianchuan_violation_scans ADD COLUMN {name} {declaration}")
+    batch_columns = {row["name"] for row in db.execute("PRAGMA table_info(qianchuan_violation_batches)")}
+    for name, declaration in (("account_id", "INTEGER"), ("principal_account_id", "INTEGER"),
+                              ("advertiser_id", "TEXT NOT NULL DEFAULT ''")):
+        if name not in batch_columns:
+            db.execute(f"ALTER TABLE qianchuan_violation_batches ADD COLUMN {name} {declaration}")
     db.commit()
 
 
@@ -74,14 +86,53 @@ def require_account(db: sqlite3.Connection, qc_id: int) -> None:
         raise ValueError("千川账户不存在")
 
 
-def _shared_advertiser(db: sqlite3.Connection, args: argparse.Namespace) -> str:
+def _validate_saved_target(db: sqlite3.Connection, qc_id: int, principal_id: int, advertiser: str) -> None:
+    require_account(db, qc_id)
+    profiles = db.execute(
+        "SELECT qc_id FROM qianchuan_accounts WHERE id=?", (qc_id,)
+    ).fetchone()
+    duplicate_count = db.execute(
+        "SELECT COUNT(*) FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=?", (advertiser,)
+    ).fetchone()[0]
+    principal = db.execute(
+        "SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone()
+    if (not profiles or str(profiles["qc_id"] or "").strip() != advertiser or
+            int(duplicate_count) != 1 or not principal or not re.fullmatch(r"\d{8,20}", advertiser)):
+        raise ValueError("千川违规操作的主体或广告主快照无效、不唯一或已被删除")
+
+
+def _current_target(db: sqlite3.Connection, args: argparse.Namespace) -> tuple[int, int, str]:
+    account_id = int(getattr(args, "account_id", 0) or 0)
+    principal_id = int(getattr(args, "principal_account_id", 0) or 0)
+    advertiser = str(getattr(args, "advertiser_id", "") or "").strip()
+    account = db.execute(
+        "SELECT status,qianchuan_id,qianchuan_principal_id FROM accounts WHERE id=?", (account_id,)
+    ).fetchone()
+    if (not account or account["status"] != "active" or str(account["qianchuan_id"] or "").strip() != advertiser or
+            int(account["qianchuan_principal_id"] or 0) != principal_id):
+        raise ValueError("所选百应账号与主体千川账号或广告主 ID 的绑定已变化，请刷新后重试")
+    profiles = db.execute(
+        "SELECT id FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=? ORDER BY id", (advertiser,)
+    ).fetchall()
+    legacy = db.execute(
+        "SELECT qianchuan_row_id FROM account_qianchuan WHERE account_row_id=? ORDER BY id", (account_id,)
+    ).fetchall()
+    if len(profiles) != 1 or int(profiles[0]["id"]) != args.qianchuan_account_id or \
+            len(legacy) != 1 or int(legacy[0]["qianchuan_row_id"]) != args.qianchuan_account_id:
+        raise ValueError("广告主档案未与百应账号建立唯一关联")
+    _validate_saved_target(db, args.qianchuan_account_id, principal_id, advertiser)
+    return account_id, principal_id, advertiser
+
+
+def _target_advertiser(db: sqlite3.Connection, args: argparse.Namespace) -> str:
     profile = getattr(args, "profile_path", None)
-    if profile is None or profile.name.lower() != SHARED_PROFILE:
-        return ""
-    row = db.execute("SELECT qc_id FROM qianchuan_accounts WHERE id=?", (args.qianchuan_account_id,)).fetchone()
-    advertiser = str(row["qc_id"] or "") if row else ""
-    if not re.fullmatch(r"\d{8,20}", advertiser):
-        raise ValueError("共享千川浏览器操作前须有已绑定的目标广告主 ID")
+    principal_id = int(getattr(args, "principal_account_id", 0) or 0)
+    advertiser = str(getattr(args, "advertiser_id", "") or "").strip()
+    if profile is None or not is_managed_qianchuan_profile(profile) or \
+            profile.name.lower() != f"qianchuan-principal-{principal_id}":
+        raise ValueError("违规素材操作必须使用本任务绑定主体的专属千川浏览器")
+    _validate_saved_target(db, args.qianchuan_account_id, principal_id, advertiser)
     return advertiser
 
 
@@ -155,9 +206,11 @@ def _next_page(page: Any) -> bool:
 
 
 def _connect(args: argparse.Namespace, advertiser_id: str = "") -> Any:
-    if args.profile_path.name.lower() == SHARED_PROFILE and not advertiser_id:
-        raise ValueError("共享千川素材操作缺少目标广告主 ID")
-    port = read_verified_port(args.profile_path, args.cdp_port, args.qianchuan_account_id)
+    principal_id = int(getattr(args, "principal_account_id", 0) or 0)
+    if not advertiser_id or principal_id < 1:
+        raise ValueError("千川违规素材操作缺少主体或广告主快照")
+    port = read_verified_port(args.profile_path, args.cdp_port, args.qianchuan_account_id,
+                              principal_account_id=principal_id)
     from playwright.sync_api import sync_playwright
     playwright = sync_playwright().start()
     try:
@@ -170,7 +223,8 @@ def _connect(args: argparse.Namespace, advertiser_id: str = "") -> Any:
 
 def scan(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
     require_account(db, args.qianchuan_account_id)
-    advertiser = _shared_advertiser(db, args)
+    account_id, principal_id, advertiser = _current_target(db, args)
+    _target_advertiser(db, args)
     playwright, _browser, page = _connect(args, advertiser)
     try:
         rows: dict[str, dict[str, Any]] = {}
@@ -205,10 +259,12 @@ def scan(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
                        "deletable=excluded.deletable,last_seen_at=excluded.last_seen_at",
                        (args.qianchuan_account_id, item["remoteMaterialId"], item["materialName"],
                         item["verdict"], item["reason"], item["detectedAt"], int(item["deletable"]), now))
-        db.execute("INSERT INTO qianchuan_violation_scans (qianchuan_account_id,completed_at,complete) "
-                   "VALUES (?,?,?) ON CONFLICT(qianchuan_account_id) DO UPDATE SET "
-                   "completed_at=excluded.completed_at,complete=excluded.complete",
-                   (args.qianchuan_account_id, now, int(complete)))
+        db.execute("INSERT INTO qianchuan_violation_scans "
+                   "(qianchuan_account_id,completed_at,complete,account_id,principal_account_id,advertiser_id) "
+                   "VALUES (?,?,?,?,?,?) ON CONFLICT(qianchuan_account_id) DO UPDATE SET "
+                   "completed_at=excluded.completed_at,complete=excluded.complete,account_id=excluded.account_id, "
+                   "principal_account_id=excluded.principal_account_id,advertiser_id=excluded.advertiser_id",
+                   (args.qianchuan_account_id, now, int(complete), account_id, principal_id, advertiser))
         event(db, args.qianchuan_account_id, "scan", "complete" if complete else "partial",
               f"识别 {len(rows)} 条，缺少素材 ID {len(unidentifiable)} 条")
         db.commit()
@@ -260,15 +316,22 @@ def history(db: sqlite3.Connection, qc_id: int) -> dict[str, Any]:
     return {"ok": True, "rows": [dict(row) for row in rows]}
 
 
-def prepare(db: sqlite3.Connection, qc_id: int, ids: list[str], export_dir: Path) -> dict[str, Any]:
+def prepare(db: sqlite3.Connection, qc_id: int, account_id: int, principal_id: int,
+            advertiser: str, ids: list[str], export_dir: Path) -> dict[str, Any]:
     require_account(db, qc_id)
+    args = argparse.Namespace(qianchuan_account_id=qc_id, account_id=account_id,
+                              principal_account_id=principal_id, advertiser_id=advertiser)
+    _current_target(db, args)
     if not ids or len(ids) > 50 or len(set(ids)) != len(ids) or any(not REMOTE_ID.fullmatch(x) for x in ids):
         raise ValueError("请选择 1–50 条有唯一千川素材 ID 的违规素材")
     cutoff = (datetime.now() - timedelta(minutes=30)).isoformat(timespec="seconds")
-    scan_row = db.execute("SELECT complete,completed_at FROM qianchuan_violation_scans "
+    scan_row = db.execute("SELECT complete,completed_at,account_id,principal_account_id,advertiser_id FROM qianchuan_violation_scans "
                           "WHERE qianchuan_account_id=?", (qc_id,)).fetchone()
     if scan_row is None or not scan_row["complete"] or scan_row["completed_at"] < cutoff:
         raise ValueError("请先完整刷新该千川账户的违规素材列表")
+    if (int(scan_row["account_id"] or 0), int(scan_row["principal_account_id"] or 0),
+            str(scan_row["advertiser_id"] or "")) != (account_id, principal_id, advertiser):
+        raise ValueError("最近一次违规扫描使用了其他百应账号或主体，请在当前绑定下重新读取")
     records = []
     for material_id in ids:
         row = db.execute("SELECT * FROM qianchuan_violation_materials WHERE qianchuan_account_id=? "
@@ -291,16 +354,17 @@ def prepare(db: sqlite3.Connection, qc_id: int, ids: list[str], export_dir: Path
         return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
     with manifest.open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("千川账户ID", "千川素材ID", "素材名称", "判定结果", "原因", "检测时间"))
+        writer.writerow(("主体千川账号ID", "广告主ID", "千川素材ID", "素材名称", "判定结果", "原因", "检测时间"))
         for row in records:
-            writer.writerow(tuple(map(safe_cell, (qc_id, row["remote_material_id"], row["material_name"],
+            writer.writerow(tuple(map(safe_cell, (principal_id, advertiser, row["remote_material_id"], row["material_name"],
                                                row["verdict"], row["reason"], row["detected_at"]))))
     now = now_text()
     try:
         db.execute("BEGIN IMMEDIATE")
         cursor = db.execute("INSERT INTO qianchuan_violation_batches "
-                            "(qianchuan_account_id,status,manifest_path,created_at) VALUES (?,?,?,?)",
-                            (qc_id, "prepared", str(manifest), now))
+                            "(qianchuan_account_id,account_id,principal_account_id,advertiser_id,status,manifest_path,created_at) "
+                            "VALUES (?,?,?,?,?,?,?)",
+                            (qc_id, account_id, principal_id, advertiser, "prepared", str(manifest), now))
         batch_id = cursor.lastrowid
         for row in records:
             db.execute("INSERT INTO qianchuan_violation_items "
@@ -380,13 +444,16 @@ def delete_one(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, An
     qc_id = batch["qianchuan_account_id"]
     if qc_id != args.qianchuan_account_id:
         raise ValueError("批次与千川账户不一致")
+    if (int(batch["account_id"] or 0), int(batch["principal_account_id"] or 0),
+            str(batch["advertiser_id"] or "")) != (args.account_id, args.principal_account_id, args.advertiser_id):
+        raise ValueError("违规删除任务缺少或更改了已保存的百应账号、主体与广告主快照")
     item = db.execute("SELECT * FROM qianchuan_violation_items WHERE id=? AND batch_id=?",
                       (args.item_id, args.batch_id)).fetchone()
     if item is None or item["status"] != "pending" or batch["status"] not in ("prepared", "running"):
         raise ValueError("该素材不在可执行的删除清单内")
     if batch["status"] == "prepared" and batch["created_at"] < (datetime.now() - timedelta(minutes=30)).isoformat(timespec="seconds"):
         raise ValueError("删除清单已超过 30 分钟，请刷新违规列表后重新生成")
-    advertiser = _shared_advertiser(db, args)
+    advertiser = _target_advertiser(db, args)
     db.execute("UPDATE qianchuan_violation_batches SET status='running' WHERE id=?", (args.batch_id,))
     db.execute("UPDATE qianchuan_violation_items SET status='deleting',updated_at=? WHERE id=?",
                (now_text(), args.item_id))
@@ -447,6 +514,9 @@ def build_parser() -> argparse.ArgumentParser:
     delete.add_argument("--item-id", type=int, required=True)
     for cmd in (scan_cmd, prep, delete):
         cmd.add_argument("--qianchuan-account-id", type=int, required=True)
+        cmd.add_argument("--account-id", type=int, required=True)
+        cmd.add_argument("--principal-account-id", type=int, required=True)
+        cmd.add_argument("--advertiser-id", required=True)
     for cmd in (scan_cmd, delete):
         cmd.add_argument("--profile-path", type=Path, required=True)
         cmd.add_argument("--cdp-port", type=int, required=True)
@@ -462,8 +532,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == "scan":
                 result = scan(db, args)
             elif args.command == "prepare":
-                result = prepare(db, args.qianchuan_account_id,
-                                 [item.strip() for item in args.ids.split(",")], args.export_dir)
+                result = prepare(db, args.qianchuan_account_id, args.account_id, args.principal_account_id,
+                                 args.advertiser_id, [item.strip() for item in args.ids.split(",")], args.export_dir)
             elif args.command == "batch":
                 result = batch_detail(db, args.batch_id)
             elif args.command == "history":

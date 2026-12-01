@@ -1,7 +1,10 @@
 import { BrowserWindow, WebContentsView, ipcMain, safeStorage, session, shell } from 'electron'
 import { openManagedBrowser } from './external_browser'
+import { runEngineCommand } from './engine'
 import { reserveQianchuanAccount, releaseQianchuanAccount } from './qianchuan_account_lock'
-import { QIANCHUAN_LOGIN_URL, QIANCHUAN_SHARED_PROFILE } from './qianchuan_browser_session'
+import {
+  prepareQianchuanWorkbench, QIANCHUAN_LOGIN_URL, qianchuanPrincipalProfileKey
+} from './qianchuan_browser_session'
 import type { Cookie, Session } from 'electron'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'fs'
 import { join, dirname } from 'path'
@@ -502,17 +505,63 @@ export function registerAccountLoginIpc(): void {
     return openExternalLogin(url, `account-${params.accountId}`, params.profilePath, params.accountId)
   })
 
-  ipcMain.handle('qianchuan:openLogin', async (_e, qcId: number) => {
-    if (!Number.isSafeInteger(qcId) || qcId < 1) {
-      return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '请选择有效的千川账户档案后再打开登录页' }
+  ipcMain.handle('qianchuan:openLogin', async (_e, accountId: number, workflow?: { advertiserId: string; principalAccountId: number; tabId?: string }) => {
+    if (!Number.isSafeInteger(accountId) || accountId < 1) {
+      return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '请选择有效的百应账号后再打开对应千川' }
     }
-    if (!reserveQianchuanAccount(qcId)) {
-      return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '共享千川浏览器正在执行任务，请稍后打开' }
-    }
+    let reservedPrincipalId = 0
     try {
-      return await openExternalLogin(QIANCHUAN_LOGIN_URL, QIANCHUAN_SHARED_PROFILE)
+      const accountResult = await runEngineCommand('account_manager.py', ['account-list'])
+      const accounts = (accountResult.result as { accounts?: Array<{
+        id: number; qianchuan_id?: string; qianchuan_principal_id?: number | null;
+        qianchuan_binding_state?: string
+      }> } | undefined)?.accounts
+      if (!accountResult.ok || !accounts) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: accountResult.error ?? '读取百应账号绑定失败' }
+      }
+      const account = accounts.find((row) => row.id === accountId)
+      if (!account) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '百应账号不存在，请刷新后重试' }
+      }
+      const advertiserId = String(account.qianchuan_id ?? '').trim()
+      const principalId = Number(account.qianchuan_principal_id ?? 0)
+      if (account.qianchuan_binding_state !== 'ready' || !Number.isSafeInteger(principalId) || principalId < 1) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL,
+          error: '该百应账号的广告主 ID 或主体千川账号尚未完成唯一绑定，请先到账号管理核对。' }
+      }
+      const listed = await runEngineCommand('account_manager.py', ['qianchuan-list'])
+      const profiles = (listed.result as { qianchuan_accounts?: Array<{ id: number; qc_id?: string }> } | undefined)
+        ?.qianchuan_accounts?.filter((row) => String(row.qc_id ?? '').trim() === advertiserId) ?? []
+      if (!listed.ok || profiles.length !== 1) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL,
+          error: `广告主 ID ${advertiserId} 对应的本机档案不唯一，请先在广告主档案中核对。` }
+      }
+      const qcId = profiles[0].id
+      if (!reserveQianchuanAccount(principalId)) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '该主体千川浏览器正在执行任务，请稍后打开' }
+      }
+      reservedPrincipalId = principalId
+      if (workflow !== undefined) {
+        const tabId = workflow?.tabId ?? ''
+        if (!/^\d{8,20}$/.test(advertiserId) || workflow?.advertiserId !== advertiserId ||
+          workflow?.principalAccountId !== principalId ||
+          typeof tabId !== 'string' || (tabId !== '' && !/^[a-f\d]{32}$/i.test(tabId))) {
+          return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '本轮主体、广告主绑定或标签页已变化，请重新确认' }
+        }
+        const prepared = await prepareQianchuanWorkbench(qcId, principalId, advertiserId, true, tabId)
+        return {
+          ok: Boolean(prepared.connection), external: true, url: QIANCHUAN_LOGIN_URL,
+          workflowTabId: prepared.workflowTabId, loginRequired: prepared.loginRequired,
+          error: prepared.reason
+        }
+      }
+      const opened = await openExternalLogin(QIANCHUAN_LOGIN_URL, qianchuanPrincipalProfileKey(principalId))
+      if (!opened.ok || !/^\d{8,20}$/.test(advertiserId)) return opened
+      const prepared = await prepareQianchuanWorkbench(qcId, principalId, advertiserId, false)
+      if (prepared.connection || prepared.loginRequired) return opened
+      return { ...opened, ok: false, error: prepared.reason ?? '已打开千川窗口，但未确认目标广告主' }
     } finally {
-      releaseQianchuanAccount(qcId)
+      if (reservedPrincipalId) releaseQianchuanAccount(reservedPrincipalId)
     }
   })
 

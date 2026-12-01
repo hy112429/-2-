@@ -1706,7 +1706,8 @@ def list_product_rows(
     if "publish_queue" in table_names:
         for row in connection.execute(
             "SELECT account_id, product_id, platform_status, platform_error, published_at, updated_at "
-            "FROM publish_queue WHERE status <> 'cancelled' ORDER BY updated_at DESC, id DESC"
+            "FROM publish_queue WHERE status <> 'cancelled' OR platform_status = 'published' "
+            "ORDER BY (platform_status = 'published') DESC, updated_at DESC, id DESC"
         ).fetchall():
             key = (int(row["account_id"]), str(row["product_id"]))
             publish_status.setdefault(key, (

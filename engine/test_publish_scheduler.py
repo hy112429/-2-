@@ -70,6 +70,38 @@ class PublishSchedulerTests(unittest.TestCase):
         self.assertEqual(row["platform_status"], "not_uploaded")
         self.assertIn("未执行抖音平台操作", row["platform_error"])
 
+    def test_session_leaves_older_plans_unchanged_and_selects_plan_due_after_start(self) -> None:
+        start = (datetime.now() - timedelta(minutes=5)).replace(second=25, microsecond=0)
+        expired_id = self.add_scheduled_task(start - timedelta(hours=3), task_id=1)
+        same_minute_id = self.add_scheduled_task(start, task_id=2)
+        newly_due_id = self.add_scheduled_task(start + timedelta(minutes=1), task_id=3)
+        publish_queue.set_publish_scheduler_settings(self.connection, catchup_max_late_hours=1)
+
+        result = publish_queue.next_auto_publish_task(self.connection, session_started_at=start)
+
+        self.assertEqual(result["task"]["id"], newly_due_id)
+        self.assertEqual(result["staleTasksSkipped"], [])
+        rows = self.connection.execute(
+            "SELECT status, platform_status FROM publish_queue WHERE id IN (?, ?) ORDER BY id",
+            (expired_id, same_minute_id),
+        ).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [("scheduled", "not_uploaded")] * 2)
+
+    def test_explicit_queue_selection_does_not_cancel_older_plans(self) -> None:
+        now = datetime.now()
+        expired_id = self.add_scheduled_task(now - timedelta(hours=3), task_id=1)
+        selected_id = self.add_scheduled_task(now - timedelta(minutes=30), task_id=2)
+        publish_queue.set_publish_scheduler_settings(self.connection, catchup_max_late_hours=1)
+
+        result = publish_queue.next_auto_publish_task(self.connection, selected_id)
+
+        self.assertEqual(result["task"]["id"], selected_id)
+        self.assertEqual(result["staleTasksSkipped"], [])
+        self.assertEqual(
+            self.connection.execute("SELECT status FROM publish_queue WHERE id = ?", (expired_id,)).fetchone()[0],
+            "scheduled",
+        )
+
     def test_scheduler_settings_validate_ranges_and_preserve_publish_enabled(self) -> None:
         changed = publish_queue.set_publish_scheduler_settings(
             self.connection,

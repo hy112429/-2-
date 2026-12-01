@@ -11,18 +11,28 @@ import {
   getPostPublishEligibleAssets,
   getPostPublishProductProgress,
   signalQianchuanReplacementCandidates,
-  getPostPublishQuotaRemaining,
-  getPostPublishUploadTargets
+  getPostPublishQuotaRemaining
 } from './qianchuan_upload'
 
 type Json = Record<string, unknown>
+type MaterialTarget = { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
+type CartDownloadCheckpoint = { status: string; nextRetryAt: string; uniqueCount: number }
 type TriggerSource = 'upload-finish' | 'submit-finish' | 'mark-published' | 'renderer-submit-finish' | 'manual_retry'
   | 'reconcile'
 
 const activeQueueIds = new Set<number>()
+const sessionMaterialQueueIds = new Set<number>()
+const sessionPublishedQueueIds = new Set<number>()
+const publishedDownloadWatches = new Map<number, ReturnType<typeof setTimeout>>()
+let publishedPreparationTail: Promise<void> = Promise.resolve()
+let disposed = false
 let reconcileTimer: ReturnType<typeof setInterval> | null = null
 let reconcileRunning = false
 const PRODUCT_ID = /^\d{1,20}$/
+
+export function wasPublishedInCurrentSession(queueId: number): boolean {
+  return sessionPublishedQueueIds.has(queueId)
+}
 
 function object(value: unknown): Json {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : {}
@@ -32,6 +42,25 @@ function safeId(value: unknown, label: string): number {
   const parsed = Number(value)
   if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(`${label}无效`)
   return parsed
+}
+
+function readMaterialTarget(value: unknown): MaterialTarget {
+  const target = object(value)
+  const accountId = safeId(target['accountId'], '抖音账号 ID')
+  const qianchuanAccountId = safeId(target['qianchuanAccountId'], '千川账户 ID')
+  const principalAccountId = safeId(target['principalAccountId'], '主体千川账号 ID')
+  const advertiserId = String(target['advertiserId'] ?? '').trim()
+  if (!/^\d{8,20}$/.test(advertiserId)) throw new Error('所选广告主 ID 无效')
+  return { accountId, qianchuanAccountId, principalAccountId, advertiserId }
+}
+
+function materialTargetArgs(target: MaterialTarget): string[] {
+  return [
+    '--account-id', String(target.accountId),
+    '--qianchuan-account-id', String(target.qianchuanAccountId),
+    '--principal-account-id', String(target.principalAccountId),
+    '--advertiser-id', target.advertiserId
+  ]
 }
 
 function batchAccountTarget(batch: Json, account: Json): number {
@@ -63,11 +92,21 @@ function safePathSegment(value: unknown, fallback: string): string {
 }
 
 async function stateCommand(...args: string[]): Promise<Json> {
-  const outcome = await runEngineCommand('post_publish_material.py', ['--db', getClientPaths().databasePath, ...args])
+  return runMaterialStateCommand(args)
+}
+
+async function runMaterialStateCommand(args: string[], queueIds?: number[]): Promise<Json> {
+  const outcome = await runEngineCommand('post_publish_material.py', ['--db', getClientPaths().databasePath, ...args], queueIds)
   if (!outcome.ok) throw new Error(outcome.error ?? '发布后素材状态命令失败')
   const result = object(outcome.result)
   if (result['ok'] === false) throw new Error(String(result['error'] ?? '发布后素材状态命令失败'))
   return result
+}
+
+async function readDueMaterialRuns(queueIds: number[]): Promise<Json[]> {
+  if (!queueIds.length) return []
+  const result = await runMaterialStateCommand(['due', '--limit', '100', '--scope-to-stdin'], queueIds)
+  return rows(result['rows'])
 }
 
 export async function douyinBatchGate(): Promise<{ ready: boolean; reason: string }> {
@@ -130,21 +169,49 @@ async function fileSha256(path: string): Promise<string> {
   })
 }
 
+function canRetryBaiyingSearchNow(error: unknown): boolean {
+  const message = String(error ?? '')
+  return /\b11001\b/.test(message) &&
+    !/平台明确提示频控|HTTP\s*429|请求频繁|访问频繁|操作频繁|验证码|扫码|安全验证|登录|未授权|无权限/.test(message)
+}
+
+async function requestPublishedCartTopUp(
+  accountId: number, productId: string, download: Json | null,
+  accountVideoLimit: number, remaining: number, allowExhausted: boolean, manualRetry = false
+): Promise<{ reason: string; checkpoint?: CartDownloadCheckpoint }> {
+  const retryAt = String(download?.['nextRetryAt'] ?? '')
+  const retryNow = manualRetry && download?.['status'] === 'failed' && canRetryBaiyingSearchNow(download['error'])
+  if (retryAt && retryAt > new Date().toLocaleString('sv-SE').replace(' ', 'T') && !retryNow) {
+    return { reason: `百应下载等待自动重试：${retryAt}` }
+  }
+  const uniqueCount = Number(download?.['uniqueCount'] ?? 0)
+  const target = Math.min(500, Math.max(accountVideoLimit, uniqueCount + remaining))
+  if ((!allowExhausted && download?.['status'] === 'exhausted') || (download?.['status'] === 'completed' && uniqueCount >= target)) {
+    return { reason: '' }
+  }
+  await scheduleCartVideoTopUp(accountId, productId, download, accountVideoLimit, remaining)
+  return { reason: '', checkpoint: { status: String(download?.['status'] ?? ''), nextRetryAt: retryAt, uniqueCount } }
+}
+
 export async function runPostPublishQianchuanMaterialForQueue(
-  queueId: number, trigger: TriggerSource = 'upload-finish', retry = false
+  queueId: number, trigger: TriggerSource = 'upload-finish', retry = false, target?: MaterialTarget
 ): Promise<Json> {
   const id = safeId(queueId, '发布队列 ID')
+  if ([38, 39].includes(id)) return { ok: false, started: false, error: '此历史发布队列不参与素材编排' }
   if (activeQueueIds.has(id)) return { ok: true, started: false, reason: '本进程中该发布任务已在编排' }
   activeQueueIds.add(id)
+  const canPrepare = (): Promise<boolean> => target ? Promise.resolve(true) : enabled()
   try {
     const initial = await stateCommand(
-      retry ? 'retry' : 'begin', '--publish-queue-id', String(id), '--trigger', trigger
+      retry ? 'retry' : 'begin', '--publish-queue-id', String(id), '--trigger', trigger,
+      ...(target ? materialTargetArgs(target) : [])
     )
     const run = object(initial['run'])
     if (initial['shouldRun'] !== true) {
       return { ok: true, started: false, run }
     }
     if (initial['alreadyStarted'] === true) return { ok: true, started: false, run }
+    sessionMaterialQueueIds.add(id)
 
     const accountId = safeId(run['accountId'], '发布队列账号 ID')
     const productId = String(run['productId'] ?? '').trim()
@@ -154,31 +221,16 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: false, status: 'failed_query', error: '发布队列商品 ID 格式无效' }
     }
 
-    const targetsResult = await getPostPublishUploadTargets()
-    const targets = rows(targetsResult['rows']).filter((row) => Number(row['account_id']) === accountId)
-    const bindings = targets.filter((row) => Number(row['qianchuan_account_id']) > 0)
-    if (targets.length === 0 || bindings.length === 0) {
-      const reason = `本地账号 ${accountId} 没有绑定 Step17 千川账户。`
-      await saveStatus(id, 'blocked_binding', reason, { stage: 'binding_preflight' })
-      return { ok: false, status: 'blocked_binding', error: reason }
-    }
-    if (bindings.length !== 1 || String(bindings[0]['account_status'] ?? '') !== 'active') {
-      const reason = bindings.length !== 1
-        ? `本地账号 ${accountId} 绑定了 ${bindings.length} 个千川账户，无法安全选定唯一上传目标。`
-        : `本地账号 ${accountId} 未启用，不能进入 Step17 上传队列。`
-      await saveStatus(id, 'blocked_binding', reason, { stage: 'binding_preflight' })
-      return { ok: false, status: 'blocked_binding', error: reason }
-    }
-    const binding = bindings[0]
-    const localQianchuanId = safeId(binding['qianchuan_account_id'], '本地千川绑定 ID')
-    const advertiserId = String(binding['qc_id'] ?? '').trim()
+    const localQianchuanId = safeId(run['qianchuanAccountId'], '已保存的千川广告主档案 ID')
+    const principalAccountId = safeId(run['principalAccountId'], '已保存的主体千川账号 ID')
+    const advertiserId = String(run['advertiserId'] ?? '').trim()
     if (!PRODUCT_ID.test(advertiserId)) {
-      const reason = '本地千川绑定缺少有效广告主 ID。'
+      const reason = '素材任务缺少有效的广告主 ID 快照，需人工核对后再继续。'
       await saveStatus(id, 'blocked_binding', reason, { stage: 'binding_preflight' })
       return { ok: false, status: 'blocked_binding', error: reason }
     }
 
-    if (!await enabled()) {
+    if (!await canPrepare()) {
       const reason = '全局自动下视频开关已关闭；未查询、下载或入队。'
       await saveStatus(id, 'disabled', reason, { stage: 'feature_disabled' })
       return { ok: true, status: 'disabled', reason }
@@ -215,7 +267,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: true, status: 'awaiting_upload', reason }
     }
 
-    if (!await enabled()) {
+    if (!await canPrepare()) {
       const reason = '下载前检测到全局开关已关闭；未发起下载。'
       await saveStatus(id, 'disabled', reason, { stage: 'feature_disabled' })
       return { ok: true, status: 'disabled', reason }
@@ -287,23 +339,22 @@ export async function runPostPublishQianchuanMaterialForQueue(
     }
     // 发布确认后用可用的百应会话补采，旧的耗尽记录可由手动重试重新核查。
     let baiyingRecoveryError = ''
+    let manualDownloadCheckpoint: CartDownloadCheckpoint | undefined
     if (reusableAssets.length < remaining) {
       try {
         const downloadState = await getCartVideoDownloadStatus(accountId, productId)
-        const retryAt = String(downloadState?.['nextRetryAt'] ?? '')
-        if (retryAt && retryAt > new Date().toLocaleString('sv-SE').replace(' ', 'T')) {
-          baiyingRecoveryError = `百应下载等待自动重试：${retryAt}`
-        } else if (trigger === 'manual_retry' || downloadState?.['status'] !== 'exhausted') {
-          await scheduleCartVideoTopUp(accountId, productId, downloadState, accountVideoLimit,
-            remaining - reusableAssets.length)
-        }
+        const request = await requestPublishedCartTopUp(accountId, productId, downloadState,
+          accountVideoLimit, remaining - reusableAssets.length, trigger === 'manual_retry', Boolean(target))
+        baiyingRecoveryError = request.reason
+        if (target) manualDownloadCheckpoint = request.checkpoint
       } catch (error) {
         baiyingRecoveryError = error instanceof Error ? error.message : String(error)
         console.warn(`[发布后素材] 百应补下载失败：账号 ${accountId}，商品 ${productId}，${baiyingRecoveryError}`)
       }
     }
     if (reusableAssets.length) {
-      const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId, reusableAssets)
+      const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
+        principalAccountId, advertiserId, reusableAssets)
       const jobs = rows(enqueued['jobs'])
       const accepted = Math.max(0, Number(enqueued['acceptedCount'] ?? jobs.length))
       const acceptedAssetIds = jobs.map((job) => Number(job['assetId'])).filter((value) => Number.isSafeInteger(value) && value > 0)
@@ -318,7 +369,8 @@ export async function runPostPublishQianchuanMaterialForQueue(
         stage: 'step17_enqueue_existing', videoCount: accepted,
         assetIds: acceptedAssetIds, uploadJobIds
       })
-      return { ok: true, status: 'awaiting_upload', acceptedCount: accepted, assetIds: acceptedAssetIds, uploadJobIds, reason }
+      return { ok: true, status: 'awaiting_upload', acceptedCount: accepted, assetIds: acceptedAssetIds, uploadJobIds,
+        reason, manualDownloadCheckpoint }
     }
 
     const downloadState = await getCartVideoDownloadStatus(accountId, productId)
@@ -329,7 +381,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
         ? `已检查的百应采集会话暂无更多可用同款视频；千川不同素材 ${uploadedUniqueCount}/${targetCount}，另有 ${pendingCount} 条新素材正在处理。`
         : `百应同款视频尚未补齐，本地累计 ${Number(downloadState['uniqueCount'] ?? 0)} 条不同视频；千川不同素材 ${uploadedUniqueCount}/${targetCount}。${[...new Set(detail)].join('；')}`
       await saveStatus(id, status, reason, { stage: 'baiying_fill_wait', videoCount: uploadedUniqueCount })
-      return { ok: true, status, reason }
+      return { ok: true, status, reason, manualDownloadCheckpoint }
     }
 
     let resolvedAweme: { advertiserId: string; awemeId: string; awemeName: string }
@@ -364,7 +416,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: true, status: 'skipped_no_video', reason }
     }
 
-    if (!await enabled()) {
+    if (!await canPrepare()) {
       const reason = '下载任务创建前检测到全局开关已关闭；未发起下载。'
       await saveStatus(id, 'disabled', reason, { stage: 'feature_disabled', videoCount: videos.length })
       return { ok: true, status: 'disabled', reason }
@@ -401,11 +453,12 @@ export async function runPostPublishQianchuanMaterialForQueue(
         const path = taskPaths.get(String(data['tid'] ?? ''))
         if (data['type'] !== 'task' || data['status'] !== 'success' || !path) return
         enqueueTail = enqueueTail.then(async () => {
-          if (!await enabled()) return
+          if (!await canPrepare()) return
           if (earlyJobs.length >= remaining) return
           const assets = await findReusableAssets(new Set([path]), 1)
           if (!assets.length) return
-          const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId, assets)
+          const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
+            principalAccountId, advertiserId, assets)
           earlyJobs.push(...rows(enqueued['jobs']))
         }).catch((error) => {
           // 事件入队失效时，下载结束后仍会对已登记素材做一次完整资格复核。
@@ -420,7 +473,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
     const failedCount = Math.max(0, Number(stats['failed'] ?? (downloadOutcome.ok ? 0 : tasks.length)))
     const expectedPaths = new Set(taskPaths.values())
 
-    if (!await enabled()) {
+    if (!await canPrepare()) {
       const reason = earlyJobs.length
         ? `下载期间全局开关已关闭，保留已入队的 ${earlyJobs.length} 条，剩余素材暂不入队。`
         : '下载已结束，但全局开关在过程中关闭；没有将素材加入 Step17。'
@@ -449,14 +502,15 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: false, status: failed ? 'failed_download' : 'needs_review', error: reason }
     }
 
-    if (!await enabled()) {
+    if (!await canPrepare()) {
       const reason = '入队前检测到全局开关已关闭；下载素材已保存在素材库，未加入 Step17。'
       await saveStatus(id, 'disabled', reason, { stage: 'feature_disabled_before_enqueue', videoCount: videos.length, assetIds })
       return { ok: true, status: 'disabled', reason }
     }
 
     const enqueued: Json = assetIds.length
-      ? await enqueuePostPublishAssets(accountId, productId, localQianchuanId, assetIds)
+      ? await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
+        principalAccountId, advertiserId, assetIds)
       : { jobs: [] }
     const jobs = [...earlyJobs, ...rows(enqueued['jobs'])]
     const accepted = earlyJobs.length + Math.max(0, Number(enqueued['acceptedCount'] ?? rows(enqueued['jobs']).length))
@@ -507,7 +561,7 @@ export async function prepareScheduledQianchuanMaterial(queueId: number): Promis
   if (status === 'disabled') return runPostPublishQianchuanMaterialForQueue(queueId, 'reconcile', true)
   // 等待补位仅在已有调度确认外部进展后恢复，防止每分钟重复查询/下载。
   if (['awaiting_upload', 'needs_fill', 'candidate_exhausted', 'blocked_binding'].includes(status)) {
-    const due = rows((await stateCommand('due', '--limit', '100'))['rows'])
+    const due = await readDueMaterialRuns([queueId])
     if (due.some((item) => Number(item['publishQueueId']) === queueId)) {
       return runPostPublishQianchuanMaterialForQueue(queueId, 'reconcile', status === 'blocked_binding')
     }
@@ -515,42 +569,89 @@ export async function prepareScheduledQianchuanMaterial(queueId: number): Promis
   return { ok: true, status, waiting: status !== 'completed', reason: current['reason'] ?? '' }
 }
 
-/** 发布成功钩子：只排入本机异步微任务，不等待千川 API / 下载 / Step17。 */
-export function firePostPublishQianchuanMaterial(queueId: number, trigger: TriggerSource): void {
-  setImmediate(() => {
-    void runPostPublishQianchuanMaterialForQueue(queueId, trigger).then((result) => {
-      console.info(`[发布后千川素材] 队列 #${queueId} 编排已返回：${String(result.status ?? (result.started ? 'running' : 'skipped'))}`)
-    }).catch((error) => {
-      console.error(`[发布后千川素材] 队列 #${queueId} 异步启动失败：${String(error)}`)
+/** 跟踪本次确认发布触发的本地下载，下载有新进展时继续原任务的素材入队。 */
+function watchPublishedCartDownload(
+  queueId: number, accountId: number, productId: string, previousCount: number
+): void {
+  if (disposed || publishedDownloadWatches.has(queueId)) return
+  const timer = setTimeout(() => {
+    publishedDownloadWatches.delete(queueId)
+    void (async () => {
+      if (disposed || !await enabled()) return
+      const download = await getCartVideoDownloadStatus(accountId, productId)
+      const status = String(download?.['status'] ?? '')
+      if (status === 'queued' || status === 'running') {
+        watchPublishedCartDownload(queueId, accountId, productId, previousCount)
+        return
+      }
+      if (!download || Number(download['uniqueCount'] ?? 0) <= previousCount) return
+      const current = object((await stateCommand('get', '--publish-queue-id', String(queueId)))['run'])
+      if (['needs_fill', 'awaiting_upload', 'candidate_exhausted'].includes(String(current['status']))) {
+        firePostPublishQianchuanMaterial(queueId, 'reconcile')
+      }
+    })().catch((error) => {
+      console.warn(`[发布后素材] 队列 #${queueId} 下载状态读取失败：${String(error)}`)
     })
+  }, 5_000)
+  publishedDownloadWatches.set(queueId, timer)
+}
+
+/** 发布回执后的本机队列串行启动素材编排，结果继续落在原发布任务。 */
+export function firePostPublishQianchuanMaterial(queueId: number, trigger: TriggerSource): void {
+  publishedPreparationTail = publishedPreparationTail.then(async () => {
+    if (disposed || [38, 39].includes(queueId) || !await enabled()) return
+    const current = object((await stateCommand('get', '--publish-queue-id', String(queueId)))['run'])
+    const status = String(current['status'] ?? '')
+    const eligible = trigger === 'reconcile' ? ['needs_fill', 'awaiting_upload', 'candidate_exhausted'] : ['enqueued']
+    if (!eligible.includes(status)) return
+
+    const accountId = safeId(current['accountId'], '发布队列账号 ID')
+    const productId = String(current['productId'] ?? '')
+    const download = await getCartVideoDownloadStatus(accountId, productId).catch((error) => {
+      console.warn(`[发布后素材] 队列 #${queueId} 初始下载状态读取失败：${String(error)}`)
+      return null
+    })
+    if (disposed) return
+    const before = Number(download?.['uniqueCount'] ?? 0)
+    const result = await runPostPublishQianchuanMaterialForQueue(queueId, trigger)
+    const outcome = String(result['status'] ?? '')
+    console.info(`[发布后千川素材] 队列 #${queueId} 编排结果：${outcome || '未领取'}`)
+    if (outcome === 'needs_fill' || outcome === 'awaiting_upload' || outcome === 'candidate_exhausted') {
+      watchPublishedCartDownload(queueId, accountId, productId, before)
+    }
+  }).catch((error) => {
+    console.error(`[发布后千川素材] 队列 #${queueId} 异步准备失败：${String(error)}`)
   })
 }
 
-/** 抖音确认后只登记千川待办；后台按已确认发布的商品逐条启动。 */
+/** 先登记已确认发布的待办，再启动准备，既有调度保留恢复能力。 */
 export function queuePostPublishQianchuanMaterial(queueId: number, trigger: TriggerSource): void {
+  if ([38, 39].includes(queueId)) return
   setImmediate(() => {
-    void runEngineCommand('post_publish_material.py', [
-      '--db', getClientPaths().databasePath, 'queue',
-      '--publish-queue-id', String(safeId(queueId, '发布队列 ID')), '--trigger', trigger
-    ]).then((outcome) => {
-      if (!outcome.ok) throw new Error(outcome.error ?? '千川待办登记失败')
-      console.info(`[发布后千川素材] 队列 #${queueId} 已登记待办，等待该商品的已发布条件与素材流程`)
-    }).catch((error) => {
-      console.error(`[发布后千川素材] 队列 #${queueId} 待办登记失败：${String(error)}`)
-    })
+    void stateCommand('queue', '--publish-queue-id', String(safeId(queueId, '发布队列 ID')), '--trigger', trigger)
+      .then((result) => {
+        const run = object(result['run'])
+        if (result['queued'] === true) sessionPublishedQueueIds.add(queueId)
+        if (run['status'] === 'enqueued') {
+          sessionMaterialQueueIds.add(queueId)
+          firePostPublishQianchuanMaterial(queueId, trigger)
+        }
+      }).catch((error) => {
+        console.error(`[发布后千川素材] 队列 #${queueId} 待办登记失败：${String(error)}`)
+      })
   })
 }
 
 async function reconcileTick(): Promise<void> {
-  if (reconcileRunning) return
+  if (disposed || reconcileRunning || !sessionMaterialQueueIds.size) return
   reconcileRunning = true
   try {
     if (!await enabled()) return
     await signalQianchuanReplacementCandidates()
-    const due = await stateCommand('due', '--limit', '30')
-    for (const row of rows(due['rows'])) {
+    const due = await readDueMaterialRuns([...sessionMaterialQueueIds].filter((queueId) => !activeQueueIds.has(queueId)))
+    for (const row of due) {
       const queueId = Number(row['publishQueueId'])
-      if (Number.isSafeInteger(queueId) && queueId > 0 && !activeQueueIds.has(queueId)) {
+      if (sessionMaterialQueueIds.has(queueId) && !activeQueueIds.has(queueId)) {
         // 只有状态库已复核为唯一有效绑定的旧阻塞记录，才走显式重试路径。
         // 普通素材补位仍使用可幂等恢复的 begin，避免重复下载或重复入队。
         const retryBinding = row['status'] === 'blocked_binding'
@@ -571,8 +672,13 @@ export function startPostPublishReconcileScheduler(): void {
 }
 
 export function disposePostPublishReconcileScheduler(): void {
+  disposed = true
   if (reconcileTimer) clearInterval(reconcileTimer)
   reconcileTimer = null
+  for (const timer of publishedDownloadWatches.values()) clearTimeout(timer)
+  publishedDownloadWatches.clear()
+  sessionMaterialQueueIds.clear()
+  sessionPublishedQueueIds.clear()
 }
 
 export async function markQueuePublishedAndTrigger(queueId: number): Promise<Json> {
@@ -594,16 +700,23 @@ export function notifyPostPublishFinished(queueId: number, platformStatus: unkno
   return { ok: true, triggered: platformStatus === 'published' }
 }
 
-export function schedulePostPublishRetry(queueId: number): Json {
-  const id = safeId(queueId, '发布队列 ID')
-  setImmediate(() => {
-    void runPostPublishQianchuanMaterialForQueue(id, 'manual_retry', true).then((result) => {
-      console.info(`[发布后千川素材] 队列 #${id} 手动重试返回：${String(result.status ?? (result.started ? 'running' : 'skipped'))}`)
-    }).catch((error) => {
-      console.error(`[发布后千川素材] 队列 #${id} 手动重试失败：${String(error)}`)
-    })
-  })
-  return { ok: true, started: true }
+/** 同一个界面入口既能领取已登记待办，也能继续失败或新进展后的素材任务。 */
+async function preparePostPublishMaterialOnRequest(id: number, target?: MaterialTarget): Promise<Json> {
+  if (target) {
+    const result = await stateCommand('check-targets', ...materialTargetArgs(target),
+      '--publish-queue-ids-json', jsonArg([id]))
+    const conflict = rows(result['rows'])[0]
+    if (conflict) return { ok: false, error: conflict['reason'] }
+  }
+  const current = object((await stateCommand('get', '--publish-queue-id', String(id)))['run'])
+  const status = String(current['status'] ?? '')
+  if (status === 'running' || status === 'completed') return { ok: true, status, run: current }
+  if (status === 'awaiting_upload') {
+    return target
+      ? runPostPublishQianchuanMaterialForQueue(id, 'reconcile', false, target)
+      : prepareScheduledQianchuanMaterial(id)
+  }
+  return runPostPublishQianchuanMaterialForQueue(id, 'manual_retry', Boolean(status && status !== 'enqueued'), target)
 }
 
 export function registerPostPublishQianchuanMaterialIpc(): void {
@@ -617,6 +730,14 @@ export function registerPostPublishQianchuanMaterialIpc(): void {
     return stateCommand('settings-set', '--enabled', value ? '1' : '0')
   })
   ipcMain.handle('qianchuan:postPublish:runs', () => stateCommand('list', '--limit', '30'))
-  ipcMain.handle('qianchuan:postPublish:retry', (_event, queueId: unknown) =>
-    schedulePostPublishRetry(safeId(queueId, '发布队列 ID')))
+  ipcMain.handle('qianchuan:postPublish:checkTargets', (_event, queueIds: unknown, rawTarget: unknown) => {
+    if (!Array.isArray(queueIds) || queueIds.length > 500) throw new Error('本轮发布任务列表无效')
+    const ids = queueIds.map((id) => safeId(id, '发布队列 ID'))
+    const target = readMaterialTarget(rawTarget)
+    return stateCommand('check-targets', ...materialTargetArgs(target), '--publish-queue-ids-json', jsonArg(ids))
+  })
+  ipcMain.handle('qianchuan:postPublish:retry', (_event, queueId: unknown, rawTarget?: unknown) =>
+    preparePostPublishMaterialOnRequest(
+      safeId(queueId, '发布队列 ID'), rawTarget === undefined ? undefined : readMaterialTarget(rawTarget)
+    ))
 }

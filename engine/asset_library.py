@@ -278,6 +278,25 @@ def register_asset(
     }
 
 
+def registered_publish_video_matches(db_path: Path, file_path: Path, account_id: int, product_id: str) -> bool:
+    """只读核对旧目录中已经登记过来源和归属的本地视频。"""
+    if not db_path.is_file():
+        return False
+    stat = file_path.stat()
+    mtime = datetime.fromtimestamp(stat.st_mtime).isoformat(timespec="seconds")
+    con = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True)
+    try:
+        row = con.execute(
+            "SELECT file_size, file_mtime FROM assets "
+            "WHERE file_path = ? AND account_id = ? AND product_id = ? "
+            "AND source_type IN ('detail_generated', 'web_download')",
+            (str(file_path), account_id, product_id),
+        ).fetchone()
+    finally:
+        con.close()
+    return row == (stat.st_size, mtime)
+
+
 def assign_asset_account(con: sqlite3.Connection, asset_id: int, account_id: int) -> Dict[str, Any]:
     """人工明确指定归属；来源仍由生产者证据决定。"""
     name = account_name(con, account_id)

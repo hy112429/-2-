@@ -12,7 +12,10 @@ from urllib.parse import urlencode, urlparse, parse_qs
 from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 from db import connect
-from qianchuan_browser import read_verified_port, UploadStopped
+from qianchuan_browser import (
+    SHARED_PROFILE, UploadStopped, check_qianchuan_task_page, has_active_advertiser,
+    is_managed_qianchuan_profile, is_qianchuan_page, read_verified_port, require_confirmed_qianchuan_workbench,
+)
 
 CREATE_PATH = "/uni-creation/product"
 
@@ -36,7 +39,7 @@ def plan_id_in_list_text(body: str, plan_name: str, budget: int,
     return found.group(1)
 
 
-def verify_created_plan(context, job: dict, budget: int) -> str:
+def verify_created_plan(context, job: dict, budget: int, workbench=None) -> str:
     """创建回执不带 ID 时，只读回查千川计划列表，不重新提交。"""
     list_page = next((item for item in reversed(context.pages)
                       if not item.is_closed() and urlparse(item.url).path == "/uni-prom"), None)
@@ -49,7 +52,7 @@ def verify_created_plan(context, job: dict, budget: int) -> str:
                        urlencode({"aavid": advertiser}), wait_until="domcontentloaded", timeout=30_000)
         list_page.get_by_text(str(job["plan_name"]), exact=True).first.wait_for(
             state="visible", timeout=20_000)
-        check_account(list_page, advertiser)
+        check_qianchuan_task_page(list_page, advertiser, workbench)
         if urlparse(list_page.url).path != "/uni-prom":
             return ""
         return plan_id_in_list_text(list_page.locator("body").inner_text(),
@@ -102,16 +105,16 @@ def form_job(db_path: Path, job_id: int):
 
 def check_account(page, advertiser_id: str):
     parsed = urlparse(page.url)
-    if parsed.hostname != "qianchuan.jinritemai.com":
+    if not is_qianchuan_page(page.url):
         raise UploadStopped("当前浏览器不在千川工作台", stage="account", manual=True)
     declared = parse_qs(parsed.query).get("aavid", [])
     if declared and declared != [advertiser_id]:
         raise UploadStopped("当前页面广告主与计划任务不一致", stage="account", manual=True)
     body = page.locator("body").inner_text(timeout=10_000)
-    if advertiser_id not in body:
-        raise UploadStopped("页面没有显示目标千川广告主 ID；仅修改网址不能证明已切换账号", stage="account", manual=True)
     if re.search("请登录|立即登录|人机验证|滑动验证|安全验证|无访问权限", body):
         raise UploadStopped("千川页面需要登录、验证或账户权限", stage="account", manual=True)
+    if not has_active_advertiser(page, advertiser_id):
+        raise UploadStopped(f"千川工作台未确认当前广告主为 {advertiser_id}", stage="account", manual=True)
 
 
 def check_global_delivery(page):
@@ -383,7 +386,11 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
     advertiser = str(job["advertiser_id"])
     if douyin_account_id and douyin_account_id != int(job["account_id"]):
         raise UploadStopped("抖音浏览器与计划任务账号不一致", stage="profile")
-    read_verified_port(profile_path, port, int(job["qianchuan_account_id"]), douyin_account_id)
+    principal_id = int(job["principal_account_id"] or 0)
+    if principal_id < 1 or not re.fullmatch(r"\d{8,20}", advertiser):
+        raise UploadStopped("计划任务缺少已保存的主体或广告主 ID", stage="target_snapshot", manual=True)
+    read_verified_port(profile_path, port, int(job["qianchuan_account_id"]),
+                       douyin_account_id, principal_id)
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
     screenshot = diagnostics_dir / f"plan-{job_id}.png"
     stage, submitted, page, created_page = "connect", False, None, False
@@ -396,6 +403,8 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
         if len(browser.contexts) != 1:
             raise UploadStopped("千川浏览器上下文不唯一", stage=stage)
+        workbench = (require_confirmed_qianchuan_workbench(browser.contexts[0], advertiser)
+                     if is_managed_qianchuan_profile(profile_path) else None)
         # 在已连接的账号浏览器中使用一个临时标签，执行完立即关闭；不覆盖用户正在看的页面。
         existing_page = next((item for item in reversed(browser.contexts[0].pages)
                               if not item.is_closed() and urlparse(item.url).path == CREATE_PATH), None)
@@ -404,8 +413,9 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         stage = "navigate"
         page.goto("https://qianchuan.jinritemai.com" + CREATE_PATH + "?" +
                   urlencode({"aavid": advertiser}), wait_until="domcontentloaded", timeout=30_000)
-        page.get_by_text(advertiser, exact=False).first.wait_for(state="visible", timeout=15_000)
-        check_account(page, advertiser)
+        if workbench is None:
+            page.get_by_text(advertiser, exact=False).first.wait_for(state="visible", timeout=15_000)
+        check_qianchuan_task_page(page, advertiser, workbench)
         check_global_delivery(page)
         if urlparse(page.url).path != CREATE_PATH:
             raise UploadStopped("没有进入商品全域投放创建页", stage=stage)
@@ -479,6 +489,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         if acknowledgement.count() and acknowledgement.first.is_visible():
             acknowledgement.first.click(timeout=8_000)
         publish = exact(page, "发布计划")
+        check_qianchuan_task_page(page, advertiser, workbench)
         if not publish.is_enabled():
             raise UploadStopped("千川发布计划按钮不可用，请检查素材、标题和预算", stage="submit")
         if dry_run:
@@ -525,6 +536,8 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         if confirmation.count() and confirmation.first.is_visible():
             # 千川先打开二次确认框，此时创建请求尚未发送。确认框文案必须
             # 对应全域投放，再点最终按钮；仍按一次不确定提交处理。
+            if workbench is not None:
+                check_qianchuan_task_page(page, advertiser, workbench)
             exact(page, "确认发布").click(timeout=8_000)
         page.wait_for_timeout(12_000)
         # 点击后若平台才展示介绍，关闭它以便截图能看清表单和校验结果；
@@ -540,7 +553,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         if not unique:
             try:
                 verified = verify_created_plan(browser.contexts[0], job,
-                                               int(settings["daily_budget_yuan"]))
+                                               int(settings["daily_budget_yuan"]), workbench)
                 if verified:
                     unique.add(verified)
             except Exception:

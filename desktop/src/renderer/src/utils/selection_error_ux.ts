@@ -180,6 +180,25 @@ function safeUnwrappedMessage(value: string): string {
 
 export function toUserSelectionError(input: unknown): UserSelectionError {
   const extracted = rawMessage(input)
+  const publishMessage = extracted.message
+  const publishDiagnostic = extracted.diagnostic || undefined
+  if (/抖音提示购物车视频额度已满/.test(publishMessage)) {
+    return { userMessage: '该抖音账号的购物车视频额度已满，本条未发布。', diagnostic: publishDiagnostic }
+  }
+  if (/抖音拒绝关联商品/.test(publishMessage)) {
+    return { userMessage: '抖音拒绝添加商品，请查看平台提示。本条未发布。', diagnostic: publishDiagnostic }
+  }
+  if (/抖音商品关联结果待核查/.test(publishMessage)) {
+    return { userMessage: '视频已上传，商品关联未确认，请核对原投稿页。本条未发布。', diagnostic: publishDiagnostic }
+  }
+  if (/添加标签仍被共创提示遮挡/.test(publishMessage) ||
+      (/关联百应商品失败/.test(publishMessage) &&
+        /共创/.test(publishMessage) && /intercepts pointer events/i.test(publishMessage))) {
+    return { userMessage: '抖音共创提示遮挡了添加标签，本条未发布。', diagnostic: publishDiagnostic }
+  }
+  if (/行内“去带货”操作匹配 0 个|未能重新核对“去带货”所在商品行/.test(publishMessage)) {
+    return { userMessage: '百应选品车未确认当前商品的「去带货」入口，本条未上传视频。', diagnostic: publishDiagnostic }
+  }
   const classification = classifySelectionError(input)
   if (classification === 'BAIYING_NETWORK_ERROR' || classification === 'BAIYING_11001_UNCONFIRMED') {
     const networkError = classification === 'BAIYING_NETWORK_ERROR'

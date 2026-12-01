@@ -62,6 +62,23 @@ class PostPublishMaterialTests(unittest.TestCase):
             material.begin(self.connection, self.review_id, "submit-finish")
         self.assertIsNone(material.get_run(self.connection, self.review_id)["run"])
 
+    def test_due_material_filters_session_queue_before_limiting_rows(self) -> None:
+        other_id = self.add_task("1234567890123456791", "published")
+        material.queue_pending(self.connection, self.published_id, "mark-published")
+        material.queue_pending(self.connection, other_id, "mark-published")
+        self.connection.execute(
+            "UPDATE post_publish_material_runs SET updated_at = CASE WHEN publish_queue_id = ? "
+            "THEN '2000-01-01T00:00:00' ELSE '2000-01-02T00:00:00' END",
+            (self.published_id,),
+        )
+
+        unscoped = material.due_runs(self.connection, 1)
+        scoped = material.due_runs(self.connection, 1, publish_queue_ids=[other_id])
+
+        self.assertEqual([row["publishQueueId"] for row in unscoped["rows"]], [self.published_id])
+        self.assertEqual([row["publishQueueId"] for row in scoped["rows"]], [other_id])
+        self.assertEqual(material.due_runs(self.connection, publish_queue_ids=[])["rows"], [])
+
     def test_missing_auth_and_no_video_are_saved_as_distinct_retriable_states(self) -> None:
         material.begin(self.connection, self.published_id, "mark-published")
         blocked = material.update_run(
@@ -107,7 +124,7 @@ class PostPublishMaterialTests(unittest.TestCase):
         self.assertEqual(material.due_runs(self.connection)["rows"], [])
         self.connection.execute(
             "CREATE TABLE qianchuan_upload_jobs "
-            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, updated_at TEXT)"
+            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, qianchuan_account_id INTEGER, updated_at TEXT)"
         )
         self.connection.execute(
             "INSERT INTO qianchuan_upload_jobs (account_id, product_id, updated_at) "
@@ -159,7 +176,7 @@ class PostPublishMaterialTests(unittest.TestCase):
         self.assertEqual(material.due_runs(self.connection)["rows"], [])
         self.connection.execute(
             "CREATE TABLE qianchuan_upload_jobs "
-            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, updated_at TEXT)"
+            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, qianchuan_account_id INTEGER, updated_at TEXT)"
         )
         self.connection.execute(
             "INSERT INTO qianchuan_upload_jobs (account_id, product_id, updated_at) "

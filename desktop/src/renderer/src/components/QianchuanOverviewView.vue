@@ -4,13 +4,17 @@ import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
 import QianchuanViolationsView from './QianchuanViolationsView.vue'
 
-interface Target { account_id: number; account_name: string; qianchuan_account_id: number | null; qc_name: string | null; qc_id: string | null }
+interface Target { account_id: number; account_name: string; qianchuan_account_id: number | null; principal_account_id: number | null; target_ready?: boolean; target_error?: string; qc_name: string | null; qc_id: string | null }
 interface QianchuanAccount { id: number; qc_name: string | null; qc_id: string | null; subject?: string | null; login_state?: string }
 interface Asset { assetId: number; fileName: string; productId: string; eligible: boolean; reason?: string; qualityVerdict?: string }
 interface Job { id: number; materialName: string; productId: string; status: string; scheduledDate: string; remoteMaterialId?: string; reviewStatus?: string; materialEvaluation?: string; evaluationCheckedAt?: string; reason?: string; screenshotPath?: string; autoRetryCount?: number; nextRetryAt?: string | null; verificationName?: string; verificationCheckedAt?: string }
-interface PostPublishRun { publishQueueId: number; accountId: number; productId: string; productName: string; status: string; reason: string; attemptCount: number; videoCount: number; assetIds: number[]; uploadJobIds: number[]; updatedAt: string; canRetry: boolean; cartDownload?: { status: string; targetCount: number; uniqueCount: number; availableCount: number; error: string; nextRetryAt: string } }
+interface PostPublishRun { publishQueueId: number; accountId: number; productId: string; productName: string; status: string; stage: string; reason: string; attemptCount: number; videoCount: number; assetIds: number[]; uploadJobIds: number[]; updatedAt: string; canRetry: boolean; cartDownload?: { status: string; targetCount: number; uniqueCount: number; availableCount: number; error: string; nextRetryAt: string } }
 interface Limits { perProductVideos: number; perAccountProducts: number; perAccountVideos: number; perGroupProducts: number; perGroupVideos: number; maxConcurrentUploads: number; minStepDelayMs: number; maxStepDelayMs: number }
 
+const props = defineProps<{
+  settingsDialogOpen: boolean
+  settingsTab: 'plan' | 'upload' | 'limits'
+}>()
 const emit = defineEmits<{
   (event: 'navigate', value: string): void
   (event: 'open-qianchuan-accounts'): void
@@ -32,7 +36,7 @@ const postPublishEnabled = ref(true)
 const postPublishRuns = ref<PostPublishRun[]>([])
 const limits = reactive<Limits>({ perProductVideos: 10, perAccountProducts: 5, perAccountVideos: 50, perGroupProducts: 25, perGroupVideos: 250, maxConcurrentUploads: 1, minStepDelayMs: 800, maxStepDelayMs: 2000 })
 const accounts = computed(() => [...new Map(targets.value.map(row => [row.account_id, { id: row.account_id, name: row.account_name }])).values()])
-const linked = computed(() => targets.value.filter(row => row.account_id === accountId.value && row.qianchuan_account_id != null))
+const linked = computed(() => targets.value.filter(row => row.account_id === accountId.value && row.qianchuan_account_id != null && row.target_ready === true))
 const linkedQianchuanAccounts = computed(() => qianchuanAccounts.value.filter(row => linked.value.some(target => target.qianchuan_account_id === row.id)))
 const qcBoundToSelectedAccount = computed(() => linked.value.some(row => row.qianchuan_account_id === qcId.value))
 const eligible = computed(() => assets.value.filter(row => row.eligible))
@@ -49,6 +53,66 @@ const uploadSummary = computed(() => {
     unchecked: [...unique.values()].filter(job => !job.evaluationCheckedAt).length
   }
 })
+const postPublishStages = [
+  '抖音回执与账号/额度检查', '查询商品视频', '下载视频文件',
+  '素材入库与资格复核', '加入 Step17', '千川上传回读'
+]
+const postPublishStageIndexes: Record<string, number> = {
+  queue: 0, enqueued: 0, trigger: 0, reconcile: 0, retry: 0,
+  validate_product_id: 0, binding_preflight: 0, local_material_before_binding: 0,
+  authorization_preflight: 0, quota_preflight: 0, feature_disabled: 0,
+  video_query: 1, download_started: 2, download_failed: 2, baiying_fill_wait: 2,
+  existing_asset_check: 3, existing_asset_enqueue: 3, eligible_read: 3,
+  asset_registration_check: 3, feature_disabled_after_download: 3,
+  step17_enqueue: 4, step17_enqueue_existing: 4, feature_disabled_before_enqueue: 4,
+  upload_wait: 5, remote_unique_complete: 5
+}
+const postPublishActiveStatuses = new Set(['enqueued', 'running', 'awaiting_upload', 'needs_fill'])
+const postPublishAttentionStatuses = new Set([
+  'blocked_auth', 'blocked_binding', 'skipped_no_video', 'skipped_quota',
+  'failed_query', 'failed_download', 'needs_review', 'candidate_exhausted'
+])
+const postPublishSummary = computed(() => ({
+  total: postPublishRuns.value.length,
+  active: postPublishRuns.value.filter(run => postPublishActiveStatuses.has(run.status)).length,
+  completed: postPublishRuns.value.filter(run => run.status === 'completed').length,
+  attention: postPublishRuns.value.filter(run => postPublishAttentionStatuses.has(run.status)).length,
+  assetIds: postPublishRuns.value.reduce((sum, run) => sum + (run.assetIds?.length ?? 0), 0),
+  uploadJobs: postPublishRuns.value.reduce((sum, run) => sum + (run.uploadJobIds?.length ?? 0), 0)
+}))
+function postPublishCurrentIndex(run: PostPublishRun): number {
+  const index = postPublishStageIndexes[run.stage]
+  if (index == null) return -1
+  // 素材已加入 Step17、等待上传时，流程图继续指向上传回读节点。
+  return run.status === 'awaiting_upload' && index === 4 ? 5 : index
+}
+function postPublishStepState(run: PostPublishRun, index: number): 'done' | 'current' | 'blocked' | 'stopped' | 'pending' {
+  if (run.status === 'completed') return 'done'
+  const current = postPublishCurrentIndex(run)
+  if (current < 0) return 'pending'
+  if (index < current) return 'done'
+  if (index > current) return 'pending'
+  if (run.status === 'disabled') return 'stopped'
+  if (postPublishAttentionStatuses.has(run.status)) return 'blocked'
+  return postPublishActiveStatuses.has(run.status) ? 'current' : 'pending'
+}
+function postPublishStageLabel(run: PostPublishRun): string {
+  const index = postPublishCurrentIndex(run)
+  return index < 0 ? '处理阶段待核查' : (postPublishStages[index] ?? '等待处理')
+}
+function postPublishVideoCountLabel(run: PostPublishRun): string {
+  if (run.stage === 'step17_enqueue_existing') return '新入队素材'
+  if (['upload_wait', 'remote_unique_complete', 'baiying_fill_wait'].includes(run.stage)) return '千川确认素材'
+  if (run.stage === 'video_query') return run.status === 'skipped_no_video' ? '视频候选' : ''
+  if ([
+    'download_started', 'download_failed', 'eligible_read', 'asset_registration_check',
+    'feature_disabled_after_download', 'feature_disabled_before_enqueue', 'step17_enqueue'
+  ].includes(run.stage) || (run.stage === 'feature_disabled' && run.videoCount > 0)) return '视频候选'
+  return ''
+}
+function postPublishNeedsAttention(run: PostPublishRun): boolean {
+  return postPublishAttentionStatuses.has(run.status)
+}
 function today(): string { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
 function localNow(): string { return new Date().toLocaleString('sv-SE').replace(' ', 'T') }
 function rows<T>(data: Record<string, unknown>): T[] { return Array.isArray(data.rows) ? data.rows as T[] : [] }
@@ -132,14 +196,18 @@ watch(accountId, () => { void loadAccount() })
 function toggle(row: Asset): void { if (!row.eligible) return; const next = new Set(selected.value); if (next.has(row.assetId)) next.delete(row.assetId); else next.add(row.assetId); selected.value = next }
 function selectAll(): void { selected.value = selected.value.size === eligible.value.length ? new Set() : new Set(eligible.value.map(row => row.assetId)) }
 async function openBrowser(): Promise<void> {
-  if (!qcId.value || !qcBoundToSelectedAccount.value) return
-  const result = await window.api.qianchuan.openLogin(qcId.value)
+  const binding = linked.value.find(row => row.qianchuan_account_id === qcId.value)
+  if (!binding || !Number.isSafeInteger(binding.principal_account_id) || !binding.qc_id) return
+  const result = await window.api.qianchuan.openLogin(accountId.value, {
+    advertiserId: binding.qc_id,
+    principalAccountId: binding.principal_account_id as number
+  })
   const account = qianchuanAccounts.value.find(row => row.id === qcId.value)
   const name = account?.qc_name || account?.qc_id || `档案 #${qcId.value}`
   let pageAccount = ''
   try { pageAccount = new URL(result.url).searchParams.get('aavid') ?? '' } catch { /* 登录跳转页不一定含账户参数 */ }
   message.value = result.ok
-    ? `已打开千川档案「${name}」的独立 Chrome 资料目录：${result.profilePath ?? '未返回目录'}。${pageAccount ? `页面当前广告主 ID：${pageAccount}。` : ''}同一档案重开会保留原登录态；如需换号，请在该窗口退出原账号，再登录目标账号。上传前还需绑定对应抖音账号。`
+    ? `已按百应账号「${accounts.value.find(row => row.id === accountId.value)?.name ?? accountId.value}」打开主体「${binding.principal_account_id}」的专属千川资料目录：${result.profilePath ?? '未返回目录'}。${pageAccount ? `页面当前广告主 ID：${pageAccount}。` : ''}本窗口会搜索并核对广告主 ${binding.qc_id}。`
     : result.error ?? '浏览器未能打开'
 }
 async function runJobs(ids: number[]): Promise<void> {
@@ -241,7 +309,7 @@ async function savePostPublishSetting(): Promise<void> {
 function postPublishStatus(status: string): string {
   return ({ running: '处理中', disabled: '已关闭', blocked_auth: '等待千川授权', blocked_binding: '等待账号绑定',
     skipped_no_video: '无可下载视频', skipped_quota: '额度已用完', failed_query: '查询失败',
-    failed_download: '下载失败', needs_review: '需要核查', enqueued: '已加入 Step17',
+    failed_download: '下载失败', needs_review: '需要核查', enqueued: '等待抖音回执',
     awaiting_upload: '等待上传与核对', needs_fill: '自动补位中', candidate_exhausted: '候选已耗尽',
     completed: '不同素材已达标' } as Record<string, string>)[status] ?? status
 }
@@ -281,28 +349,41 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
     <div v-if="!qianchuanAccounts.length" class="setup-callout"><div><strong>还没有千川账户档案</strong><p>先新增一个千川账户档案，再从这里打开独立登录页。登录后可绑定到抖音账号用于素材上传。</p></div><button class="btn primary" @click="emit('open-qianchuan-accounts')">新增千川账户并登录</button></div>
     <p v-if="accountId && !linked.length" class="hint">此账号尚未绑定千川账户，请先在账号管理完成关联。</p>
     <p v-else-if="qcId && !qcBoundToSelectedAccount" class="hint">当前千川账户尚未绑定到所选抖音账号；登录不受影响，上传前请在「账号管理 → 千川账户」完成绑定。</p>
-    <details class="settings"><summary>自动上传与重试设置</summary>
-      <p class="scope-note">当前额度按本机数据库登记；多台电脑共用额度时须接入共享原子登记服务。</p>
-      <label class="scope-note"><input v-model="retryEnabled" type="checkbox" @change="saveRetry" /> 提交前失败自动重试（最多 3 次：5 / 15 / 60 分钟）</label>
-    </details>
-    <details class="settings post-publish-settings"><summary>发布成功后自动获取千川视频并加入 Step17</summary>
-      <label class="scope-note"><input v-model="postPublishEnabled" type="checkbox" @change="savePostPublishSetting" /> 自动获取并下载商品视频（默认开启；按账号下载额度，受 Step17 当日剩余额度限制）</label>
-      <p class="scope-note">仅在抖音发布状态确认成功后触发。下载素材以发布队列商品 ID 和账号 ID 登记为 web_download；千川上传仍由 Step17 原队列、登录态与额度规则执行。</p>
-      <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材记录。</div>
-      <div v-else class="post-publish-list"><article v-for="run in postPublishRuns" :key="run.publishQueueId" class="post-publish-row">
-        <div><strong>{{ run.productName || `商品 ${run.productId}` }}</strong><small>发布任务 #{{ run.publishQueueId }} · 账号 {{ run.accountId }} · 商品 {{ run.productId }} · 第 {{ run.attemptCount }} 次</small><small v-if="run.cartDownload">百应同款下载：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}<span v-if="run.cartDownload.nextRetryAt"> · 下次重试 {{ run.cartDownload.nextRetryAt.replace('T', ' ') }}</span></small><small v-if="run.cartDownload?.error" class="reason">{{ run.cartDownload.error }}</small><small :class="{ reason: ['blocked_auth','blocked_binding','failed_query','failed_download','needs_review','candidate_exhausted'].includes(run.status) }">{{ run.reason || postPublishStatus(run.status) }}</small></div>
-        <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
-        <button v-if="run.canRetry" class="btn" :disabled="busy" @click="retryPostPublish(run)">重试</button>
-      </article></div>
-    </details>
-    <p v-if="message" class="hint">{{ message }}</p><p v-if="progress" class="progress" role="status">{{ progress }}</p>
-    <QianchuanViolationsView v-if="linked.some(row => row.qianchuan_account_id === qcId)" :qianchuan-account-id="qcId" />
+    <p v-if="message && !props.settingsDialogOpen" class="hint">{{ message }}</p><p v-if="progress" class="progress" role="status">{{ progress }}</p>
+    <section v-if="!props.settingsDialogOpen" class="post-material-panel" aria-label="发布后获取素材进度">
+      <header class="post-material-head">
+        <div><h2>发布后获取素材进度</h2><small>最近 {{ postPublishSummary.total }} 条任务 · 每 10 秒自动更新</small></div>
+        <div class="post-material-metrics">
+          <span>处理中 {{ postPublishSummary.active }}</span><span>已完成 {{ postPublishSummary.completed }}</span>
+          <span>待关注 {{ postPublishSummary.attention }}</span><span>关联素材 ID {{ postPublishSummary.assetIds }}</span>
+          <span>Step17 任务 {{ postPublishSummary.uploadJobs }}</span>
+        </div>
+      </header>
+      <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材任务；抖音作品确认发布后会在这里显示查询、下载和上传进度。</div>
+      <div v-else class="post-material-list">
+        <article v-for="run in postPublishRuns" :key="run.publishQueueId" class="post-material-run">
+          <header class="post-material-run-head">
+            <div><strong>{{ run.productName || `商品 ${run.productId}` }}</strong><small>队列 #{{ run.publishQueueId }} · 账号 {{ run.accountId }} · 商品 {{ run.productId }} · 第 {{ run.attemptCount }} 次</small></div>
+            <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
+          </header>
+          <ol class="post-material-steps" aria-label="素材获取阶段">
+            <li v-for="(stage, index) in postPublishStages" :key="stage" :class="`step-${postPublishStepState(run, index)}`" :aria-current="postPublishStepState(run, index) === 'current' ? 'step' : undefined">
+              <span class="post-material-step-index">{{ index + 1 }}</span><span>{{ stage }}</span>
+            </li>
+          </ol>
+          <div class="post-material-meta"><strong>当前：{{ postPublishStageLabel(run) }}</strong><span v-if="postPublishVideoCountLabel(run)">{{ postPublishVideoCountLabel(run) }} {{ run.videoCount }} 条</span><span>关联素材 ID {{ run.assetIds?.length ?? 0 }} 条</span><span>Step17 上传任务 {{ run.uploadJobIds?.length ?? 0 }} 条</span><span v-if="run.cartDownload">百应补采：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}</span><span>更新于 {{ (run.updatedAt || '').replace('T', ' ') || '—' }}</span></div>
+          <p v-if="run.reason" class="post-material-reason" :class="{ reason: postPublishNeedsAttention(run) }">{{ run.reason }}</p>
+          <p v-if="run.cartDownload?.error" class="post-material-reason reason">百应补采：{{ run.cartDownload.error }}</p>
+        </article>
+      </div>
+    </section>
+    <QianchuanViolationsView v-if="linked.some(row => row.qianchuan_account_id === qcId)" :account-id="accountId" :qianchuan-account-id="qcId" :principal-account-id="linked.find(row => row.qianchuan_account_id === qcId)?.principal_account_id ?? 0" :advertiser-id="linked.find(row => row.qianchuan_account_id === qcId)?.qc_id ?? ''" />
     <div class="columns">
-      <section class="panel"><header class="panel-head"><div><h2>上传记录</h2><small>{{ jobs.length }} 条任务 · 上传成功 {{ uploadSummary.tasks }} · 审核通过 {{ uploadSummary.approved }} · 搬运 {{ uploadSummary.moved }} · 待查审核判定 {{ uploadSummary.unchecked }}</small></div><button class="btn" :disabled="busy || !due.length" @click="runDue">执行待上传任务</button></header>
+      <section class="panel" data-workspace-section="qc-upload-records"><header class="panel-head"><div><h2>上传记录</h2><small>{{ jobs.length }} 条任务 · 上传成功 {{ uploadSummary.tasks }} · 审核通过 {{ uploadSummary.approved }} · 搬运 {{ uploadSummary.moved }} · 待查审核判定 {{ uploadSummary.unchecked }}</small></div><button class="btn" :disabled="busy || !due.length" @click="runDue">执行待上传任务</button></header>
         <div v-if="!jobs.length" class="empty">暂无上传记录。商品发布并准备好素材后，这里会显示进度。</div><div v-else class="list"><article v-for="job in jobs" :key="job.id" class="job"><div class="job-title"><strong :title="job.materialName">{{ job.materialName }}</strong><span :class="['status', job.status]">{{ statusText(job) }}</span></div><small>任务 #{{ job.id }} · 商品 {{ job.productId }} · 排程 {{ job.scheduledDate }}</small><small v-if="job.nextRetryAt">自动重试 {{ job.autoRetryCount ?? 0 }}/3 · 预计 {{ job.nextRetryAt.replace('T', ' ') }}</small><small v-else-if="job.autoRetryCount">已自动重试 {{ job.autoRetryCount }}/3 次</small><small v-if="job.remoteMaterialId">千川素材 ID：{{ job.remoteMaterialId }}</small><small v-if="job.status === 'needs_review' && job.verificationCheckedAt">最近核验 {{ job.verificationCheckedAt.replace('T', ' ') }}</small><small v-if="job.status === 'succeeded'">审核状态：{{ platformStatusText(job.reviewStatus, job.evaluationCheckedAt) }} · 素材评估：<span :class="{ reason: job.materialEvaluation === '搬运' }">{{ platformStatusText(job.materialEvaluation, job.evaluationCheckedAt) }}</span><span v-if="job.evaluationCheckedAt"> · 核对于 {{ job.evaluationCheckedAt.replace('T', ' ') }}</span></small><button v-if="job.status === 'succeeded'" class="btn" :disabled="busy || refreshingStatus.has(job.id)" @click="refreshMaterialStatus(job.id)">{{ refreshingStatus.has(job.id) ? '查询中…' : '刷新平台判定' }}</button><small v-if="job.reason" class="reason">{{ job.reason }}</small><button v-if="job.screenshotPath" class="btn" @click="openScreenshot(job.screenshotPath)">查看失败截图</button><button v-if="job.status === 'failed'" class="btn" :disabled="busy" @click="retrySafe(job.id)">确认未上传后重排</button><template v-if="job.status === 'needs_review'"><button class="btn" :disabled="busy" @click="resolveReviewPresent(job.id)">已在千川，补录 ID</button><button class="btn" :disabled="busy" @click="resolveReviewAbsent(job.id)">核实未上传后重排</button></template></article></div>
       </section>
     </div>
-    <details class="settings"><summary>手动添加素材（可用 {{ eligible.length }} 条）</summary>
+    <details class="settings" data-workspace-section="qc-manual-assets"><summary>手动添加素材（可用 {{ eligible.length }} 条）</summary>
     <div class="columns manual-columns">
       <section class="panel"><header class="panel-head"><div><h2>可选素材</h2><small>可入队 {{ eligible.length }} / {{ assets.length }}</small></div><button class="btn" :disabled="!eligible.length" @click="selectAll">全选可用</button></header>
         <p class="explainer">仅显示已归属此账号的网页下载素材；发布未完成会显示原因。</p>
@@ -312,8 +393,37 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
       </section>
     </div>
     </details>
-    <details class="settings"><summary>上传额度与执行间隔</summary><div class="settings-grid"><label>每品条数<input v-model.number="limits.perProductVideos" type="number" min="1" /></label><label>账号每日品数<input v-model.number="limits.perAccountProducts" type="number" min="1" /></label><label>账号每日条数<input v-model.number="limits.perAccountVideos" type="number" min="1" /></label><label>五账号组每日品数<input v-model.number="limits.perGroupProducts" type="number" min="1" /></label><label>五账号组每日条数<input v-model.number="limits.perGroupVideos" type="number" min="1" /></label><label>最大并发<input v-model.number="limits.maxConcurrentUploads" type="number" min="1" /></label><label>最小间隔（毫秒）<input v-model.number="limits.minStepDelayMs" type="number" min="1" /></label><label>最大间隔（毫秒）<input v-model.number="limits.maxStepDelayMs" type="number" min="1" /></label></div><button class="btn primary" :disabled="!accountId || busy" @click="saveLimits">保存该账号配置</button></details>
   </section>
+  <Teleport to="#qianchuan-settings-content">
+    <div v-if="props.settingsDialogOpen && props.settingsTab === 'upload'" class="qc-settings-tab">
+      <p v-if="message" class="hint" role="status">{{ message }}</p>
+      <section class="settings" data-workspace-section="qc-upload-settings">
+        <h2>自动上传与重试设置</h2>
+        <p class="scope-note">当前额度按本机数据库登记；多台电脑共用额度时须接入共享原子登记服务。</p>
+        <label class="scope-note"><input v-model="retryEnabled" type="checkbox" @change="saveRetry" /> 提交前失败自动重试（最多 3 次：5 / 15 / 60 分钟）</label>
+      </section>
+      <section class="settings post-publish-settings">
+        <h2>发布后自动获取素材</h2>
+        <label class="scope-note"><input v-model="postPublishEnabled" type="checkbox" @change="savePostPublishSetting" /> 自动获取并下载商品视频（默认开启；按账号下载额度，受 Step17 当日剩余额度限制）</label>
+        <p class="scope-note">仅在抖音发布状态确认成功后触发。下载素材以发布队列商品 ID 和账号 ID 登记为 web_download；千川上传仍由 Step17 原队列、登录态与额度规则执行。</p>
+        <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材记录。</div>
+        <div v-else class="post-publish-list"><article v-for="run in postPublishRuns" :key="run.publishQueueId" class="post-publish-row">
+          <div><strong>{{ run.productName || `商品 ${run.productId}` }}</strong><small>发布任务 #{{ run.publishQueueId }} · 账号 {{ run.accountId }} · 商品 {{ run.productId }} · 第 {{ run.attemptCount }} 次</small><small v-if="run.cartDownload">百应同款下载：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}<span v-if="run.cartDownload.nextRetryAt"> · 下次重试 {{ run.cartDownload.nextRetryAt.replace('T', ' ') }}</span></small><small v-if="run.cartDownload?.error" class="reason">{{ run.cartDownload.error }}</small><small :class="{ reason: ['blocked_auth','blocked_binding','failed_query','failed_download','needs_review','candidate_exhausted'].includes(run.status) }">{{ run.reason || postPublishStatus(run.status) }}</small></div>
+          <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
+          <button v-if="run.canRetry" class="btn" :disabled="busy" @click="retryPostPublish(run)">重试</button>
+        </article></div>
+      </section>
+    </div>
+    <div v-else-if="props.settingsDialogOpen && props.settingsTab === 'limits'" class="qc-settings-tab">
+      <div class="qc-settings-account"><label>抖音账号（额度配置按账号保存）<select v-model.number="accountId"><option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}（{{ account.id }}）</option></select></label></div>
+      <p v-if="message" class="hint" role="status">{{ message }}</p>
+      <section class="settings" data-workspace-section="qc-upload-limits">
+        <h2>上传额度与执行间隔</h2>
+        <div class="settings-grid"><label>每品条数<input v-model.number="limits.perProductVideos" type="number" min="1" /></label><label>账号每日品数<input v-model.number="limits.perAccountProducts" type="number" min="1" /></label><label>账号每日条数<input v-model.number="limits.perAccountVideos" type="number" min="1" /></label><label>五账号组每日品数<input v-model.number="limits.perGroupProducts" type="number" min="1" /></label><label>五账号组每日条数<input v-model.number="limits.perGroupVideos" type="number" min="1" /></label><label>最大并发<input v-model.number="limits.maxConcurrentUploads" type="number" min="1" /></label><label>最小间隔（毫秒）<input v-model.number="limits.minStepDelayMs" type="number" min="1" /></label><label>最大间隔（毫秒）<input v-model.number="limits.maxStepDelayMs" type="number" min="1" /></label></div>
+        <button class="btn primary" :disabled="!accountId || busy" @click="saveLimits">保存该账号配置</button>
+      </section>
+    </div>
+  </Teleport>
 </template>
 
 <style scoped>
@@ -325,10 +435,20 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
   .heading { flex-wrap: wrap; }
 }
 .qc-page .panel, .qc-page .toolbar, .qc-page .settings { box-shadow: var(--shadow-card); }
+.qc-settings-tab { display:flex; flex:1 1 auto; flex-direction:column; gap:12px; min-width:0; }
+.qc-settings-account { display:flex; flex:0 0 auto; align-items:flex-end; gap:12px; flex-wrap:wrap; padding:11px 12px; border:1px solid var(--border); border-radius:var(--radius-control); background:var(--bg-app); }
+.qc-settings-account label { display:flex; flex-direction:column; gap:5px; color:var(--text-muted); font-size:12px; font-weight:600; }
+.qc-settings-account select { min-width:220px; min-height:32px; border:1px solid var(--border); border-radius:var(--radius-control); padding:4px 8px; background:#fff; color:var(--text); font:inherit; }
+.qc-settings-tab > .settings { padding:14px; }
+.qc-settings-tab > .settings h2 { margin:0 0 9px; font-size:15px; }
 .qc-page > .columns { grid-template-columns: minmax(0, 1fr); min-height: 0; }
 .manual-columns { display: block; min-height: 0; margin-top: 12px; }
 .manual-columns .panel { min-height: 300px; }
 .post-publish-settings .scope-note{display:flex;align-items:flex-start;gap:7px;margin-top:10px}.post-publish-list{display:flex;flex-direction:column;max-height:240px;overflow:auto;margin-top:8px}.post-publish-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:10px;padding:9px 0;border-top:1px solid #eef1f5;font-size:12px}.post-publish-row>div{display:flex;flex-direction:column;gap:3px;min-width:0}.post-publish-row strong,.post-publish-row small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.post-publish-row small{color:var(--text-muted)}.status.blocked_auth,.status.blocked_binding,.status.failed_query,.status.failed_download,.status.needs_review{background:#fff0ed;color:#b3483d}.status.enqueued{background:#e6f7ed;color:#16834d}
+.post-material-panel{display:flex;flex-direction:column;gap:10px;min-width:0;padding:12px;border:1px solid var(--border);border-radius:7px;background:#fff;box-shadow:var(--shadow-card)}.post-material-head{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:10px}.post-material-head h2{margin:0;font-size:15px}.post-material-head small,.post-material-run-head small{display:block;margin-top:3px;color:var(--text-muted);font-size:11px}.post-material-metrics{display:flex;flex-wrap:wrap;gap:6px}.post-material-metrics span{padding:4px 8px;border:1px solid var(--border);border-radius:14px;background:var(--bg-app);color:var(--text-muted);font-size:11px}.post-material-list{display:flex;flex-direction:column;gap:8px;max-height:420px;overflow:auto;padding-right:3px}.post-material-run{min-width:0;padding:10px;border:1px solid var(--border);border-radius:7px;background:#fff}.post-material-run-head{display:flex;align-items:flex-start;justify-content:space-between;gap:8px}.post-material-run-head>div{min-width:0}.post-material-run-head strong{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:13px}.post-material-steps{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:5px;margin:9px 0 7px;padding:0;list-style:none}.post-material-steps li{display:flex;align-items:center;gap:5px;min-width:0;min-height:34px;padding:5px 7px;border:1px solid var(--border);border-radius:6px;background:var(--bg-app);color:var(--text-muted);font-size:10px;line-height:1.25}.post-material-step-index{display:inline-flex;flex:0 0 19px;align-items:center;justify-content:center;width:19px;height:19px;border-radius:50%;background:#e8edf5;color:var(--text-muted);font-size:10px;font-weight:700}.post-material-steps .step-done{border-color:#bfe3ce;background:#f1fbf5;color:#197044}.post-material-steps .step-done .post-material-step-index{background:#d7f0e1;color:#197044}.post-material-steps .step-current{border-color:var(--brand);background:var(--brand-soft);color:var(--brand);font-weight:600}.post-material-steps .step-current .post-material-step-index{background:var(--brand);color:#fff}.post-material-steps .step-blocked{border-color:#efc2bd;background:#fff4f2;color:#a23d35;font-weight:600}.post-material-steps .step-blocked .post-material-step-index{background:#f8ddda;color:#a23d35}.post-material-steps .step-stopped{border-color:#ead8af;background:#fff9ed;color:#8a6725}.post-material-meta{display:flex;flex-wrap:wrap;gap:5px 14px;color:var(--text-muted);font-size:11px}.post-material-meta strong{color:var(--text)}.post-material-reason{margin:6px 0 0;color:var(--text-muted);font-size:11px;line-height:1.45;overflow-wrap:anywhere}
+.status.completed{background:#e6f7ed;color:#16834d}.status.running,.status.awaiting_upload,.status.needs_fill{background:var(--brand-soft);color:var(--brand)}.status.disabled,.status.skipped_quota,.status.skipped_no_video,.status.candidate_exhausted{background:#fff9ed;color:#8a6725}
+@media(max-width:1050px){.post-material-steps{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:580px){.post-material-steps{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .qc-page .asset:hover, .qc-page .job:hover { background: #f7faff; }
 .qc-page .btn:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
 .qc-page .btn.primary:hover:not(:disabled) { background: var(--brand); color: #fff; }

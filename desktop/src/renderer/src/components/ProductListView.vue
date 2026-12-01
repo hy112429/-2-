@@ -62,6 +62,7 @@ let searchTimer: number | undefined
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 const selectedRows = computed(() => rows.value.filter((row) => selectedKeys.value.has(rowKey(row))))
 const pendingSelected = computed(() => selectedRows.value.filter(canAddToCart))
+const allVisibleSelected = computed(() => rows.value.length > 0 && selectedRows.value.length === rows.value.length)
 const pageLabel = computed(() => `${total.value ? (page.value - 1) * pageSize.value + 1 : 0}–${Math.min(page.value * pageSize.value, total.value)} / ${total.value}`)
 
 function rowKey(row: ProductRow): string { return `${row.accountId}:${row.productId}` }
@@ -293,15 +294,6 @@ async function resolveCartContext(accountId: number, productId: string): Promise
       )
     )
   }
-  const quotaOverride = accountSettings.dailyQuotaOverride as Record<string, unknown> | undefined
-  if (quotaOverride?.enabled === true) {
-    settings.quota = {
-      ...((settings.quota ?? {}) as Record<string, unknown>),
-      perProductVideos: globalSettings.quota && (globalSettings.quota as Record<string, unknown>).perProductVideos,
-      perAccountProducts: quotaOverride.perAccountProducts,
-      perAccountVideos: quotaOverride.perAccountVideos
-    }
-  }
   const profileKey = `account-${accountId}`
   const profilePathValue = String(accountSettings.browserProfilePath ?? '').trim()
   const profile = await window.api.browser.validateProfilePath({ profileKey, profilePath: profilePathValue || undefined })
@@ -310,16 +302,6 @@ async function resolveCartContext(accountId: number, productId: string): Promise
   const configuredDownload = String(accountSettings.downloadPath ?? '').trim()
   const path = await window.api.dir.canonicalizePath(configuredDownload || `${downloadRoot}\\账号-${accountId}`)
   if (!path.ok || !path.path) throw new Error(path.error ?? '账号下载目录未通过校验')
-  const quota = await engineCommand('selection_settings.py', ['--db', paths.databasePath, 'quota', 'get', '--account-id', String(accountId)])
-  const usage = (quota.account ?? {}) as { products?: number; videos?: number }
-  const productUsage = (quota.productUsage ?? {}) as Record<string, number>
-  const quotaSettings = (settings.quota ?? {}) as Record<string, unknown>
-  if (Number(usage.products ?? 0) >= Number(quotaSettings.perAccountProducts ?? 5)) {
-    throw new Error('账号今日选品配额已用完，请到选品设置查看配额。')
-  }
-  if (Number(productUsage[productId] ?? 0) >= Number(quotaSettings.perProductVideos ?? 10)) {
-    throw new Error('该商品今日视频配额已用完。')
-  }
   const locks = await engineCommand('publish_queue.py', ['--db', paths.databasePath, 'product-locks', '--account-id', String(accountId)])
   const lockedIds = Array.isArray(locks.locks)
     ? (locks.locks as Array<Record<string, unknown>>).map((item) => String(item.product_id ?? item.productId ?? ''))
@@ -372,7 +354,7 @@ async function addOneToCart(row: ProductRow): Promise<boolean> {
         '--db', paths.databasePath, 'quota', 'record', '--account-id', String(row.accountId), '--product-id', row.productId, '--videos', '0'
       ])
     } catch (error) {
-      throw new Error(`百应已确认加车，但本机配额记录失败：${String(error)}`)
+      throw new Error(`百应已确认加车，但本机加车记录写入失败：${String(error)}`)
     }
     return true
   }
@@ -453,9 +435,8 @@ onMounted(() => { void load() })
   <section class="product-list-view">
     <header class="page-header">
       <div>
-        <div class="eyebrow">发布与计划 / 商品管理</div>
         <h1>商品列表</h1>
-        <p>按账号查看选品、发布和千川素材；点击“查看素材质量”可查看平台判定。</p>
+        <p>按账号查看商品的选品、发布和千川素材状态。</p>
       </div>
       <div class="header-actions">
         <button class="btn" :disabled="loading || busy" @click="load">刷新</button>
@@ -466,41 +447,56 @@ onMounted(() => { void load() })
     <div v-if="notice" class="notice" :class="{ error: noticeError }">{{ notice }}</div>
     <div v-if="progressText" class="progress-line"><span class="spinner"></span>{{ progressText }}</div>
 
-    <div class="toolbar card">
-      <label>账号
-        <select v-model.number="accountFilter">
-          <option :value="0">全部账号</option>
-          <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}</option>
-        </select>
-      </label>
-      <label>状态
-        <select v-model="statusFilter">
-          <option value="">全部状态</option>
-          <option v-for="(label, status) in STATUS_LABELS" :key="status" :value="status">{{ label }}</option>
-        </select>
-      </label>
-      <label class="search">搜索
-        <input v-model="searchText" placeholder="商品名称、商品 ID 或账号" />
-      </label>
-      <div class="toolbar-end">
-        <button class="btn" :disabled="!rows.length" @click="toggleVisible">{{ rows.length && rows.every((row) => selectedKeys.has(rowKey(row))) ? '取消全选' : '全选本页' }}</button>
-        <button class="btn primary" :disabled="!pendingSelected.length || busy" @click="runCart(pendingSelected, '批量加车')">批量加入选品车<span v-if="pendingSelected.length">（{{ pendingSelected.length }}）</span></button>
-      </div>
-    </div>
-
     <div class="table-card card">
-      <div class="table-caption">
-        <div><strong>商品记录</strong><span>{{ pageLabel }}</span></div>
-        <small>加车只重试待处理商品；结果不明时会转为待核查，避免重复提交。</small>
+      <div class="toolbar" data-workspace-section="product-filters">
+        <label>账号
+          <select v-model.number="accountFilter">
+            <option :value="0">全部账号</option>
+            <option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}</option>
+          </select>
+        </label>
+        <label>状态
+          <select v-model="statusFilter">
+            <option value="">全部状态</option>
+            <option v-for="(label, status) in STATUS_LABELS" :key="status" :value="status">{{ label }}</option>
+          </select>
+        </label>
+        <label class="search">搜索
+          <input v-model="searchText" placeholder="商品名称、商品 ID 或账号" />
+        </label>
+        <div class="toolbar-end">
+          <button class="btn primary" :disabled="!pendingSelected.length || busy" @click="runCart(pendingSelected, '批量加车')">批量加入选品车<span v-if="pendingSelected.length">（{{ pendingSelected.length }}）</span></button>
+        </div>
       </div>
-      <div class="table-scroll">
+
+      <div class="table-caption">
+        <div class="table-caption-summary">
+          <strong>商品记录</strong><span>{{ pageLabel }}</span>
+          <span v-if="selectedRows.length">已选 {{ selectedRows.length }} 件</span>
+        </div>
+        <nav class="pagination" aria-label="商品列表分页">
+          <label>每页
+            <select v-model.number="pageSize">
+              <option v-for="size in PAGE_SIZES" :key="size" :value="size">{{ size }} 条</option>
+            </select>
+          </label>
+          <button class="btn" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</button>
+          <span>第 {{ page }} / {{ pageCount }} 页</span>
+          <button class="btn" :disabled="page >= pageCount || loading" @click="goPage(page + 1)">下一页</button>
+        </nav>
+      </div>
+      <div class="table-scroll" role="region" aria-label="商品列表，可横向和纵向滚动" tabindex="0" data-workspace-section="product-list">
         <table>
           <thead>
-            <tr><th class="check-col"></th><th>商品信息</th><th>状态</th><th class="code-col">推广 ID</th><th>日期时间</th><th class="action-col">操作</th></tr>
+            <tr>
+              <th scope="col" class="check-col"><input type="checkbox" aria-label="选择本页商品" :checked="allVisibleSelected" :disabled="loading || !rows.length" @change="toggleVisible"></th>
+              <th scope="col">商品与账号</th><th scope="col">状态</th><th scope="col" class="code-col">推广 ID</th>
+              <th scope="col">最后更新</th><th scope="col" class="action-col">操作</th>
+            </tr>
           </thead>
           <tbody v-if="!loading && rows.length">
             <tr v-for="row in rows" :key="rowKey(row)">
-              <td><input type="checkbox" :checked="selectedKeys.has(rowKey(row))" @change="toggleRow(row)" /></td>
+              <td><input type="checkbox" :aria-label="'选择商品 ' + row.productId" :checked="selectedKeys.has(rowKey(row))" @change="toggleRow(row)" /></td>
               <td>
                 <div class="product-cell">
                   <div class="thumb">
@@ -509,13 +505,14 @@ onMounted(() => { void load() })
                   </div>
                   <div class="product-copy">
                     <strong :title="row.title">{{ row.title || '未获取商品名称' }}</strong>
+                    <small :title="row.accountName">{{ row.accountName }}</small>
                     <div class="product-id-row">
-                      <span :title="`商品 ID ${row.productId}`">{{ row.accountName }} · 商品 ID {{ row.productId }}</span>
+                      <span :title="`商品 ID ${row.productId}`">商品 ID {{ row.productId }}</span>
                       <button type="button" class="copy-id-button" :aria-label="`复制商品 ID ${row.productId}`" @click.stop="copyId(row.productId, '商品 ID')">复制</button>
                     </div>
                     <small>规格：{{ row.sku || '—' }}　分类：{{ row.categoryLabels.join(' / ') || '—' }}</small>
                     <button v-if="row.materialCount" type="button" class="material-summary" @click="openMaterialRecords(row)">千川已上传 {{ row.materialCount }} · 首发 {{ row.materialFirstCount }} · 搬运 {{ row.materialMovedCount }} · 待判定 {{ row.materialPendingCount }}<template v-if="row.materialOtherCount"> · 其他 {{ row.materialOtherCount }}</template>　查看素材质量</button>
-                    <small v-if="row.failureReason" class="failure-reason">{{ row.failureReason }}</small>
+
                   </div>
                 </div>
               </td>
@@ -529,32 +526,27 @@ onMounted(() => { void load() })
               <td class="date-cell" :title="`更新时间：${displayDate(row.updatedAt)} · 选品时间：${displayDate(row.selectedAt)}`">{{ displayDate(row.updatedAt) }}</td>
               <td>
                 <div class="row-actions">
-                  <button v-if="canAddToCart(row)" class="text-button" :disabled="busy" @click="runCart([row], '单品加车')">加车</button>
-                  <button v-if="row.materialCount" class="text-button" @click="openMaterialRecords(row)">查看素材质量</button>
-                  <button class="text-button" disabled title="当前版本没有经验证的百应上架接口">上架</button>
+                  <button v-if="canAddToCart(row)" class="text-button" :disabled="busy" @click="runCart([row], '单品加车')">加入选品车</button>
+                  <button class="text-button" :disabled="row.status !== 'cart_added'" :title="row.status !== 'cart_added' ? '商品确认加车后才可创建发布计划' : '创建发布计划'" @click="createPublishTask(row)">创建发布计划</button>
                   <button v-if="row.recordSource === 'selection'" class="text-button" @click="openEdit(row)">编辑</button>
-                  <button class="text-button" :disabled="row.status !== 'cart_added'" :title="row.status !== 'cart_added' ? '商品确认加车后才可创建发布计划' : '创建发布计划'" @click="createPublishTask(row)">出单</button>
-                  <button v-if="row.recordSource === 'selection'" class="text-button danger" :disabled="busy" @click="deleteRow(row)">删除</button>
                 </div>
+                <details v-if="row.failureReason || row.recordSource === 'selection'" class="product-row-detail">
+                  <summary>{{ row.failureReason ? '查看原因与操作' : '更多操作' }}</summary>
+                  <p v-if="row.failureReason" class="failure-reason">{{ row.failureReason }}</p>
+                  <button v-if="row.recordSource === 'selection'" class="text-button danger" :disabled="busy" @click="deleteRow(row)">删除商品记录</button>
+                </details>
               </td>
             </tr>
           </tbody>
           <tbody v-else-if="!loading">
-            <tr><td colspan="6" class="empty-state"><div class="empty-icon">▤</div><strong>还没有商品记录</strong><span>完成一次自动选品后，选中的商品会自动显示在这里。</span><button class="btn" @click="emit('navigate', '选品设置')">前往选品设置</button></td></tr>
+            <tr><td colspan="6" class="empty-state"><div class="empty-state-content">
+              <strong>{{ accountFilter || statusFilter || searchText.trim() ? '没有符合筛选条件的商品' : '还没有商品记录' }}</strong>
+              <button v-if="!accountFilter && !statusFilter && !searchText.trim()" class="btn" @click="emit('navigate', '选品设置')">前往选品设置</button>
+            </div></td></tr>
           </tbody>
           <tbody v-else><tr><td colspan="6" class="loading-state">正在读取商品列表…</td></tr></tbody>
         </table>
       </div>
-      <footer class="pagination">
-        <label>每页
-          <select v-model.number="pageSize">
-            <option v-for="size in PAGE_SIZES" :key="size" :value="size">{{ size }} 条</option>
-          </select>
-        </label>
-        <button class="btn" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</button>
-        <span>第 {{ page }} / {{ pageCount }} 页</span>
-        <button class="btn" :disabled="page >= pageCount || loading" @click="goPage(page + 1)">下一页</button>
-      </footer>
     </div>
 
     <div v-if="materialProduct" class="modal-backdrop" @click.self="materialProduct = null">
@@ -590,7 +582,6 @@ onMounted(() => { void load() })
 <style scoped>
 .product-list-view { display:flex; flex-direction:column; gap:14px; min-height:0; height:100%; color:var(--text); }
 .page-header { display:flex; align-items:flex-end; justify-content:space-between; gap:18px; padding:4px 2px 2px; }
-.eyebrow { color:var(--text-muted); font-size:11px; margin-bottom:6px; }
 h1 { margin:0; font-size:22px; letter-spacing:.01em; }
 .page-header p { margin:6px 0 0; color:var(--text-muted); font-size:12px; }
 .header-actions,.toolbar-end { display:flex; align-items:center; gap:8px; flex:0 0 auto; }
@@ -612,9 +603,9 @@ select,input { height:32px; min-width:135px; padding:0 9px; border:1px solid var
 .toolbar-end { margin-left:auto; }
 .table-card { display:flex; flex-direction:column; flex:1; min-height:200px; overflow:hidden; }
 .table-caption { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 14px; border-bottom:1px solid var(--border); }
-.table-caption div { display:flex; align-items:baseline; gap:10px; }
+.table-caption-summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:5px 9px; }
 .table-caption strong { font-size:13px; }
-.table-caption span,.table-caption small { color:var(--text-muted); font-size:11px; }
+.table-caption-summary span { color:var(--text-muted); font-size:11px; }
 .table-scroll { min-height:0; flex:1; overflow:auto; }
 table { width:100%; min-width:1020px; border-collapse:collapse; table-layout:fixed; }
 thead { position:sticky; top:0; z-index:1; background:#f7f9fc; }
@@ -623,12 +614,14 @@ td { padding:7px 8px; border-top:1px solid #edf0f5; font-size:12px; vertical-ali
 .check-col { width:34px; }.action-col { width:186px; }.code-col { width:178px; }
 th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .product-cell { display:flex; align-items:center; min-width:0; gap:8px; }
-.thumb { width:46px; height:46px; flex:0 0 46px; display:grid; place-items:center; overflow:hidden; border:1px solid #e6eaf0; border-radius:7px; color:#98a3b5; background:#f3f5f8; font-size:10px; }
+.thumb { width:40px; height:40px; flex:0 0 40px; display:grid; place-items:center; overflow:hidden; border:1px solid #e6eaf0; border-radius:7px; color:#98a3b5; background:#f3f5f8; font-size:10px; }
 .thumb img { width:100%; height:100%; object-fit:cover; }
 .product-copy { display:flex; flex-direction:column; min-width:0; gap:3px; }
 .product-copy strong { display:-webkit-box; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-height:1.35; }
 .product-copy span,.product-copy small { color:var(--text-muted); font-size:10px; }
-.failure-reason { overflow:hidden; color:#b42318!important; text-overflow:ellipsis; white-space:nowrap; }
+.product-row-detail { margin-top:4px; color:var(--text-muted); font-size:11px; }
+.product-row-detail summary { color:var(--brand); width:fit-content; }
+.failure-reason { margin:5px 0; color:var(--danger); overflow-wrap:anywhere; line-height:1.4; }
 .material-summary { align-self:flex-start; padding:0; border:0; background:transparent; color:#2563eb; font-size:10px; text-align:left; cursor:pointer; }
 .material-summary:hover { text-decoration:underline; }
 .status-pill { display:inline-flex; align-items:center; min-height:24px; padding:0 8px; border-radius:99px; background:var(--brand-soft); color:#2563eb; font-size:10px; white-space:nowrap; }
@@ -639,7 +632,7 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .code-id-row { display:flex; align-items:center; gap:5px; min-width:0; }
 .code-id-row span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .product-id-row { display:flex; align-items:center; gap:6px; min-width:0; }
-.product-id-row span { min-width:0; overflow-wrap:anywhere; }
+.product-id-row span { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
 .copy-id-button { flex:0 0 auto; padding:2px 5px; border:1px solid var(--border); border-radius:5px; background:var(--bg-panel); color:var(--brand); font-size:10px; line-height:1.3; cursor:pointer; white-space:nowrap; }
 .copy-id-button:hover { border-color:var(--brand); background:var(--brand-soft); }
 .date-cell { overflow:hidden; color:var(--text-muted); font-size:11px; text-overflow:ellipsis; white-space:nowrap; }
@@ -647,10 +640,14 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .text-button { padding:3px 0; border:0; color:var(--brand); background:transparent; font-size:11px; cursor:pointer; white-space:nowrap; }
 .text-button:disabled { color:#a5adba; cursor:not-allowed; }.text-button.danger { color:#cf3f3f; }
 .empty-state,.loading-state { height:220px; color:var(--text-muted); text-align:center; }
-.empty-state { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:8px; }
-.empty-state strong { color:var(--text); font-size:14px; }.empty-state span { font-size:11px; margin-bottom:4px; }.empty-icon { color:#9db9f4; font-size:26px; }
+.empty-state-content { display:flex; align-items:center; justify-content:center; flex-direction:column; gap:8px; }
+.empty-state strong { color:var(--text); font-size:14px; }
 .loading-state { padding-top:90px; }
-.pagination { display:flex; align-items:center; justify-content:flex-end; gap:9px; padding:10px 12px; border-top:1px solid var(--border); color:var(--text-muted); font-size:11px; }
+.pagination { display:flex; align-items:center; justify-content:flex-start; flex-wrap:wrap; gap:7px; color:var(--text-muted); font-size:11px; }
+.pagination label { flex-direction:row; align-items:center; }
+.table-scroll input[type="checkbox"] { height:15px; min-height:0; width:15px; min-width:0; margin:0; padding:0; }
+.table-scroll tbody tr:nth-child(even) { background:var(--bg-app); }
+.table-scroll tbody tr:hover { background:var(--surface-muted); }
 .pagination select { min-width:84px; height:29px; }
 .pagination .btn { min-height:29px; }
 .modal-backdrop { position:fixed; inset:0; z-index:30; display:grid; place-items:center; background:rgba(15,23,42,.42); }
@@ -668,7 +665,7 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .quality-pill { flex-shrink:0; padding:3px 8px; border-radius:99px; color:#64748b; background:#f1f5f9; font-size:11px; }.quality-pill.first { color:#168044; background:#e9f8ef; }.quality-pill.moved { color:#b42318; background:#fff0ef; }
 @media (max-width:1100px) { .action-col { width:176px; } }
 @media (max-width:920px) { .page-header { align-items:flex-start; flex-direction:column; }.header-actions { align-self:flex-end; }.toolbar-end { width:100%; justify-content:flex-end; }.action-col { width:160px; }.row-actions { gap:5px; } }
-.product-list-view { color: var(--text); gap: 15px; }
+.product-list-view { min-width: 0; overflow: auto; color: var(--text); gap: 12px; }
 .page-header { padding: 3px 2px 6px; }
 .page-header h1 { font-size: 24px; letter-spacing: -.03em; }
 .card { border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
@@ -677,7 +674,9 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
 select, input { min-height: 32px; border-radius: var(--radius-control); color: var(--text); }
 .toolbar { padding: 12px 14px; }
-.table-caption { padding: 12px 14px; }
+.table-caption { flex-wrap:wrap; padding: 8px 14px; }
+.toolbar { border-bottom:1px solid var(--border); }
+.code-col { width:194px; }
 thead { background: var(--surface-muted); }
 td { border-top-color: var(--border); }
 .modal-backdrop { background: rgb(29 29 31 / 40%); }

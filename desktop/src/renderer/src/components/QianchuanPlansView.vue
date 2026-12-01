@@ -7,6 +7,8 @@ interface Target {
   account_name: string
   account_status: string
   qianchuan_account_id: number | null
+  principal_account_id: number | null
+  target_ready?: boolean
   qc_name: string | null
   qc_id: string | null
 }
@@ -65,6 +67,10 @@ interface PlanSupplement {
   reason: string
 }
 
+const props = defineProps<{
+  settingsDialogOpen: boolean
+  settingsTab: 'plan' | 'upload' | 'limits'
+}>()
 const emit = defineEmits<{ (event: 'open-qianchuan-accounts'): void }>()
 const targets = ref<Target[]>([])
 const accountId = ref(0)
@@ -93,6 +99,7 @@ interface ScheduleSummary {
 const scheduleDialog = ref<{ snapshot: ScheduleSummary; confirmationJson: string; productName: string; accountName: string; qcName: string } | null>(null)
 const scheduleTime = ref('')
 const scheduleError = ref('')
+const candidatesDialogOpen = ref(false)
 const scheduleMinimum = ref('')
 const settings = reactive({
   enabled: false,
@@ -104,10 +111,10 @@ const settings = reactive({
 })
 
 const activeAccounts = computed(() => [...new Map(targets.value
-  .filter(row => row.qianchuan_account_id && row.account_status === 'active')
+  .filter(row => row.qianchuan_account_id && row.account_status === 'active' && row.target_ready === true)
   .map(row => [row.account_id, { id: row.account_id, name: row.account_name }])).values()])
 const linkedTargets = computed(() => targets.value.filter(row =>
-  row.account_id === accountId.value && row.qianchuan_account_id && row.account_status === 'active'))
+  row.account_id === accountId.value && row.qianchuan_account_id && row.account_status === 'active' && row.target_ready === true))
 const selectedBinding = computed(() => linkedTargets.value.find(row => row.qianchuan_account_id === qianchuanAccountId.value))
 const selectedAccountName = computed(() => activeAccounts.value.find(row => row.id === accountId.value)?.name ?? `账号 ${accountId.value}`)
 const selectedQcName = computed(() => selectedBinding.value?.qc_name || selectedBinding.value?.qc_id || `千川账户 ${qianchuanAccountId.value}`)
@@ -427,48 +434,18 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
       <small v-if="refreshedAt" class="refresh-time">更新于 {{ refreshedAt }}</small>
     </div>
 
-    <div v-if="message" class="notice" role="status">{{ message }}</div>
+    <div v-if="message && !props.settingsDialogOpen" class="notice" role="status">{{ message }}</div>
     <div v-if="!linkedTargets.length" class="empty-state">
       <strong>当前抖音账号还没有绑定千川账户</strong>
       <p>请先到账号管理绑定目标千川账户，再回到这里创建计划。</p>
       <button class="btn primary" @click="emit('open-qianchuan-accounts')">去账号管理</button>
     </div>
     <template v-else>
-      <section class="card settings-card">
-        <div class="section-head"><div><h2>计划设置 · {{ selectedQcName }}</h2><p>预算按千川账户设置；ROI 按所选抖音账号下每个商品的佣金率计算。</p></div><button class="btn primary" :disabled="busy || loading || !qianchuanAccountId" @click="saveSettings">{{ settings.enabled ? '保存自动发布设置' : '开启自动发布' }}</button></div>
-        <div class="settings-grid">
-          <label class="toggle-row"><input v-model="settings.enabled" type="checkbox" @change="settingsDirty = true" />
-            <span><strong>自动创建并发布</strong><small>开启后，新发布商品在千川素材就绪时由独立调度器创建并提交计划；无需再逐条点击发布。</small></span>
-          </label>
-          <label>日预算（元）<input v-model.number="settings.dailyBudgetYuan" type="number" min="50" max="10000000" step="1" @input="settingsDirty = true" /></label>
-          <label>素材来源<select v-model="settings.videoSource" @change="settingsDirty = true"><option value="uploaded">计划页上传的视频</option><option value="my_video">我的视频（已发布作品）</option><option value="both">计划页上传视频并选我的视频</option></select></label>
-        </div>
-        <p class="formula">投放方式固定为「控成本投放」。保本 ROI = 100 ÷ 佣金率（%）；例如佣金率 20%，ROI 为 5.00。佣金率缺失或账号不匹配时会阻止创建/发布。</p>
-        <p class="hint">自动发布开关控制后续新商品；逐商品确认的定时独立保存，需要停止时请在计划列表取消定时。</p>
-        <p v-if="settings.enabled && settings.dailyBudgetYuan < 50" class="reason">自动创建并发布已勾选；请先填写至少 50 元日预算，再保存设置。</p>
-        <div class="form-actions"><span v-if="settings.enabled" class="warn">自动发布已开启：后续符合条件的商品可能按此预算启动付费计划。</span><span v-else class="hint">勾选后点击上方“开启自动发布”，保存后才会生效。</span></div>
+      <section class="card candidate-launch-card">
+        <div class="section-head"><div><h2>新建计划</h2><p>只列出本账号已确认抖音发布、素材来源与预算可核对的商品。</p></div><button class="btn primary" type="button" data-workspace-section-trigger="qc-new-plan" data-workspace-section-stage="1" @click="candidatesDialogOpen = true">打开商品列表（{{ candidates.length }}）</button></div>
       </section>
 
-      <section class="card">
-        <div class="section-head"><div><h2>新建计划</h2><p>只列出本账号已确认抖音发布、素材来源与预算可核对的商品。</p></div></div>
-        <div v-if="loading" class="empty-state">正在读取可创建的商品…</div>
-        <div v-else-if="!candidates.length" class="empty-state">暂无已发布且绑定当前千川账户的商品。</div>
-        <div v-else class="candidate-list">
-          <article v-for="candidate in candidates" :key="candidate.publishQueueId" class="candidate">
-            <div class="candidate-select">
-              <span><strong>{{ candidate.productName || `商品 ${candidate.productId}` }}</strong><small>{{ selectedAccountName }} · 千川广告主 {{ candidate.advertiserId }} · 商品 ID {{ candidate.productId }} · {{ candidate.videoSource === 'my_video' ? '计划页核对我的视频' : `${candidate.materialCount} 条可用已上传视频` }}</small><small v-if="candidate.remoteMaterialIds.length && candidate.videoSource !== 'my_video'">素材 ID：{{ candidate.remoteMaterialIds.join('、') }}</small><small v-if="candidate.canCreate">日预算 {{ candidate.dailyBudgetYuan }} 元 · 佣金率 {{ candidate.commissionRate }}% · 保本 ROI {{ Number(candidate.roiTarget).toFixed(2) }}</small><small v-else class="reason">{{ candidate.reason }}</small></span>
-            </div>
-            <div class="row-actions">
-              <button v-if="candidate.canSchedule" class="btn primary" :disabled="busy" @click="openSchedule(candidate.publishQueueId, candidate.qianchuanAccountId)">设定时间并自动创建</button>
-              <span v-if="candidate.scheduleState === 'scheduled'" class="schedule-tag">已设定自动创建时间，请在计划列表查看</span>
-              <button class="btn" :disabled="busy || !candidate.canCreate" @click="createPlan(candidate)">{{ candidate.canCreate ? '生成待发布计划' : '暂不可创建' }}</button>
-            </div>
-          </article>
-        </div>
-        <p class="hint">“生成待发布计划”仅保存手动草稿。“设定时间并自动创建”确认后会提前准备素材，到设定时间且前置条件就绪时自动创建并提交；软件需保持运行，错过时间会在下次启动且条件就绪后续做。</p>
-      </section>
-
-      <section class="card">
+      <section class="card" data-workspace-section="qc-plan-list">
         <div class="section-head"><div><h2>计划列表 · {{ selectedAccountName }}</h2><p>已开启账户自动发布时，自动任务会按队列依次处理；手动任务仍需你确认预算。提交结果不明会暂停同一千川账户的后续自动计划，核实前不会重复发布。</p></div><div class="plan-filters"><label>状态<select v-model="planStatus"><option value="">全部状态</option><option value="ready">待发布</option><option value="submitting">发布中</option><option value="published">已发布</option><option value="blocked">发布前停止</option><option value="needs_review">待核查</option></select></label><button class="btn" :disabled="loading || busy" @click="refreshPlanData(false)">刷新计划</button></div></div>
         <div v-if="!visiblePlans.length" class="empty-state">暂无计划任务。</div>
         <div v-else class="plan-list">
@@ -496,7 +473,32 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <div v-if="planTotal" class="pagination"><span>共 {{ planTotal }} 条 · 第 {{ planPage }} / {{ planPageCount }} 页</span><button class="btn" :disabled="planPage <= 1 || busy" @click="planPage--">上一页</button><button class="btn" :disabled="planPage >= planPageCount || busy" @click="planPage++">下一页</button></div>
       </section>
     </template>
-    <div v-if="scheduleDialog" class="schedule-mask" @click.self="!busy && (scheduleDialog = null)" @keydown.esc="!busy && (scheduleDialog = null)">
+    <div v-if="candidatesDialogOpen" class="candidate-dialog-mask" @click.self="candidatesDialogOpen = false" @keydown.esc.window.stop="candidatesDialogOpen = false">
+      <section class="candidate-dialog" role="dialog" aria-modal="true" aria-labelledby="candidate-dialog-title" tabindex="-1">
+        <header class="candidate-dialog-head">
+          <div><h2 id="candidate-dialog-title">新建计划</h2><p>{{ selectedAccountName }} · {{ selectedQcName }} · {{ candidates.length }} 个商品</p></div>
+          <button class="close-button" type="button" aria-label="关闭新建计划窗口" @click="candidatesDialogOpen = false">×</button>
+        </header>
+        <div class="candidate-dialog-content" data-workspace-section="qc-new-plan">
+          <div v-if="loading" class="empty-state">正在读取可创建的商品…</div>
+          <div v-else-if="!candidates.length" class="empty-state">暂无已发布且绑定当前千川账户的商品。</div>
+          <div v-else class="candidate-list">
+            <article v-for="candidate in candidates" :key="candidate.publishQueueId" class="candidate">
+              <div class="candidate-select">
+                <span><strong>{{ candidate.productName || `商品 ${candidate.productId}` }}</strong><small>{{ selectedAccountName }} · 千川广告主 {{ candidate.advertiserId }} · 商品 ID {{ candidate.productId }} · {{ candidate.videoSource === 'my_video' ? '计划页核对我的视频' : `${candidate.materialCount} 条可用已上传视频` }}</small><small v-if="candidate.remoteMaterialIds.length && candidate.videoSource !== 'my_video'">素材 ID：{{ candidate.remoteMaterialIds.join('、') }}</small><small v-if="candidate.canCreate">日预算 {{ candidate.dailyBudgetYuan }} 元 · 佣金率 {{ candidate.commissionRate }}% · 保本 ROI {{ Number(candidate.roiTarget).toFixed(2) }}</small><small v-else class="reason">{{ candidate.reason }}</small></span>
+              </div>
+              <div class="row-actions">
+                <button v-if="candidate.canSchedule" class="btn primary" :disabled="busy" @click="openSchedule(candidate.publishQueueId, candidate.qianchuanAccountId)">设定时间并自动创建</button>
+                <span v-if="candidate.scheduleState === 'scheduled'" class="schedule-tag">已设定自动创建时间，请在计划列表查看</span>
+                <button class="btn" :disabled="busy || !candidate.canCreate" @click="createPlan(candidate)">{{ candidate.canCreate ? '生成待发布计划' : '暂不可创建' }}</button>
+              </div>
+            </article>
+          </div>
+        </div>
+        <footer class="candidate-dialog-foot"><p class="hint">“生成待发布计划”仅保存手动草稿。“设定时间并自动创建”确认后会提前准备素材，到设定时间且前置条件就绪时自动创建并提交；软件需保持运行，错过时间会在下次启动且条件就绪后续做。</p></footer>
+      </section>
+    </div>
+    <div v-if="scheduleDialog" class="schedule-mask" @click.self="!busy && (scheduleDialog = null)" @keydown.esc.stop="!busy && (scheduleDialog = null)">
       <section class="schedule-dialog" role="dialog" aria-modal="true" aria-labelledby="schedule-title" tabindex="-1">
         <h2 id="schedule-title">确认千川到点自动创建计划</h2>
         <strong>{{ scheduleDialog.productName || scheduleDialog.snapshot.product_id }}</strong>
@@ -513,6 +515,28 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <div class="row-actions"><button class="btn" :disabled="busy" @click="scheduleDialog = null">返回</button><button class="btn primary" :disabled="busy" @click="saveSchedule">{{ busy ? '保存中…' : '确认并保存定时' }}</button></div>
       </section>
     </div>
+    <Teleport to="#qianchuan-settings-content">
+      <section v-if="props.settingsDialogOpen && props.settingsTab === 'plan' && linkedTargets.length" class="card settings-card" data-workspace-section="qc-plan-settings">
+        <div class="settings-scope-toolbar">
+          <label>抖音账号<select v-model.number="accountId" :disabled="busy || loading"><option v-for="account in activeAccounts" :key="account.id" :value="account.id">{{ account.name }}（{{ account.id }}）</option></select></label>
+          <label>千川账户<select v-model.number="qianchuanAccountId" :disabled="busy || loading || !linkedTargets.length"><option v-for="target in linkedTargets" :key="target.qianchuan_account_id ?? 0" :value="target.qianchuan_account_id ?? 0">{{ target.qc_name || target.qc_id || `账户 ${target.qianchuan_account_id}` }}</option></select></label>
+          <span>广告主 ID：{{ selectedBinding?.qc_id || '未填写或未同步' }}</span>
+        </div>
+        <div v-if="message" class="notice" role="status">{{ message }}</div>
+        <div class="section-head"><div><h2>计划设置 · {{ selectedQcName }}</h2><p>预算按千川账户设置；ROI 按所选抖音账号下每个商品的佣金率计算。</p></div><button class="btn primary" :disabled="busy || loading || !qianchuanAccountId" @click="saveSettings">{{ settings.enabled ? '保存自动发布设置' : '开启自动发布' }}</button></div>
+        <div class="settings-grid">
+          <label class="toggle-row"><input v-model="settings.enabled" type="checkbox" @change="settingsDirty = true" />
+            <span><strong>自动创建并发布</strong><small>开启后，新发布商品在千川素材就绪时由独立调度器创建并提交计划；无需再逐条点击发布。</small></span>
+          </label>
+          <label>日预算（元）<input v-model.number="settings.dailyBudgetYuan" type="number" min="50" max="10000000" step="1" @input="settingsDirty = true" /></label>
+          <label>素材来源<select v-model="settings.videoSource" @change="settingsDirty = true"><option value="uploaded">计划页上传的视频</option><option value="my_video">我的视频（已发布作品）</option><option value="both">计划页上传视频并选我的视频</option></select></label>
+        </div>
+        <p class="formula">投放方式固定为「控成本投放」。保本 ROI = 100 ÷ 佣金率（%）；例如佣金率 20%，ROI 为 5.00。佣金率缺失或账号不匹配时会阻止创建/发布。</p>
+        <p class="hint">自动发布开关控制后续新商品；逐商品确认的定时独立保存，需要停止时请在计划列表取消定时。</p>
+        <p v-if="settings.enabled && settings.dailyBudgetYuan < 50" class="reason">自动创建并发布已勾选；请先填写至少 50 元日预算，再保存设置。</p>
+        <div class="form-actions"><span v-if="settings.enabled" class="warn">自动发布已开启：后续符合条件的商品可能按此预算启动付费计划。</span><span v-else class="hint">勾选后点击上方“开启自动发布”，保存后才会生效。</span></div>
+      </section>
+    </Teleport>
   </section>
 </template>
 
@@ -525,6 +549,7 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 .page-head h1{margin:0;font-size:21px}.page-head p,.section-head p,.formula,.hint{margin:4px 0 0;color:var(--text-muted);font-size:12px;line-height:1.55}
 .toolbar,.card{border:1px solid var(--border);border-radius:9px;background:#fff;box-shadow:var(--shadow-card)}
 .toolbar{display:flex;gap:14px;flex-wrap:wrap;padding:12px 14px}.toolbar label,.settings-grid>label{display:flex;flex-direction:column;gap:6px;color:var(--text-muted);font-size:12px;font-weight:600}
+.settings-scope-toolbar{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:11px 12px;border:1px solid var(--border);border-radius:var(--radius-control);background:var(--bg-app)}.settings-scope-toolbar label{display:flex;flex-direction:column;gap:5px;color:var(--text-muted);font-size:12px;font-weight:600}.settings-scope-toolbar span{align-self:flex-end;padding-bottom:8px;color:var(--text-muted);font-size:12px}
 .binding-status{align-self:end;min-height:34px;display:flex;align-items:center;color:var(--text-muted);font-size:12px}.binding-status.ok{color:#16834d}.binding-status.error{color:#b54743}.refresh-time{align-self:end;color:var(--text-muted);font-size:11px}
 .plan-filters,.pagination{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.plan-filters label{display:flex;align-items:center;gap:6px;color:var(--text-muted);font-size:12px}.plan-filters select{min-width:120px;min-height:32px;border:1px solid var(--border);border-radius:6px;padding:4px 8px;background:#fff;color:var(--text);font:inherit}.pagination{justify-content:flex-end;margin-top:12px;color:var(--text-muted);font-size:12px}
 select,input[type=number]{min-height:34px;min-width:210px;border:1px solid var(--border);border-radius:6px;padding:5px 9px;background:#fff;color:var(--text);font:inherit}
@@ -542,4 +567,21 @@ select,input[type=number]{min-height:34px;min-width:210px;border:1px solid var(-
 .candidate.selected { border-color: var(--brand); background: var(--brand-soft); }
 .btn, select, input[type=number], .plan-filters select { min-height: 32px; border-radius: var(--radius-control); }
 .notice, .empty-state { border-radius: var(--radius-control); }
+.candidate-launch-card .section-head { align-items: center; }
+.candidate-dialog-mask { position: fixed; inset: 0; z-index: 1100; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(15 23 42 / 34%); }
+.candidate-dialog { outline: none; }
+.candidate-dialog-mask:focus-within { outline: none; }
+.schedule-mask { z-index: 1200; }
+.candidate-dialog { display: flex; flex-direction: column; width: min(1680px, calc(100vw - 32px)); height: min(92vh, 900px); min-height: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-panel); color: var(--text); box-shadow: var(--shadow-float); }
+.candidate-dialog-head { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 16px; padding: 17px 20px; border-bottom: 1px solid var(--border); }
+.candidate-dialog-head h2 { margin: 0; font-size: 19px; }
+.candidate-dialog-head p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; }
+.candidate-dialog-head .close-button { width: 34px; height: 34px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-app); color: var(--text-muted); font-size: 21px; cursor: pointer; }
+.candidate-dialog-head .close-button:hover { color: var(--brand); border-color: var(--brand); }
+.candidate-dialog-content { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 20px; }
+.candidate-dialog-content .candidate-list { display: flex; flex-direction: column; gap: 8px; }
+.candidate-dialog-content .candidate { flex: 0 0 auto; }
+.candidate-dialog-foot { flex: 0 0 auto; padding: 10px 20px; border-top: 1px solid var(--border); background: var(--bg-app); }
+.candidate-dialog-foot .hint { margin: 0; }
+@media (max-width: 720px) { .candidate-dialog-mask { padding: 8px; } .candidate-dialog { width: calc(100vw - 16px); height: calc(100vh - 16px); border-radius: 12px; } .candidate-dialog-head, .candidate-dialog-content, .candidate-dialog-foot { padding-left: 12px; padding-right: 12px; } .candidate-launch-card .section-head { align-items: flex-start; flex-direction: column; } }
 </style>

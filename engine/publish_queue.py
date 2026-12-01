@@ -8,6 +8,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import sqlite3
 import sys
 from datetime import date, datetime, time, timedelta
@@ -15,14 +16,23 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import parse_qs, unquote, urlparse
 
-from db import DEFAULT_DB_PATH, connect, emit, now_text
+try:
+    from db import DEFAULT_DB_PATH, connect, emit, now_text
+except ImportError:
+    from .db import DEFAULT_DB_PATH, connect, emit, now_text
 
 ACTIVE_STATUSES = ("awaiting_confirmation", "scheduled")
 DEFAULT_QUOTA = {
     "perProductVideos": 10,
-    "perAccountProducts": 5,
     "perAccountVideos": 50,
 }
+PRODUCT_UNAVAILABLE_PREFIX = "CREATOR_PRODUCT_UNAVAILABLE："
+LEGACY_PLATFORM_QUOTA_ERROR = "抖音提示购物车视频额度已满；未点击发布"
+PRODUCT_PUBLISH_LOCK_SQL = "(status <> 'cancelled' OR platform_status NOT IN ('not_uploaded', 'isolated'))"
+PERMANENT_PRODUCT_FAILURE_SQL = (
+    "(platform_status = 'isolated' AND EXISTS (SELECT 1 FROM publish_queue_events e "
+    "WHERE e.task_id = publish_queue.id AND e.outcome = 'product_unavailable'))"
+)
 
 PUBLISH_QUEUE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS publish_queue (
@@ -31,6 +41,7 @@ CREATE TABLE IF NOT EXISTS publish_queue (
     product_id  TEXT NOT NULL,
     product_name TEXT NOT NULL DEFAULT '',
     product_url TEXT NOT NULL DEFAULT '',
+    verified_promotion_url TEXT NOT NULL DEFAULT '',
     video_path  TEXT NOT NULL,
     video_key   TEXT NOT NULL,
     title       TEXT NOT NULL,
@@ -39,6 +50,7 @@ CREATE TABLE IF NOT EXISTS publish_queue (
     mode        TEXT NOT NULL DEFAULT 'manual',
     status      TEXT NOT NULL DEFAULT 'awaiting_confirmation',
     auto_publish INTEGER NOT NULL DEFAULT 0,
+    batch_generated INTEGER NOT NULL DEFAULT 0,
     platform_status TEXT NOT NULL DEFAULT 'not_uploaded',
     platform_error TEXT NOT NULL DEFAULT '',
     screenshot_path TEXT NOT NULL DEFAULT '',
@@ -148,6 +160,7 @@ def ensure_schema(connection: sqlite3.Connection, *, initialize_auto_publish_def
     migrations = {
         "product_name": "TEXT NOT NULL DEFAULT ''",
         "product_url": "TEXT NOT NULL DEFAULT ''",
+        "verified_promotion_url": "TEXT NOT NULL DEFAULT ''",
         "description": "TEXT NOT NULL DEFAULT ''",
         "platform_status": "TEXT NOT NULL DEFAULT 'not_uploaded'",
         "platform_error": "TEXT NOT NULL DEFAULT ''",
@@ -157,6 +170,7 @@ def ensure_schema(connection: sqlite3.Connection, *, initialize_auto_publish_def
         "platform_updated_at": "TEXT",
         "published_at": "TEXT",
         "auto_publish": "INTEGER NOT NULL DEFAULT 0",
+        "batch_generated": "INTEGER NOT NULL DEFAULT 0",
     }
     for name, ddl in migrations.items():
         if name not in columns:
@@ -176,8 +190,16 @@ def ensure_schema(connection: sqlite3.Connection, *, initialize_auto_publish_def
     )
 
 
-def selected_product_options(connection: sqlite3.Connection) -> List[Dict[str, Any]]:
-    """从所有账号的选品检查点读取已确认加车的商品名称。"""
+def selected_product_options(
+    connection: sqlite3.Connection, *, available_only: bool = False,
+) -> List[Dict[str, Any]]:
+    """读取已确认加车的商品；可仅返回能新建发布任务的商品。"""
+    locked_products = {
+        (int(row["account_id"]), str(row["product_id"]))
+        for row in connection.execute(
+            f"SELECT DISTINCT account_id, product_id FROM publish_queue WHERE {PRODUCT_PUBLISH_LOCK_SQL}"
+        )
+    } if available_only else set()
     options: Dict[tuple[int, str], Dict[str, Any]] = {}
     try:
         rows = connection.execute(
@@ -199,7 +221,7 @@ def selected_product_options(connection: sqlite3.Connection) -> List[Dict[str, A
                 continue
             product_id = str(item.get("productId") or "").strip()
             product_name = str(item.get("title") or "").strip()
-            if not product_id or not product_name:
+            if not product_id or not product_name or (account_id, product_id) in locked_products:
                 continue
             product_url = normalize_product_url(
                 product_id,
@@ -229,11 +251,19 @@ def product_publish_locks(
 ) -> Dict[str, Any]:
     """返回该账号已有的未取消商品发布任务，供选品阶段提前跳过。"""
     require_active_account(connection, account_id)
+    fields = (
+        "product_id, product_name, id, status, platform_status, updated_at, schedule_at, platform_error, auto_publish, "
+        f"{PERMANENT_PRODUCT_FAILURE_SQL} AS permanent_failure, "
+        "(platform_status = 'uploaded_waiting_publish' "
+        "AND (SELECT manual_review_enabled FROM publish_settings WHERE setting_id = 1) = 0 "
+        "AND (SELECT outcome FROM publish_queue_events WHERE task_id = publish_queue.id ORDER BY id DESC LIMIT 1) "
+        "= 'local_quota_deferred') AS deferred_submission"
+    )
     if product_ids is None:
         rows = connection.execute(
-            "SELECT product_id, product_name, id, status, platform_status, updated_at "
+            f"SELECT {fields} "
             "FROM publish_queue WHERE account_id = ? "
-            "AND (status <> 'cancelled' OR platform_status NOT IN ('not_uploaded', 'isolated')) "
+            f"AND {PRODUCT_PUBLISH_LOCK_SQL} "
             "ORDER BY updated_at DESC, id DESC",
             (account_id,),
         ).fetchall()
@@ -246,10 +276,10 @@ def product_publish_locks(
             chunk = candidate_ids[offset:offset + 500]
             placeholders = ",".join("?" for _ in chunk)
             matched_rows.extend(connection.execute(
-                "SELECT product_id, product_name, id, status, platform_status, updated_at "
+                f"SELECT {fields} "
                 "FROM publish_queue WHERE account_id = ? "
                 f"AND product_id IN ({placeholders}) "
-                "AND (status <> 'cancelled' OR platform_status NOT IN ('not_uploaded', 'isolated')) "
+                f"AND {PRODUCT_PUBLISH_LOCK_SQL} "
                 "ORDER BY updated_at DESC, id DESC",
                 [account_id, *chunk],
             ).fetchall())
@@ -265,11 +295,23 @@ def product_publish_locks(
             "taskIds": [],
             "queueStatuses": [],
             "platformStatuses": [],
+            "scheduleTimes": [],
+            "permanentFailures": [],
+            "legacyPlatformQuota": [],
+            "autoPublish": [],
+            "deferredSubmissions": [],
             "updatedAt": str(row["updated_at"] or ""),
         })
         lock["taskIds"].append(int(row["id"]))
         lock["queueStatuses"].append(str(row["status"] or ""))
         lock["platformStatuses"].append(str(row["platform_status"] or ""))
+        lock["scheduleTimes"].append(str(row["schedule_at"] or ""))
+        lock["permanentFailures"].append(bool(row["permanent_failure"]))
+        lock["legacyPlatformQuota"].append(
+            row["platform_status"] == "needs_review" and LEGACY_PLATFORM_QUOTA_ERROR in str(row["platform_error"] or "")
+        )
+        lock["autoPublish"].append(bool(row["auto_publish"]))
+        lock["deferredSubmissions"].append(bool(row["deferred_submission"]))
     return {"ok": True, "accountId": account_id, "locks": list(locks.values())}
 
 
@@ -283,7 +325,7 @@ def ensure_product_not_locked(
     sql = (
         "SELECT id, status, platform_status FROM publish_queue "
         "WHERE account_id = ? AND product_id = ? "
-        "AND (status <> 'cancelled' OR platform_status NOT IN ('not_uploaded', 'isolated'))"
+        f"AND {PRODUCT_PUBLISH_LOCK_SQL}"
     )
     parameters: List[Any] = [account_id, product_id]
     if exclude_task_id is not None:
@@ -341,6 +383,35 @@ def normalize_product_url(product_id: str, value: str = "") -> str:
     return f"https://haohuo.jinritemai.com/views/product/item2?id={product_id}"
 
 
+def task_verified_promotion_url(
+    db_path: Path, task_id: int, account_id: int, product_id: str, video_path: Path, *, captured_url: str = "",
+) -> str:
+    """只在已锁定的原投稿任务中保存或读取实际复制的带货链接。"""
+    if not db_path.is_file():
+        raise ValueError("带货链接检查点数据库不存在")
+    with connect(db_path) as connection:
+        if captured_url:
+            connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(
+            "SELECT video_path, verified_promotion_url FROM publish_queue "
+            "WHERE id = ? AND account_id = ? AND product_id = ? "
+            "AND status = 'scheduled' AND platform_status IN ('uploading', 'submitting')",
+            (task_id, account_id, product_id),
+        ).fetchone()
+        if not row or not row["video_path"] or Path(row["video_path"]).resolve() != video_path:
+            raise ValueError("原发布任务的账号、商品、状态或视频已变化")
+        url = captured_url or str(row["verified_promotion_url"] or "")
+        if url and normalize_product_url(product_id, url) != url:
+            raise ValueError("已取得的带货链接无法核对目标商品")
+        if captured_url:
+            connection.execute(
+                "UPDATE publish_queue SET verified_promotion_url = ?, updated_at = ? WHERE id = ?",
+                (url, now_text(), task_id),
+            )
+            record_publish_event(connection, task_id, "抖音商品链接", "promotion_url_verified")
+        return url
+
+
 def normalize_video_path(value: str) -> tuple[str, str]:
     path = Path(value).expanduser().resolve(strict=True)
     if not path.is_file():
@@ -372,7 +443,7 @@ def require_active_account(connection: sqlite3.Connection, account_id: int) -> s
 
 
 def load_quota(connection: sqlite3.Connection, account_id: int) -> Dict[str, int]:
-    """加载通用默认配额，并应用当前百应账号的每日商品/视频上限覆盖。"""
+    """加载抖音发布额度，并应用账号每日发布条数覆盖。"""
     defaults = dict(DEFAULT_QUOTA)
     try:
         row = connection.execute(
@@ -382,7 +453,7 @@ def load_quota(connection: sqlite3.Connection, account_id: int) -> Dict[str, int
             settings = json.loads(row["settings_json"])
             quota = settings.get("quota", {}) if isinstance(settings, dict) else {}
             if isinstance(quota, dict):
-                defaults.update(quota)
+                defaults.update({key: quota[key] for key in DEFAULT_QUOTA if key in quota})
     except (sqlite3.Error, TypeError, json.JSONDecodeError):
         pass
     try:
@@ -394,8 +465,7 @@ def load_quota(connection: sqlite3.Connection, account_id: int) -> Dict[str, int
             account_settings = json.loads(row["settings_json"])
             override = account_settings.get("dailyQuotaOverride", {}) if isinstance(account_settings, dict) else {}
             if isinstance(override, dict) and override.get("enabled") is True:
-                for key in ("perAccountProducts", "perAccountVideos"):
-                    defaults[key] = override.get(key, defaults[key])
+                defaults["perAccountVideos"] = override.get("perAccountVideos", defaults["perAccountVideos"])
     except (sqlite3.Error, TypeError, json.JSONDecodeError):
         pass
     result: Dict[str, int] = {}
@@ -412,7 +482,8 @@ def active_rows_for_day(connection: sqlite3.Connection, day: date) -> List[sqlit
     placeholders = ",".join("?" for _ in ACTIVE_STATUSES)
     return connection.execute(
         f"SELECT id, account_id, product_id FROM publish_queue "
-        f"WHERE substr(schedule_at, 1, 10) = ? AND status IN ({placeholders})",
+        f"WHERE COALESCE(NULLIF(substr(published_at, 1, 10), ''), substr(schedule_at, 1, 10)) = ? "
+        f"AND status IN ({placeholders}) AND NOT {PERMANENT_PRODUCT_FAILURE_SQL}",
         (day.isoformat(), *ACTIVE_STATUSES),
     ).fetchall()
 
@@ -435,9 +506,98 @@ def slot_usage(
 def fits_daily_quota(usage: Dict[str, int], quota: Dict[str, int]) -> bool:
     return (
         usage["productVideos"] + 1 <= quota["perProductVideos"]
-        and usage["accountProducts"] + (1 if not usage["accountHasProduct"] else 0) <= quota["perAccountProducts"]
         and usage["accountVideos"] + 1 <= quota["perAccountVideos"]
     )
+
+
+def next_publish_slot(
+    connection: sqlite3.Connection, account_id: int, product_id: str, planned: datetime,
+    *, exclude_task_id: Optional[int] = None,
+) -> tuple[datetime, Dict[str, int], Dict[str, int]]:
+    quota = load_quota(connection, account_id)
+    for offset in range(366):
+        chosen = planned + timedelta(days=offset)
+        usage = slot_usage(active_rows_for_day(connection, chosen.date()), account_id, product_id, exclude_task_id)
+        if fits_daily_quota(usage, quota):
+            return chosen, quota, usage
+    raise ValueError("未来 365 天内都没有可用发布配额，请调整发布计划或额度")
+
+
+def account_platform_publish_retry_at(
+    connection: sqlite3.Connection, account_id: int, now: datetime,
+) -> Optional[datetime]:
+    row = connection.execute(
+        "SELECT substr(e.created_at, 1, 10) FROM publish_queue_events e JOIN publish_queue q ON q.id = e.task_id "
+        "WHERE q.account_id = ? AND e.created_at >= ? "
+        "AND (e.outcome = 'platform_quota' OR "
+        "(e.stage = '抖音上传' AND e.outcome = 'needs_review' AND instr(e.reason, ?) > 0)) "
+        "ORDER BY e.created_at DESC LIMIT 1",
+        (account_id, (now.date() - timedelta(days=1)).isoformat(), LEGACY_PLATFORM_QUOTA_ERROR),
+    ).fetchone()
+    if not row:
+        return None
+    next_day = date.fromisoformat(row[0]) + timedelta(days=1)
+    retry_at = datetime.combine(next_day, time(0, 5))
+    return retry_at if retry_at > now else None
+
+
+def prioritize_batch_publication(connection: sqlite3.Connection, batch_id: str, account_id: int) -> Dict[str, Any]:
+    """手动启动时，按实际发布额度提前已有的自动顺延任务。"""
+    require_active_account(connection, account_id)
+    if not get_auto_publish_enabled(connection):
+        return {"ok": True, "prioritized": 0}
+    account = connection.execute(
+        "SELECT a.completed_json, b.payload_json FROM selection_run_accounts a "
+        "JOIN selection_run_batches b ON b.batch_id = a.batch_id "
+        "WHERE a.batch_id = ? AND a.account_id = ? AND b.state IN ('in_progress', 'needs_retry')",
+        (batch_id, account_id),
+    ).fetchone()
+    if not account:
+        raise ValueError("当前批次或账号已变化，无法优先续发")
+    payload = json.loads(account["payload_json"] or "{}")
+    pause = payload.get("manualPause") if isinstance(payload, dict) else None
+    if isinstance(pause, dict) and pause.get("active") is True:
+        return {"ok": True, "prioritized": 0}
+    now = datetime.now().replace(second=0, microsecond=0)
+    schedule_at = now.isoformat(timespec="minutes")
+    if account_platform_publish_retry_at(connection, account_id, now):
+        return {"ok": True, "prioritized": 0}
+    queue_start_id = int(connection.execute(
+        "SELECT auto_publish_queue_start_id FROM publish_settings WHERE setting_id = 1"
+    ).fetchone()[0])
+    quota = load_quota(connection, account_id)
+    prioritized = 0
+    items = json.loads(account["completed_json"] or "[]")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict) or item.get("cartAdded") is not True or item.get("skipped") is True:
+            continue
+        task_id = item.get("publishQueueTaskId")
+        if type(task_id) is not int or task_id <= queue_start_id or task_id in {38, 39, 42}:
+            continue
+        product_id = str(item.get("productId") or "")
+        task = connection.execute(
+            "SELECT schedule_at, batch_generated FROM publish_queue WHERE id = ? AND account_id = ? AND product_id = ? "
+            "AND mode = 'scheduled' AND auto_publish = 1 AND status = 'scheduled' AND platform_status = 'not_uploaded' "
+            "AND schedule_at > ?",
+            (task_id, account_id, product_id, schedule_at),
+        ).fetchone()
+        if not task:
+            continue
+        legacy_rollover = bool(re.search(rf"队列 #{task_id}，配额顺延 \d+ 天", str(item.get("status") or "")))
+        if not task["batch_generated"] and not legacy_rollover:
+            continue
+        usage = slot_usage(active_rows_for_day(connection, now.date()), account_id, product_id, exclude_task_id=task_id)
+        if not fits_daily_quota(usage, quota):
+            continue
+        updated = connection.execute(
+            "UPDATE publish_queue SET schedule_at = ?, updated_at = ?, batch_generated = 1 "
+            "WHERE id = ? AND schedule_at = ? AND platform_status = 'not_uploaded' AND status = 'scheduled'",
+            (schedule_at, now_text(), task_id, task["schedule_at"]),
+        )
+        if updated.rowcount == 1:
+            record_publish_event(connection, task_id, "抖音排期", "batch_priority", f"手动选品优先续发 {schedule_at}")
+            prioritized += 1
+    return {"ok": True, "prioritized": prioritized}
 
 
 def record_publish_event(
@@ -481,7 +641,9 @@ def clear_failure_log(connection: sqlite3.Connection, task_id: int) -> Dict[str,
     return {"ok": True, "id": task_id, "clearedAt": timestamp}
 
 
-def queue_list(connection: sqlite3.Connection, limit: int = 300) -> Dict[str, Any]:
+def queue_list(
+    connection: sqlite3.Connection, limit: int = 300, *, available_products_only: bool = False,
+) -> Dict[str, Any]:
     rows = connection.execute(
         "SELECT q.id, q.account_id, a.name AS account_name, q.product_id, q.product_name, q.product_url, "
         "q.video_path, q.title, q.description, q.schedule_at, q.mode, q.status, "
@@ -498,7 +660,7 @@ def queue_list(connection: sqlite3.Connection, limit: int = 300) -> Dict[str, An
         "rows": [dict(row) for row in rows],
         "count": len(rows),
         "accounts": list_accounts(connection),
-        "products": selected_product_options(connection),
+        "products": selected_product_options(connection, available_only=available_products_only),
     }
 
 
@@ -538,6 +700,8 @@ def add_task(
     planned_at: str,
     mode: str,
     auto_publish: bool = False,
+    *,
+    batch_generated: bool = False,
 ) -> Dict[str, Any]:
     account = require_active_account(connection, account_id)
     normalized_product = product_id.strip()
@@ -581,30 +745,18 @@ def add_task(
             raise ValueError(f"该视频已在此账号队列中（任务 #{duplicate['id']}，状态：{duplicate['status']}）")
         ensure_product_not_locked(connection, account_id, normalized_product)
 
-        quota = load_quota(connection, account_id)
-        rolled_days = 0
-        chosen = planned
-        usage: Dict[str, int] = {}
-        for offset in range(366):
-            usage = slot_usage(
-                active_rows_for_day(connection, chosen.date()), account_id, normalized_product,
-            )
-            if fits_daily_quota(usage, quota):
-                rolled_days = offset
-                break
-            chosen = datetime.combine(chosen.date() + timedelta(days=1), time(chosen.hour, chosen.minute))
-        else:
-            raise ValueError("未来 365 天内都没有可用发布配额，请减少队列任务或调整配额")
+        chosen, quota, usage = next_publish_slot(connection, account_id, normalized_product, planned)
+        rolled_days = (chosen.date() - planned.date()).days
 
         status = "awaiting_confirmation" if mode == "manual" else "scheduled"
         timestamp = now_text()
         cursor = connection.execute(
-            "INSERT INTO publish_queue(account_id, product_id, product_name, product_url, video_path, video_key, title, description, schedule_at, mode, status, auto_publish, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO publish_queue(account_id, product_id, product_name, product_url, video_path, video_key, title, description, schedule_at, mode, status, auto_publish, batch_generated, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 account_id, normalized_product, selected_product["product_name"], selected_product["product_url"], path,
                 file_key, clean_title, clean_description, chosen.isoformat(timespec="minutes"),
-                mode, status, int(auto_publish), timestamp, timestamp,
+                mode, status, int(auto_publish), int(batch_generated), timestamp, timestamp,
             ),
         )
         result = {
@@ -684,6 +836,7 @@ def add_generated_task(
             planned_at.isoformat(timespec="minutes"),
             "scheduled",
             auto_publish=auto_publish,
+            batch_generated=True,
         )
     except ValueError:
         # 并发触发时，另一调用可能已先完成插入；只将同商品同视频视为幂等成功。
@@ -780,8 +933,14 @@ def set_publish_scheduler_settings(
     return auto_publish_settings(connection)
 
 
-def next_auto_publish_task(connection: sqlite3.Connection, task_id: Optional[int] = None) -> Dict[str, Any]:
+def next_auto_publish_task(
+    connection: sqlite3.Connection, task_id: Optional[int] = None, *, session_started_at: Optional[datetime] = None,
+) -> Dict[str, Any]:
     """只取尚未上传的到期任务；上传中或待核查任务留在队列中隔离，不阻塞后续任务。"""
+    if session_started_at is not None and session_started_at.tzinfo is not None:
+        raise ValueError("本次启动时间须使用本机本地时间")
+    session_filter = " AND q.schedule_at > ?" if session_started_at is not None else ""
+    session_parameters = [session_started_at.isoformat(timespec="seconds")] if session_started_at is not None else []
     if not get_auto_publish_enabled(connection):
         return {"ok": True, "task": None, "autoPublishEnabled": False}
     due_at = datetime.now().isoformat(timespec="minutes")
@@ -795,15 +954,15 @@ def next_auto_publish_task(connection: sqlite3.Connection, task_id: Optional[int
     queue_start_id = int(activated_at_row[1] or 0)
     catchup_max_late_hours = int(activated_at_row[2] or 0)
     skipped_stale: List[Dict[str, Any]] = []
-    if catchup_max_late_hours > 0:
+    if catchup_max_late_hours > 0 and task_id is None:
         cutoff = (datetime.now() - timedelta(hours=catchup_max_late_hours)).isoformat(timespec="minutes")
         stale_rows = connection.execute(
             "SELECT q.id, q.account_id, q.product_name, q.schedule_at "
             "FROM publish_queue q JOIN accounts a ON a.id = q.account_id "
             "WHERE q.auto_publish = 1 AND q.status = 'scheduled' AND a.status = 'active' "
-            "AND q.platform_status = 'not_uploaded' AND q.schedule_at < ? AND q.id > ? "
-            "ORDER BY q.schedule_at, q.id",
-            (cutoff, queue_start_id),
+            "AND q.platform_status = 'not_uploaded' AND q.batch_generated = 0 AND q.schedule_at < ? AND q.id > ?"
+            + session_filter + " ORDER BY q.schedule_at, q.id",
+            (cutoff, queue_start_id, *session_parameters),
         ).fetchall()
         if stale_rows:
             timestamp = now_text()
@@ -827,23 +986,48 @@ def next_auto_publish_task(connection: sqlite3.Connection, task_id: Optional[int
                     "reason": reason,
                 })
     task_filter = " AND q.id = ?" if task_id is not None else ""
-    parameters: List[Any] = [due_at, queue_start_id]
+    parameters: List[Any] = [due_at, queue_start_id, *session_parameters]
     if task_id is not None:
         parameters.append(task_id)
     row = connection.execute(
         "SELECT q.id, q.account_id, q.product_id, q.product_name, q.product_url, "
-        "q.video_path, q.description, q.schedule_at "
+        "q.video_path, q.description, q.schedule_at, q.platform_status "
         "FROM publish_queue q JOIN accounts a ON a.id = q.account_id "
         "WHERE q.auto_publish = 1 AND q.status = 'scheduled' "
         "AND a.status = 'active' "
-        "AND q.platform_status = 'not_uploaded' AND q.schedule_at <= ? "
-        "AND q.id > ?" + task_filter + " "
+        "AND (q.platform_status = 'not_uploaded' OR (q.platform_status = 'uploaded_waiting_publish' "
+        "AND (SELECT manual_review_enabled FROM publish_settings WHERE setting_id = 1) = 0 "
+        "AND (SELECT outcome FROM publish_queue_events WHERE task_id = q.id ORDER BY id DESC LIMIT 1) = 'local_quota_deferred')) "
+        "AND q.schedule_at <= ? "
+        "AND q.id > ?" + session_filter + task_filter + " "
         "ORDER BY q.schedule_at, q.id LIMIT 1",
         parameters,
     ).fetchone()
+    deferred = None
+    task = dict(row) if row else None
+    if task:
+        now = datetime.now().replace(second=0, microsecond=0)
+        retry_at = account_platform_publish_retry_at(connection, task["account_id"], now)
+        planned = max(now, datetime.fromisoformat(task["schedule_at"]), retry_at or now)
+        chosen, _, _ = next_publish_slot(
+            connection, task["account_id"], task["product_id"], planned, exclude_task_id=task["id"],
+        )
+        if chosen.date().isoformat() != task["schedule_at"][:10] or chosen.isoformat(timespec="minutes") > due_at:
+            schedule_at = chosen.isoformat(timespec="minutes")
+            cursor = connection.execute(
+                "UPDATE publish_queue SET schedule_at = ?, updated_at = ? WHERE id = ? AND platform_status = ? "
+                "AND status = 'scheduled' AND schedule_at = ?",
+                (schedule_at, now_text(), task["id"], task["platform_status"], task["schedule_at"]),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("发布队列状态已变化，请刷新后重试")
+            task["schedule_at"] = schedule_at
+            if schedule_at > due_at:
+                deferred, task = task, None
     return {
         "ok": True,
-        "task": dict(row) if row else None,
+        "task": task,
+        "deferred": deferred,
         "autoPublishEnabled": True,
         "staleTasksSkipped": skipped_stale,
     }
@@ -1124,7 +1308,63 @@ def finish_upload(
     return result
 
 
-def start_publish(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
+def finish_pre_submit_block(
+    connection: sqlite3.Connection, task_id: int, expected: str, result: str, reason: str, screenshot_path: str,
+) -> Dict[str, Any]:
+    """处理有平台拒绝证据且未进入最终提交的同一任务。"""
+    row = connection.execute(
+        "SELECT account_id, product_id, status, auto_publish, platform_status, platform_updated_at, platform_error "
+        "FROM publish_queue WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if not row or row["status"] != "scheduled" or row["platform_status"] != expected:
+        raise ValueError("任务已变化，无法保存提交前阻断")
+    if result == "product_unavailable" and expected != "needs_review":
+        platform_status = "isolated"
+        message = PRODUCT_UNAVAILABLE_PREFIX + reason
+        scheduled_at = None
+    elif result == "platform_quota" and row["auto_publish"]:
+        if expected == "needs_review":
+            last_event = connection.execute(
+                "SELECT stage, outcome, reason FROM publish_queue_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if (not last_event or last_event["stage"] != "抖音上传" or last_event["outcome"] != "needs_review"
+                    or LEGACY_PLATFORM_QUOTA_ERROR not in last_event["reason"]
+                    or LEGACY_PLATFORM_QUOTA_ERROR not in row["platform_error"]):
+                raise ValueError("旧任务缺少明确的提交前额度证据，保留待核对")
+            reason = str(row["platform_error"])
+            blocked_day = date.fromisoformat(str(row["platform_updated_at"] or "")[:10])
+        else:
+            blocked_day = date.today()
+        planned = max(datetime.now().replace(second=0, microsecond=0),
+                      datetime.combine(blocked_day + timedelta(days=1), time(0, 5)))
+        next_slot, _, _ = next_publish_slot(
+            connection, int(row["account_id"]), str(row["product_id"]), planned, exclude_task_id=task_id,
+        )
+        platform_status = "not_uploaded"
+        scheduled_at = next_slot.isoformat(timespec="minutes")
+        message = reason
+    else:
+        raise ValueError("提交前阻断类型或发布模式不匹配")
+    timestamp = now_text()
+    cursor = connection.execute(
+        "UPDATE publish_queue SET platform_status = ?, platform_error = ?, "
+        "isolated_from_status = ?, schedule_at = COALESCE(?, schedule_at), "
+        "batch_generated = CASE WHEN ? = 'needs_review' THEN 1 ELSE batch_generated END, "
+        "screenshot_path = COALESCE(NULLIF(?, ''), screenshot_path), platform_updated_at = ?, updated_at = ? "
+        "WHERE id = ? AND status = 'scheduled' AND platform_status = ?",
+        (platform_status, message[:1000], expected if platform_status == "isolated" else "",
+         scheduled_at, expected, screenshot_path, timestamp, timestamp, task_id, expected),
+    )
+    if cursor.rowcount != 1:
+        raise ValueError("任务已变化，提交前阻断未保存")
+    outcome = "legacy_platform_quota" if expected == "needs_review" else result
+    record_publish_event(connection, task_id, "抖音投稿准备", outcome, message, screenshot_path)
+    return {"ok": True, "id": task_id, "platformStatus": platform_status, "scheduleAt": scheduled_at}
+
+
+def start_publish(connection: sqlite3.Connection, task_id: int, *, defer: bool = False) -> Dict[str, Any]:
     """原子锁定已上传的投稿，避免重复点击造成重复提交。"""
     # ``main`` 先调用 ensure_schema；该函数可能已经留下迁移写事务。
     # 有外层事务时用保存点，避免 ``BEGIN IMMEDIATE`` 触发嵌套事务错误。
@@ -1152,13 +1392,33 @@ def start_publish(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
         saved_product_url = str(row["product_url"] or "").strip()
         if not saved_product_url or normalize_product_url(str(row["product_id"]), saved_product_url) != saved_product_url:
             raise ValueError("发布任务中的商品链接与商品 ID 不匹配")
+        now = datetime.now().replace(second=0, microsecond=0)
+        planned = max(now, datetime.fromisoformat(str(row["schedule_at"]))) if defer else now
+        chosen, _, _ = next_publish_slot(
+            connection, int(row["account_id"]), str(row["product_id"]), planned, exclude_task_id=task_id,
+        )
+        schedule_at = chosen.isoformat(timespec="minutes")
         timestamp = now_text()
+        if chosen > now:
+            if not defer or not row["auto_publish"]:
+                raise ValueError(f"当前无可用发布额度或尚未到排期，最早可在 {schedule_at} 发布")
+            connection.execute(
+                "UPDATE publish_queue SET schedule_at = ?, updated_at = ? WHERE id = ?",
+                (schedule_at, timestamp, task_id),
+            )
+            record_publish_event(connection, task_id, "抖音发布", "local_quota_deferred", f"原投稿排期 {schedule_at}")
+            if outer_transaction:
+                connection.execute("RELEASE SAVEPOINT publish_queue_submit")
+            else:
+                connection.commit()
+            return {"ok": True, "id": task_id, "accountId": int(row["account_id"]), "deferred": True,
+                    "scheduleAt": schedule_at, "platformStatus": "uploaded_waiting_publish"}
         cursor = connection.execute(
-            "UPDATE publish_queue SET platform_status = 'submitting', platform_error = '', "
+            "UPDATE publish_queue SET platform_status = 'submitting', platform_error = '', schedule_at = ?, "
             "execution_started_at = COALESCE(execution_started_at, ?), "
             "platform_updated_at = ?, updated_at = ? "
             "WHERE id = ? AND status = 'scheduled' AND platform_status = 'uploaded_waiting_publish'",
-            (timestamp, timestamp, timestamp, task_id),
+            (schedule_at, timestamp, timestamp, timestamp, task_id),
         )
         if cursor.rowcount != 1:
             raise ValueError("任务状态已变化，请刷新队列后重试")
@@ -1372,6 +1632,10 @@ def _manual_retry_row(connection: sqlite3.Connection, task_id: int) -> sqlite3.R
         raise ValueError("只有已确认排期且未取消的任务可以手动重发")
     if row["platform_status"] in {"published", "submitted_review"}:
         raise ValueError("该作品已发布或已提交审核，禁止重复发布")
+    if row["platform_status"] == "isolated" and connection.execute(
+        "SELECT 1 FROM publish_queue_events WHERE task_id = ? AND outcome = 'product_unavailable' LIMIT 1", (task_id,),
+    ).fetchone():
+        raise ValueError("抖音已明确确认该商品无法发布，原任务保留失败记录")
     if row["platform_status"] not in {
         "needs_review", "uploading", "isolated", "submission_uncertain",
         "submitting", "uploaded_waiting_publish",
@@ -1475,16 +1739,26 @@ def start_manual_retry(
         else:
             route = "upload_new" if confirmed_no_draft else "resume_upload"
             new_status = "uploading"
+        schedule_at = str(row["schedule_at"])
+        if task["autoPublish"] and not auto_publish_settings(connection)["manualReviewEnabled"]:
+            now = datetime.now().replace(second=0, microsecond=0)
+            chosen, _, _ = next_publish_slot(
+                connection, task["accountId"], task["productId"],
+                now, exclude_task_id=task_id,
+            )
+            if chosen > now:
+                raise ValueError(f"当前无可用发布额度或尚未到排期，最早可在 {chosen.isoformat(timespec='minutes')} 发布")
+            schedule_at = chosen.isoformat(timespec="minutes")
         timestamp = now_text()
         cursor = connection.execute(
             "UPDATE publish_queue SET product_name = ?, product_url = ?, description = ?, "
-            "platform_status = ?, platform_error = '', isolated_from_status = '', "
+            "platform_status = ?, platform_error = '', isolated_from_status = '', schedule_at = ?, "
             "execution_started_at = COALESCE(execution_started_at, ?), "
             "platform_updated_at = ?, updated_at = ? "
             "WHERE id = ? AND status = 'scheduled' AND platform_status = ?",
             (
                 task["productName"], task["productUrl"], task["description"],
-                new_status, timestamp, timestamp, timestamp, task_id, previous,
+                new_status, schedule_at, timestamp, timestamp, timestamp, task_id, previous,
             ),
         )
         if cursor.rowcount != 1:
@@ -1614,6 +1888,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="读取队列和可选账号")
     listing.add_argument("--limit", type=int, default=300, help="最多返回的队列行数（上限 1000）")
+    listing.add_argument("--available-products-only", action="store_true", help="仅返回尚未被发布队列占用的商品")
     product_locks = commands.add_parser("product-locks", help="读取该账号已排队或已发布商品的防重锁定状态")
     product_locks.add_argument("--account-id", type=int, required=True)
     product_locks.add_argument("--product-ids-json", help="仅读取指定商品 ID 的锁定状态")
@@ -1648,6 +1923,7 @@ def build_parser() -> argparse.ArgumentParser:
     upload_finish.add_argument("--screenshot-path", default="")
     publish_start = commands.add_parser("submit-start", help="锁定已上传投稿并开始最终发布提交")
     publish_start.add_argument("--id", type=int, required=True)
+    publish_start.add_argument("--defer", action="store_true")
     publish_finish = commands.add_parser("submit-finish", help="保存抖音最终发布提交结果")
     publish_finish.add_argument("--id", type=int, required=True)
     publish_finish.add_argument("--status", choices=("uploaded_waiting_publish", "submitted_review", "submission_uncertain", "published"), required=True)
@@ -1687,6 +1963,7 @@ def build_parser() -> argparse.ArgumentParser:
     auto_settings.add_argument("--manual-review-enabled", choices=("true", "false"))
     auto_next = commands.add_parser("auto-next", help="读取一条到期且可自动发布的任务")
     auto_next.add_argument("--id", type=int, help="立即执行指定的新队列任务")
+    auto_next.add_argument("--session-started-at", type=datetime.fromisoformat, help="后台调度仅处理本机启动时间之后到点的任务")
     publish_now = commands.add_parser("publish-now", help="校验并立即启动一条全自动发布计划")
     publish_now.add_argument("--id", type=int, required=True)
     auto_hold = commands.add_parser("auto-hold", help="将自动发布预检失败的任务停在待核查")
@@ -1696,6 +1973,15 @@ def build_parser() -> argparse.ArgumentParser:
     upload_isolate.add_argument("--id", type=int, required=True)
     upload_isolate.add_argument("--error", required=True)
     upload_isolate.add_argument("--screenshot-path", default="")
+    pre_submit_block = commands.add_parser("pre-submit-block", help="保存抖音明确的提交前阻断")
+    pre_submit_block.add_argument("--id", type=int, required=True)
+    pre_submit_block.add_argument("--from-status", choices=("uploading", "submitting", "needs_review"), required=True)
+    pre_submit_block.add_argument("--result", choices=("platform_quota", "product_unavailable"), required=True)
+    pre_submit_block.add_argument("--error", required=True)
+    pre_submit_block.add_argument("--screenshot-path", default="")
+    prioritize_batch = commands.add_parser("prioritize-batch-publication")
+    prioritize_batch.add_argument("--batch-id", required=True)
+    prioritize_batch.add_argument("--account-id", type=int, required=True)
     return parser
 
 
@@ -1706,7 +1992,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             initialize_auto_default = args.command == "auto-settings" and args.action == "initialize-default"
             ensure_schema(connection, initialize_auto_publish_default=initialize_auto_default)
             if args.command == "list":
-                result = queue_list(connection, args.limit)
+                result = queue_list(connection, args.limit, available_products_only=args.available_products_only)
             elif args.command == "product-locks":
                 product_ids = None
                 if args.product_ids_json is not None:
@@ -1743,7 +2029,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "upload-finish":
                 result = finish_upload(connection, args.id, args.status, args.error, args.product_url, args.screenshot_path)
             elif args.command == "submit-start":
-                result = start_publish(connection, args.id)
+                result = start_publish(connection, args.id, defer=args.defer)
             elif args.command == "submit-finish":
                 result = finish_publish(connection, args.id, args.status, args.error, args.screenshot_path)
             elif args.command == "submit-isolate":
@@ -1788,11 +2074,17 @@ def main(argv: Optional[List[str]] = None) -> int:
                         manual_review_enabled=None if args.manual_review_enabled is None else args.manual_review_enabled == "true",
                     )
             elif args.command == "auto-next":
-                result = next_auto_publish_task(connection, args.id)
+                result = next_auto_publish_task(connection, args.id, session_started_at=args.session_started_at)
             elif args.command == "publish-now":
                 result = start_immediate_auto_publish_task(connection, args.id)
             elif args.command == "auto-hold":
                 result = hold_auto_publish_task(connection, args.id, args.error)
+            elif args.command == "pre-submit-block":
+                result = finish_pre_submit_block(
+                    connection, args.id, args.from_status, args.result, args.error, args.screenshot_path,
+                )
+            elif args.command == "prioritize-batch-publication":
+                result = prioritize_batch_publication(connection, args.batch_id, args.account_id)
             else:
                 return emit({"ok": False, "error": "未知命令"}, 2)
         return emit(result, 0 if result.get("ok") else 1)

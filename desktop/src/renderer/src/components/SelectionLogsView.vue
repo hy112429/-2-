@@ -101,6 +101,7 @@ const batches = ref<SelectionBatchSummary[]>([])
 const accountOptions = ref<SelectionAccountOption[]>([])
 const total = ref(0)
 const selectedBatchId = ref('')
+const expandedAccountId = ref<number | null>(null)
 const selectedBatch = ref<BatchDetailsResult['batch'] | null>(null)
 const batchAccounts = ref<SelectionBatchAccount[]>([])
 const runLogs = ref<SelectionRunLog[]>([])
@@ -143,6 +144,15 @@ const accountSummaries = computed(() => batchAccounts.value.map((account) => {
   return { ...account, exception, nextAction: accountNextAction(account, exception) }
 }))
 
+const batchOverview = computed(() => {
+  const reported = batchAccounts.value.filter((account) => account.progress)
+  return {
+    cart: reported.length ? reported.reduce((total, account) => total + (account.progress?.cartCount ?? 0), 0) : null,
+    published: reported.length ? reported.reduce((total, account) => total + (account.progress?.publishedCount ?? 0), 0) : null,
+    retry: batchAccounts.value.filter((account) => account.state === 'needs_retry').length
+  }
+})
+
 const batchSettings = computed(() => selectedBatch.value?.settingsSummary ?? null)
 const reusedCandidateCount = computed(() => batchSettings.value?.reuseOrigins.reduce((sum, item) => sum + item.count, 0) ?? 0)
 const latestPoolImport = computed(() => runLogs.value.find((entry) =>
@@ -173,11 +183,6 @@ function commissionLabel(commission: BatchSettingsSummary['commission']): string
   return '未设置'
 }
 
-function compactMessage(value: string): string {
-  const text = value.replace(/\s+/g, ' ').trim()
-  return text.length > 140 ? text.slice(0, 140) + '…' : text
-}
-
 const accountStageLabels: Record<string, string> = {
   queued: '等待处理', account_preflight: '检查账号登录',
   quota_check: '核对配额', candidate_fetch: '读取候选', candidate_refilling: '候选补位',
@@ -202,6 +207,10 @@ function accountNextAction(account: SelectionBatchAccount, exception?: Selection
     return account.stage === 'candidate_refilling' ? '等待候选补位' : '已保存检查点，等待续跑'
   }
   return ''
+}
+
+function toggleAccountDetails(accountId: number): void {
+  expandedAccountId.value = expandedAccountId.value === accountId ? null : accountId
 }
 
 function showAccountLogs(accountId: number): void {
@@ -455,6 +464,7 @@ function formatDateTime(value: string): string {
 async function loadBatchDetails(batchId: string): Promise<void> {
   const requestId = ++detailsRequest
   if (selectedBatchId.value !== batchId) {
+    expandedAccountId.value = null
     logAccountId.value = ''
     logProductId.value = ''
   }
@@ -543,13 +553,13 @@ onUnmounted(() => {
   <section class="logs-page">
     <header class="page-header">
       <div>
-        <h1>选品日志</h1>
-        <p>按批次查看本机保存的选品过程、账号状态和技术原因。此页面只读，不会恢复或更改任务。</p>
+        <h1>选品记录</h1>
+        <p>查看各批次的确认加车、发布结果和异常。</p>
       </div>
       <button class="btn" type="button" :disabled="listLoading || !databaseAvailable" @click="loadBatches">刷新</button>
     </header>
 
-    <section class="filters-card">
+    <section class="filters-card" data-workspace-section="selection-log-filter">
       <label>账号
         <select v-model="filters.accountId" :disabled="listLoading">
           <option value="">全部账号</option>
@@ -581,7 +591,7 @@ onUnmounted(() => {
     <p v-else-if="databaseAvailable === false" class="empty-state">本机还没有选品日志数据库。完成一次选品后，历史批次会显示在这里。</p>
 
     <div v-else class="logs-layout">
-      <section class="batch-panel">
+      <section class="batch-panel" data-workspace-section="selection-log-batches">
         <div class="panel-title"><strong>历史批次</strong><span>{{ total }} 个批次</span></div>
         <div v-if="listLoading" class="panel-message">正在读取历史批次…</div>
         <div v-else-if="!batches.length" class="panel-message">没有符合条件的选品批次</div>
@@ -608,7 +618,7 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <section class="detail-panel">
+      <section class="detail-panel" data-workspace-section="selection-log-detail">
         <div v-if="detailsLoading" class="panel-message">正在读取批次详情…</div>
         <div v-else-if="detailsError">
           <p class="error-banner">{{ userMessage(detailsError) }}</p>
@@ -622,6 +632,63 @@ onUnmounted(() => {
               <small>创建：{{ formatDateTime(selectedBatch.createdAt) }}　最近更新：{{ formatDateTime(selectedBatch.updatedAt) }}</small>
             </div>
           </header>
+
+          <section class="accounts-section">
+            <dl v-if="accountSummaries.length" class="batch-metrics" aria-label="本批账号结果">
+              <div><dt>已确认加车</dt><dd>{{ batchOverview.cart ?? '—' }}</dd></div>
+              <div><dt>抖音确认发布</dt><dd>{{ batchOverview.published ?? '—' }}</dd></div>
+              <div><dt>待恢复账号</dt><dd :class="{ 'attention-count': batchOverview.retry > 0 }">{{ batchOverview.retry }}</dd></div>
+            </dl>
+            <h3>账号处理情况</h3>
+            <div v-if="accountSummaries.length" class="account-table-wrap" role="region" aria-label="本批账号结果，可横向滚动" tabindex="0">
+              <table class="account-results">
+                <thead>
+                  <tr><th scope="col">账号</th><th scope="col">当前状态</th><th scope="col">确认加车</th><th scope="col">确认发布</th></tr>
+                </thead>
+                <tbody>
+                  <template v-for="account in accountSummaries" :key="account.accountId">
+                    <tr class="account-summary-row" :class="{ 'account-result-selected': expandedAccountId === account.accountId }"
+                      @click="toggleAccountDetails(account.accountId)">
+                      <th scope="row">
+                        <button class="account-detail-toggle" type="button"
+                          :aria-expanded="expandedAccountId === account.accountId"
+                          :aria-controls="expandedAccountId === account.accountId ? 'selection-account-' + account.accountId : undefined"
+                          @click.stop="toggleAccountDetails(account.accountId)">
+                          <strong>{{ account.accountName }}</strong>
+                          <small>ID {{ account.accountId }} · {{ expandedAccountId === account.accountId ? '收起' : '展开' }}</small>
+                        </button>
+                      </th>
+                      <td>
+                        <span class="state-pill" :class="'is-' + stateTone(account.state)">{{ stateLabel(account.state) }}</span>
+                        <small class="account-stage">{{ accountStageLabel(account.stage) }}</small>
+                      </td>
+                      <td class="account-number">{{ account.progress?.cartCount ?? '—' }}</td>
+                      <td class="account-number">
+                        <b>{{ account.progress?.publishedCount ?? '—' }}</b>
+                        <template v-if="account.progress && account.progress.target !== null"> / {{ account.progress.target }}</template>
+                      </td>
+                    </tr>
+                    <tr v-if="expandedAccountId === account.accountId" :id="'selection-account-' + account.accountId" class="account-detail-row">
+                      <td colspan="4">
+                        <p v-if="account.exception" class="account-exception"><strong>最近异常</strong> {{ logActionLabel(account.exception) }} · {{ userMessage(account.exception.message) }}</p>
+                        <p v-else-if="account.state === 'failed' && account.error" class="account-exception"><strong>最近异常</strong> {{ userMessage(account.error) }}</p>
+                        <p v-if="account.nextAction" class="account-next">{{ account.nextAction }}</p>
+                        <details v-if="account.error" class="account-detail">
+                          <summary>技术细节</summary>
+                          <pre>{{ account.error }}</pre>
+                        </details>
+                        <div class="account-footer">
+                          <small>更新于 {{ formatDateTime(account.updatedAt) }}</small>
+                          <button class="account-log-link" type="button" @click="showAccountLogs(account.accountId)">查看此账号过程日志</button>
+                        </div>
+                      </td>
+                    </tr>
+                  </template>
+                </tbody>
+              </table>
+            </div>
+            <p v-else class="panel-message">此批次没有账号处理记录。</p>
+          </section>
 
           <details class="batch-settings diagnostic-copy">
             <summary>排障摘要</summary>
@@ -711,41 +778,6 @@ onUnmounted(() => {
             <p v-else class="panel-message">本批次没有保存设置快照。</p>
           </details>
 
-          <section class="accounts-section">
-            <h3>账号处理情况</h3>
-            <article v-for="account in accountSummaries" :key="account.accountId" class="account-row">
-              <div class="account-row-head">
-                <strong>{{ account.accountName }}（ID {{ account.accountId }}）</strong>
-                <span class="state-pill" :class="'is-' + stateTone(account.state)">{{ stateLabel(account.state) }}</span>
-              </div>
-              <div class="account-result">
-                <span>{{ accountStageLabel(account.stage) }}</span>
-                <template v-if="account.progress">
-                  <span>确认加车 <b>{{ account.progress.cartCount }}{{ account.progress.target === null ? '' : '/' + account.progress.target }}</b></span>
-                  <span>确认发布 <b>{{ account.progress.publishedCount }}{{ account.progress.target === null ? '' : '/' + account.progress.target }}</b></span>
-                </template>
-                <span v-else>暂无已保存的商品结果</span>
-              </div>
-              <p v-if="account.exception" class="account-exception">
-                <span>最近异常</span>
-                {{ logActionLabel(account.exception) }} · {{ compactMessage(account.exception.message) }}
-              </p>
-              <p v-else-if="account.state === 'failed' && account.error" class="account-exception">
-                <span>最近异常</span> {{ compactMessage(account.error) }}
-              </p>
-              <p v-if="account.nextAction" class="account-next">{{ account.nextAction }}</p>
-              <div class="account-footer">
-                <small>更新 {{ formatDateTime(account.updatedAt) }}</small>
-                <button class="account-log-link" type="button" @click="showAccountLogs(account.accountId)">查看此账号日志</button>
-              </div>
-              <details v-if="account.error" class="account-detail">
-                <summary>展开账号说明</summary>
-                <pre>{{ account.error }}</pre>
-              </details>
-            </article>
-            <p v-if="!batchAccounts.length" class="panel-message">此批次没有账号处理记录。</p>
-          </section>
-
           <section ref="timelineSection" class="timeline-section">
             <div class="timeline-header">
               <div><h3>过程记录</h3><span>{{ visibleLogs.length }} 条</span></div>
@@ -804,7 +836,7 @@ onUnmounted(() => {
 .btn { min-height: 32px; padding: 0 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); color: var(--text); cursor: pointer; }
 .btn.primary { border-color: var(--brand); background: var(--brand); color: #fff; }
 .btn:disabled { cursor: default; opacity: .5; }
-.logs-layout { display: grid; flex: 1; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr); gap: 12px; min-height: 420px; }
+.logs-layout { display: grid; flex: 1; grid-template-columns: minmax(240px, 300px) minmax(0, 1fr); gap: 12px; min-height: 420px; }
 .batch-panel, .detail-panel { min-width: 0; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
 .batch-panel { display: flex; flex-direction: column; align-self: start; max-height: 100%; overflow: auto; }
 .panel-title { display: flex; justify-content: space-between; padding: 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
@@ -812,10 +844,10 @@ onUnmounted(() => {
 .batch-item { display: flex; flex-direction: column; align-items: stretch; gap: 5px; padding: 11px 12px; border-bottom: 1px solid var(--border); background: transparent; color: var(--text); text-align: left; cursor: pointer; }
 .batch-item:hover, .batch-item.selected { background: var(--brand-soft); }
 .batch-item.selected { box-shadow: inset 3px 0 var(--brand); font-weight: 600; }
-.batch-item-head, .account-row-head, .log-entry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+.batch-item-head, .log-entry-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
 .batch-item-head b, .log-entry-head strong { min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .batch-item-accounts { color: var(--text); font-size: 12px; }
-.batch-item-meta, .batch-id, .account-row small, .log-entry time { color: var(--text-muted); font-size: 10px; }
+.batch-item-meta, .batch-id, .account-footer small, .log-entry time { color: var(--text-muted); font-size: 10px; }
 .batch-id { overflow-wrap: anywhere; }
 .state-pill, .log-level { display: inline-flex; flex: 0 0 auto; align-items: center; min-height: 19px; padding: 1px 7px; border: 0; border-radius: 10px; font-size: 10px; font-style: normal; font-weight: 500; }
 .state-pill.is-success, .log-level.is-success { background: #e7f6ee; color: #087443; }
@@ -851,15 +883,28 @@ onUnmounted(() => {
 .settings-quotas li span { margin-left: 8px; }
 .accounts-section, .timeline-section { padding-top: 12px; }
 .accounts-section h3, .timeline-section h3 { margin: 0; font-size: 13px; }
-.account-row { margin-top: 8px; padding: 9px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-app); }
-.account-row-head { align-items: center; margin-bottom: 4px; font-size: 12px; }
-.account-row small { display: block; }
-.account-result, .account-footer { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 12px; color: var(--text-muted); font-size: 11px; }
-.account-result b { color: var(--text); }
-.account-exception, .account-next { margin: 6px 0 0; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
-.account-exception span { margin-right: 6px; color: #8a5b00; font-weight: 600; }
+.batch-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; }
+.batch-metrics > div { padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--radius-control); }
+.batch-metrics dt { color: var(--text-muted); font-size: 11px; }
+.batch-metrics dd { margin: 4px 0 0; font-size: 17px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.batch-metrics .attention-count { color: var(--warning); }
+.account-table-wrap { margin-top: 7px; overflow: auto; border: 1px solid var(--border); border-radius: var(--radius-control); }
+.account-results { width: 100%; min-width: 470px; border-collapse: collapse; text-align: left; font-size: 12px; }
+.account-results th, .account-results td { padding: 7px 9px; border-bottom: 1px solid var(--border); }
+.account-results tr:last-child > * { border-bottom: 0; }
+.account-results thead { background: var(--surface-muted); color: var(--text-muted); white-space: nowrap; }
+.account-results tbody th { width: 39%; text-align: left; }
+.account-summary-row { cursor: pointer; }
+.account-summary-row:hover, .account-result-selected { background: var(--brand-soft); }
+.account-detail-toggle { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; width: 100%; padding: 0; border: 0; background: transparent; text-align: left; color: var(--text); overflow-wrap: anywhere; }
+.account-detail-toggle small, .account-stage { color: var(--text-muted); font-size: 10px; }
+.account-stage { display: block; margin-top: 3px; }
+.account-number { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.account-detail-row td { background: var(--bg-app); }
+.account-exception, .account-next { margin: 5px 0 0; font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
+.account-exception strong { margin-right: 6px; color: var(--warning); }
 .account-next { color: var(--brand); }
-.account-footer { margin-top: 5px; }
+.account-footer { display: flex; align-items: baseline; flex-wrap: wrap; margin-top: 5px; gap: 5px 12px; color: var(--text-muted); font-size: 11px; }
 .account-log-link { padding: 3px 0; border: 0; background: transparent; color: var(--brand); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 2px; }
 .account-detail { margin-top: 4px; color: var(--text-muted); font-size: 11px; }
 .account-detail summary { cursor: pointer; }
@@ -884,14 +929,16 @@ onUnmounted(() => {
 .panel-message, .empty-state { padding: 20px 12px; color: var(--text-muted); text-align: center; font-size: 12px; }
 .empty-state, .error-banner { margin: 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
 .error-banner { color: #a33125; background: #fdecea; font-size: 12px; }
-@media (max-width: 1350px) {
-  .filters-card { grid-template-columns: repeat(2, minmax(130px, 1fr)); }
+@media (max-width: 1200px) {
+  .filters-card { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .filter-actions { grid-column: 1 / -1; }
+}
+@media (max-width: 1050px) {
   .logs-layout { grid-template-columns: 1fr; }
-  .batch-panel { max-height: 260px; }
+  .batch-panel { max-height: 235px; }
   .detail-panel { min-height: 300px; }
 }
-@media (max-width: 760px) { .logs-layout { grid-template-columns: 1fr; } .batch-panel { max-height: 330px; } }
+@media (max-width: 600px) { .batch-metrics { grid-template-columns: repeat(auto-fit, minmax(88px, 1fr)); } }
 .logs-page { gap: 14px; }
 .page-header h1 { font-size: 24px; letter-spacing: -.03em; }
 .filters-card { gap: 10px; padding: 14px; }

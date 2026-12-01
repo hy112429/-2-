@@ -13,13 +13,16 @@ from urllib.parse import parse_qs, urlencode, urlparse
 from playwright.sync_api import sync_playwright
 
 from db import connect, emit
-from qianchuan_browser import UploadStopped, read_verified_port
-from qianchuan_plan_browser import CREATE_PATH, check_account, exact, one, video_drawer
+from qianchuan_browser import (
+    SHARED_PROFILE, UploadStopped, check_qianchuan_task_page, is_managed_qianchuan_profile, read_verified_port,
+    require_confirmed_qianchuan_workbench,
+)
+from qianchuan_plan_browser import CREATE_PATH, exact, one, video_drawer
 
 
 def job_data(db_path: Path, supplement_id: int, dry_run: bool) -> dict:
     with connect(db_path) as db:
-        job = db.execute("""SELECT s.*,p.account_id,p.qianchuan_account_id,p.advertiser_id,
+        job = db.execute("""SELECT s.*,p.account_id,p.qianchuan_account_id,p.principal_account_id,p.advertiser_id,
             p.product_id,p.plan_name,p.remote_plan_id,p.status plan_status,
             p.applied_material_ids_json,
             u.material_name FROM qianchuan_plan_supplements s
@@ -39,7 +42,7 @@ def edit_url(job: dict) -> str:
         "aavid": job["advertiser_id"], "adId": job["remote_plan_id"], "type": "edit"})
 
 
-def _open_verified_edit(context, job: dict):
+def _open_verified_edit(context, job: dict, workbench=None):
     page = context.new_page()
     ids: list[str] = []
 
@@ -59,8 +62,9 @@ def _open_verified_edit(context, job: dict):
 
     page.on("response", capture)
     page.goto(edit_url(job), wait_until="domcontentloaded", timeout=45_000)
-    page.get_by_text(str(job["advertiser_id"]), exact=False).first.wait_for(state="visible", timeout=25_000)
-    check_account(page, str(job["advertiser_id"]))
+    if workbench is None:
+        page.get_by_text(str(job["advertiser_id"]), exact=False).first.wait_for(state="visible", timeout=25_000)
+    check_qianchuan_task_page(page, str(job["advertiser_id"]), workbench)
     parsed = urlparse(page.url)
     query = parse_qs(parsed.query)
     if (parsed.path != CREATE_PATH or query.get("adId") != [str(job["remote_plan_id"])]
@@ -87,10 +91,10 @@ def _open_verified_edit(context, job: dict):
     return page, ids
 
 
-def open_verified_edit(context, job: dict):
+def open_verified_edit(context, job: dict, workbench=None):
     existing = set(context.pages)
     try:
-        return _open_verified_edit(context, job)
+        return _open_verified_edit(context, job, workbench)
     except Exception:
         # 读取远端计划失败时，也关闭本次新开的标签。
         for page in context.pages:
@@ -108,7 +112,11 @@ def append_material(db_path: Path, supplement_id: int, profile_path: Path, port:
     job = job_data(db_path, supplement_id, dry_run)
     if douyin_account_id and douyin_account_id != int(job["account_id"]):
         raise UploadStopped("浏览器资料与素材所属账号不一致", stage="profile")
-    read_verified_port(profile_path, port, int(job["qianchuan_account_id"]), douyin_account_id)
+    principal_id = int(job["principal_account_id"] or 0)
+    if principal_id < 1 or not re.fullmatch(r"\d{8,20}", str(job["advertiser_id"] or "")):
+        raise UploadStopped("追加任务缺少已保存的主体或广告主 ID", stage="target_snapshot", manual=True)
+    read_verified_port(profile_path, port, int(job["qianchuan_account_id"]),
+                       douyin_account_id, principal_id)
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
     screenshot = diagnostics_dir / f"supplement-{supplement_id}.png"
     submitted = False
@@ -119,8 +127,11 @@ def append_material(db_path: Path, supplement_id: int, profile_path: Path, port:
             if len(browser.contexts) != 1:
                 raise UploadStopped("千川浏览器上下文不唯一", stage="connect")
             context = browser.contexts[0]
+            advertiser_id = str(job["advertiser_id"])
+            workbench = (require_confirmed_qianchuan_workbench(context, advertiser_id)
+                         if is_managed_qianchuan_profile(profile_path) else None)
             try:
-                page, before = open_verified_edit(context, job)
+                page, before = open_verified_edit(context, job, workbench)
                 applied = set(json.loads(job["applied_material_ids_json"] or "[]"))
                 if not applied or not applied.issubset(set(before)):
                     raise UploadStopped("原计划素材与上次核查记录不一致，已停止自动追加", stage="plan")
@@ -138,11 +149,13 @@ def append_material(db_path: Path, supplement_id: int, profile_path: Path, port:
                 if dry_run:
                     return {"ok": True, "status": "ready_to_save", "submitAttempted": False,
                             "beforeCount": len(before), "afterCount": len(before) + 1}
+                if workbench is not None:
+                    check_qianchuan_task_page(page, advertiser_id, workbench)
                 submitted = True
                 save.click(timeout=8_000)
                 page.wait_for_timeout(8_000)
                 page.screenshot(path=str(screenshot), full_page=True)
-                verify_page, after = open_verified_edit(context, job)
+                verify_page, after = open_verified_edit(context, job, workbench)
                 verify_page.close()
                 if (material_id in after and len(after) == len(before) + 1
                         and set(before).issubset(set(after))):

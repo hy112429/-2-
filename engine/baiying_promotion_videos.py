@@ -36,6 +36,10 @@ FIXED_PARAMS = (
 )
 MIN_QUOTA = 10
 SELECTION_SQUARE_ROUTE = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
+WORKBENCH_ROUTE = (
+    "https://buyin.jinritemai.com/dashboard"
+    "?universal_page_params_id=a95eb4c6-75c7-4108-8334-12f7527a451c"
+)
 SEARCH_INPUT_SELECTOR = ".searchInput__input input[role='combobox']"
 
 
@@ -312,12 +316,105 @@ def background_page(browser, context):
             pass
 
 
+def _open_selection_square_by_platform_navigation(page) -> None:
+    """从百应工作台点击平台导航，进入带当前页面上下文参数的选品广场。"""
+    response = page.goto(WORKBENCH_ROUTE, wait_until="commit", timeout=20_000)
+    status = getattr(response, "status", None) if response is not None else None
+    if status in {401, 403}:
+        raise RuntimeError(f"百应工作台返回 HTTP {status}，请先确认该账号已登录且有选品权限")
+
+    def visible_exact_text(text: str) -> list:
+        locator = page.get_by_text(text, exact=True)
+        matches = []
+        for index in range(min(locator.count(), 20)):
+            item = locator.nth(index)
+            try:
+                if item.is_visible():
+                    matches.append(item)
+            except PlaywrightError:
+                continue
+        return matches
+
+    def wait_for_visible(text: str, wait_ms: int = 12_000) -> list:
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            matches = visible_exact_text(text)
+            if matches or time.monotonic() >= deadline:
+                return matches
+            page.wait_for_timeout(250)
+
+    def click_unique_navigation_item(text: str) -> None:
+        for role in ("link", "button", "menuitem", "tab"):
+            locator = page.get_by_role(role, name=text, exact=True)
+            matches = []
+            for index in range(min(locator.count(), 20)):
+                item = locator.nth(index)
+                try:
+                    if item.is_visible():
+                        matches.append(item)
+                except PlaywrightError:
+                    continue
+            if len(matches) == 1:
+                matches[0].click(timeout=10_000, no_wait_after=True)
+                return
+        matches = visible_exact_text(text)
+        if len(matches) != 1:
+            raise RuntimeError(f"百应工作台导航项「{text}」不唯一，未继续商品搜索")
+        matches[0].click(timeout=10_000, no_wait_after=True)
+
+    if not wait_for_visible("选品"):
+        raise RuntimeError("百应工作台未显示「选品」导航，未执行商品搜索")
+    click_unique_navigation_item("选品")
+    square_items = wait_for_visible("选品广场")
+    if not square_items:
+        center_items = wait_for_visible("选品中心", wait_ms=2_000)
+        if len(center_items) == 1:
+            center_items[0].click(timeout=10_000, no_wait_after=True)
+            square_items = wait_for_visible("选品广场")
+    if not square_items:
+        raise RuntimeError("百应工作台导航未显示「选品广场」，未执行裸地址跳转")
+
+    target = urlparse(SELECTION_SQUARE_ROUTE)
+
+    def is_selection_square(value: str) -> bool:
+        current = urlparse(value)
+        return current.hostname == target.hostname and current.path.rstrip("/") == target.path
+
+    navigation_items = []
+    for role in ("link", "button", "menuitem", "tab"):
+        locator = page.get_by_role(role, name="选品广场", exact=True)
+        for index in range(min(locator.count(), 20)):
+            item = locator.nth(index)
+            try:
+                if item.is_visible():
+                    navigation_items.append(item)
+            except PlaywrightError:
+                continue
+        if navigation_items:
+            break
+    for item in navigation_items or square_items:
+        try:
+            item.click(timeout=10_000, no_wait_after=True)
+            page.wait_for_url(is_selection_square, timeout=15_000)
+            params = parse_qs(urlparse(page.url).query)
+            missing = [
+                key for key in ("btm_ppre", "btm_pre", "btm_show_id", "universal_page_params_id")
+                if not params.get(key)
+            ]
+            if missing:
+                raise RuntimeError("百应导航已进入选品广场，但页面上下文参数缺失：" + ", ".join(missing))
+            return
+        except PlaywrightError:
+            continue
+    raise RuntimeError("点击百应「选品广场」后未进入带页面上下文参数的选品页，未继续商品搜索")
+
+
 def find_commodity_by_product_search(browser, context, product_id: str) -> str:
     """用账号自己的选品广场搜索；推广 ID 必须来自精确商品 ID 的平台行。"""
     page = background_page(browser, context)
     observations: list[str] = []
     try:
-        page.goto(SELECTION_SQUARE_ROUTE, wait_until="commit", timeout=20_000)
+        _open_selection_square_by_platform_navigation(page)
         current = urlparse(page.url)
         target = urlparse(SELECTION_SQUARE_ROUTE)
         if current.hostname != target.hostname or current.path.rstrip("/") != target.path.rstrip("/"):
@@ -352,12 +449,38 @@ def find_commodity_by_product_search(browser, context, product_id: str) -> str:
                 if parsed.hostname != "buyin.jinritemai.com" or "material_list" not in parsed.path:
                     return
                 try:
-                    payload = response.json()
+                    http_status = response.status
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        if http_status != 429:
+                            raise
+                        payload = {}
                     if not isinstance(payload, dict):
-                        return
+                        if http_status != 429:
+                            return
+                        payload = {}
                     code = payload.get("code")
-                    if str(code) == "11001":
-                        results.append({"rateLimited": True})
+                    if str(code) == "11001" or http_status == 429:
+                        prompt = next((
+                            " ".join(payload[key].split()) for key in ("message", "msg", "status_msg")
+                            if isinstance(payload.get(key), str) and payload[key].strip()
+                        ), "")
+                        prompt = re.sub(r"https?://\S+", "[链接]", prompt, flags=re.I)
+                        prompt = re.sub(
+                            r"\b(?:access[_-]?token|cookie|authorization|app[_-]?secret|signature)\s*[:=]\s*[^，。；,;\s]+",
+                            "[已脱敏]", prompt, flags=re.I,
+                        )[:180]
+                        retry_after = str(response.headers.get("retry-after") or "").strip()
+                        frequency_limited = bool(
+                            http_status == 429 or retry_after or
+                            re.search(r"请求频繁|访问频繁|操作频繁|频控|限流|频率过高|too many requests", prompt, re.I)
+                        )
+                        results.append({
+                            "searchBlock": True, "httpStatus": http_status,
+                            "code": str(code) if str(code) == "11001" else "",
+                            "frequencyLimited": frequency_limited, "prompt": prompt,
+                        })
                         last_response_at[0] = time.monotonic()
                         return
                     if code not in (None, 0, "0") or response.status != 200:
@@ -403,8 +526,15 @@ def find_commodity_by_product_search(browser, context, product_id: str) -> str:
                     page.remove_listener("response", on_response)
                 except PlaywrightError:
                     pass
-            if any(result.get("rateLimited") for result in results):
-                raise RuntimeError("百应商品搜索返回 11001 限流，已停止继续请求")
+            blockers = [result for result in results if result.get("searchBlock")]
+            if blockers:
+                blocked = next((result for result in blockers if result["frequencyLimited"]), blockers[0])
+                reason = "；平台明确提示频控" if blocked["frequencyLimited"] else ""
+                original = f"；平台提示：{blocked['prompt']}" if blocked["prompt"] else "；平台未提供提示"
+                raise RuntimeError(
+                    f"百应商品搜索返回 {blocked['code'] or blocked['httpStatus']}（HTTP "
+                    f"{blocked['httpStatus']}）{reason}{original}"
+                )
             if not results:
                 raise RuntimeError("百应商品搜索未收到列表响应；当前请求结果不明，未继续发起另一种搜索")
             if all(result.get("failed") for result in results):

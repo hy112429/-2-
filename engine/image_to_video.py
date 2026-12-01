@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -18,8 +19,13 @@ def emit(payload: dict[str, Any], code: int = 0) -> int:
     return code
 
 
-def emit_stage(stage: str, percent: int) -> None:
-    print(json.dumps({"type": "stage", "stage": stage, "percent": percent}, ensure_ascii=False), flush=True)
+VIDEO_ENCODE_TIMEOUT_SECONDS = 300
+
+
+def emit_stage(stage: str, percent: int, message: str = "") -> None:
+    print(json.dumps({
+        "type": "stage", "stage": stage, "percent": percent, "message": message,
+    }, ensure_ascii=False), flush=True)
 
 
 def resolve_ffmpeg(override: Optional[str] = None) -> str:
@@ -37,7 +43,9 @@ def resolve_ffmpeg(override: Optional[str] = None) -> str:
     return found
 
 
-def build_video(ffmpeg: str, images: list[Path], output: Path, width: int, height: int) -> None:
+def build_video(
+    ffmpeg: str, images: list[Path], output: Path, width: int, height: int, *, aspect: str, percent: int,
+) -> None:
     duration = 2
     command = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error"]
     for image in images:
@@ -60,11 +68,31 @@ def build_video(ffmpeg: str, images: list[Path], output: Path, width: int, heigh
         "anoisesrc=color=white:amplitude=0.00001:sample_rate=44100",
         "-filter_complex", ";".join(filters), "-map", "[vout]", "-map", f"{len(images)}:a:0",
         "-c:v", "libx264", "-preset", "medium", "-crf", "22", "-pix_fmt", "yuv420p",
-        "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart", str(output),
+        "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-shortest", "-movflags", "+faststart",
     ])
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
-    if result.returncode != 0:
-        raise RuntimeError((result.stderr or "FFmpeg 合成失败").strip()[-1200:])
+    for attempt in (1, 2):
+        with tempfile.TemporaryDirectory(prefix=".detail-video-", dir=output.parent) as temp_dir:
+            temporary = Path(temp_dir) / output.name
+            try:
+                result = subprocess.run(
+                    [*command, str(temporary)], capture_output=True, text=True,
+                    encoding="utf-8", errors="replace", timeout=VIDEO_ENCODE_TIMEOUT_SECONDS,
+                )
+            except subprocess.TimeoutExpired as error:
+                stderr = error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else error.stderr
+                detail = (stderr or "").strip()[-900:] or "FFmpeg 未输出错误详情"
+                timeout_message = f"{aspect} 视频第 {attempt} 次转码超过 {VIDEO_ENCODE_TIMEOUT_SECONDS} 秒"
+                if attempt == 2:
+                    raise RuntimeError(f"{timeout_message}，已用完一次重试。{detail}") from error
+                emit_stage(f"{aspect} 视频转码超时，正在重试", percent, f"{timeout_message}。{detail}")
+                continue
+            if result.returncode != 0:
+                detail = result.stderr.strip()[-900:] or f"FFmpeg 退出码 {result.returncode}"
+                raise RuntimeError(f"{aspect} 视频第 {attempt} 次转码失败。{detail}")
+            if not temporary.is_file() or temporary.stat().st_size == 0:
+                raise RuntimeError(f"{aspect} 视频第 {attempt} 次转码未生成有效输出")
+            temporary.replace(output)
+            return
 
 
 def build_product_cover(ffmpeg: str, image: Path, output: Path, width: int, height: int) -> None:
@@ -123,9 +151,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         vertical = output_dir / "商品详情图视频_9比16.mp4"
         square = output_dir / "商品详情图视频_1比1.mp4"
         emit_stage("生成 9:16 视频", 0)
-        build_video(ffmpeg, images, vertical, 1080, 1920)
+        build_video(ffmpeg, images, vertical, 1080, 1920, aspect="9:16", percent=0)
         emit_stage("9:16 视频完成，生成 1:1 视频", 50)
-        build_video(ffmpeg, images, square, 1080, 1080)
+        build_video(ffmpeg, images, square, 1080, 1080, aspect="1:1", percent=50)
         emit_stage("9:16 与 1:1 视频均已生成", 100)
         return emit({"ok": True, "sourceImages": source_count, "timelineImages": len(images), "durationSeconds": len(images) * 2,
                      "video9x16": str(vertical), "video1x1": str(square), "audio": "无音乐微弱底噪 AAC 128kbps", "videoCodec": "H.264"})

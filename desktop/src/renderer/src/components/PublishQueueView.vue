@@ -107,6 +107,10 @@ const schedulerDetails = ref<HTMLDetailsElement | null>(null)
 const publishProgress = ref<PublishProgressPayload | null>(null)
 const manualRetryNoDraftIds = ref<Record<number, boolean>>({})
 const selectedRetryIds = ref<number[]>([])
+const batchDeleteMode = ref(false)
+const batchDeleteRunning = ref(false)
+const selectedDeleteIds = ref<number[]>([])
+const batchDeleteIssues = ref<string[]>([])
 const eventQueueId = ref<number | null>(null)
 const receiptEvents = ref<PublishEvent[]>([])
 const schedulerSettings = reactive({ jitterMinSeconds: 5, jitterMaxSeconds: 15, catchupMaxLateHours: 0 })
@@ -252,6 +256,13 @@ const visibleAccountRows = computed(() => {
   return filteredQueueRows.value.slice(Math.max(0, pageStart.value - preparedCount),
     Math.max(0, pageStart.value + accountPageSize - preparedCount))
 })
+const deletablePageRows = computed(() => visibleAccountRows.value.filter(canBatchDeletePlan))
+const selectedDeleteRows = computed(() => deletablePageRows.value.filter((row) => selectedDeleteIds.value.includes(row.id)))
+const allDeletablePageRowsSelected = computed(() =>
+  deletablePageRows.value.length > 0 && selectedDeleteRows.value.length === deletablePageRows.value.length
+)
+watch([activeAccountId, taskFilter, accountPage], () => { selectedDeleteIds.value = [] })
+
 watch(accountPageCount, () => {
   if (accountPage.value > accountPageCount.value) accountPage.value = accountPageCount.value
 })
@@ -1190,8 +1201,70 @@ async function cancelTask(row: QueueRow): Promise<void> {
   await updateTask(row.id, 'cancel', '已取消本地计划。')
 }
 
+function canDeleteLocalPlan(row: QueueRow): boolean {
+  return row.platform_status === 'not_uploaded' && ['awaiting_confirmation', 'scheduled', 'cancelled'].includes(row.status)
+}
+
+function canBatchDeletePlan(row: QueueRow): boolean {
+  return row.id !== 38 && row.id !== 39 && canDeleteLocalPlan(row) && progressForRow(row)?.state !== 'running'
+}
+
+function setBatchDeleteMode(enabled: boolean): void {
+  if (batchDeleteRunning.value) return
+  batchDeleteMode.value = enabled
+  selectedDeleteIds.value = []
+  if (enabled) batchDeleteIssues.value = []
+}
+
+function toggleDeletablePageRows(): void {
+  selectedDeleteIds.value = allDeletablePageRowsSelected.value ? [] : deletablePageRows.value.map((row) => row.id)
+}
+
+async function deleteSelectedPlans(): Promise<void> {
+  const selected = selectedDeleteRows.value
+  const [first] = selected
+  if (!batchDeleteMode.value || batchDeleteRunning.value || busyId.value !== null || loading.value || !first) return
+  const summary = selected.map((row) => '#' + row.id + ' ' + (row.product_name || row.title).replace(/\s+/g, ' ').slice(0, 65)).join('\n')
+  if (!window.confirm(
+    '永久删除账号「' + first.account_name + '」本页的 ' + selected.length + ' 条本地发布计划？\n' +
+    '删除后不可恢复，将释放该计划的配额和商品占用。视频文件与平台记录保留。\n\n' + summary
+  )) return
+
+  batchDeleteRunning.value = true
+  batchDeleteIssues.value = []
+  const deleted = new Set<number>()
+  const issues: string[] = []
+  try {
+    for (const row of selected) {
+      try {
+        const current = rows.value.find((task) => task.id === row.id && task.account_id === row.account_id)
+        if (!current || !canBatchDeletePlan(current)) throw new Error('计划状态已变化')
+        const result = await runCli(['delete', '--id', String(row.id)])
+        if (result.ok !== true || result.deleted !== true || result.id !== row.id) {
+          throw new Error(String(result.error ?? '未收到删除确认'))
+        }
+        deleted.add(row.id)
+      } catch (error) {
+        issues.push('#' + row.id + ' ' + (error instanceof Error ? error.message : String(error)))
+      }
+    }
+    rows.value = rows.value.filter((row) => !deleted.has(row.id))
+    await refreshList(true)
+    const refreshError = noticeError.value ? notice.value : ''
+    batchDeleteIssues.value = issues
+    noticeError.value = issues.length > 0 || Boolean(refreshError)
+    notice.value = '已删除 ' + deleted.size + ' 条本地计划。' +
+      (issues.length ? '另有 ' + issues.length + ' 条未确认删除，请查看批量删除明细。' : '') +
+      (refreshError ? ' ' + refreshError : '')
+  } finally {
+    batchDeleteRunning.value = false
+    selectedDeleteIds.value = []
+    batchDeleteMode.value = false
+  }
+}
+
 async function deleteTask(row: QueueRow): Promise<void> {
-  if (row.platform_status !== 'not_uploaded' || !['awaiting_confirmation', 'scheduled', 'cancelled'].includes(row.status)) {
+  if (!canDeleteLocalPlan(row)) {
     noticeError.value = true
     notice.value = '只有尚未上传的平台计划可以删除；请先核查已进入平台流程的任务。'
     return
@@ -1275,19 +1348,19 @@ onUnmounted(() => {
     <header class="page-head">
       <div>
         <h1>发布进度</h1>
-        <p>查看各账号的发布任务、当前步骤和等待原因</p>
+        <p>按账号查看发布排期、任务进度和处理结果。</p>
       </div>
       <div class="head-actions">
         <label class="account-picker">账号
-          <select :value="activeAccountId" :disabled="!accountTabs.length" @change="selectAccount(Number(($event.target as HTMLSelectElement).value))">
+          <select :value="activeAccountId" :disabled="!accountTabs.length || batchDeleteRunning" @change="selectAccount(Number(($event.target as HTMLSelectElement).value))">
             <option v-for="account in accountTabs" :key="account.id" :value="account.id">{{ account.name }} · {{ accountPlanCount(account.id) }} 条</option>
           </select>
         </label>
         <button class="button" :disabled="loading" @click="refresh">{{ loading ? '读取中…' : '刷新队列' }}</button>
+        <button class="button primary" :disabled="!activeAccount || activeAccount.status !== 'active'" data-workspace-section-trigger="publish-create" data-workspace-section-stage="0" @click="openCreateForm">新建计划</button>
         <details class="header-more">
           <summary>更多操作</summary>
           <div class="header-more-actions">
-            <button class="button primary" :disabled="!activeAccount || activeAccount.status !== 'active'" @click="openCreateForm">新建计划</button>
             <button class="button review-toggle" :class="{ enabled: manualReviewActive }" :disabled="schedulerSettingsSaving" :aria-pressed="manualReviewActive" @click="toggleManualReview">人工复核：{{ manualReviewActive ? '已开' : '已关' }}</button>
             <button class="button" @click="openSchedulerSettings">调度设置</button>
             <button class="button" @click="exportReceipts">导出回执</button>
@@ -1296,20 +1369,36 @@ onUnmounted(() => {
       </div>
     </header>
 
+    <section v-if="activeAccount" class="account-head" aria-label="当前账号发布概况" data-workspace-section="publish-overview">
+      <div class="account-heading">
+        <h2>{{ activeAccount.name }}</h2>
+        <span class="badge" :class="{ cancelled: activeAccount.status !== 'active' }">{{ activeAccount.status === 'active' ? '已启用' : '已停用' }}</span>
+      </div>
+      <dl class="account-metrics">
+        <div><dt>有效计划</dt><dd>{{ activeCount }}</dd></div>
+        <div><dt>待确认排期</dt><dd>{{ pendingCount }}</dd></div>
+        <div><dt>需要处理</dt><dd :class="{ 'attention-count': taskCounts.attention > 0 }">{{ taskCounts.attention }}</dd></div>
+      </dl>
+      <div class="account-actions">
+        <button class="button" :disabled="activeAccount.status !== 'active' || busyId === -activeAccount.id" @click="openCreatorCenter(activeAccount.id)">{{ busyId === -activeAccount.id ? '正在打开…' : '打开创作者中心' }}</button>
+        <button v-if="createFormOpen" class="button" @click="createFormOpen = false">收起新建计划</button>
+      </div>
+      <p v-if="activeAccount.status !== 'active'" class="account-state-note">启用此账号后可创建或处理发布任务。</p>
+    </section>
+
     <div class="auto-publish-state" :class="{ paused: !autoPublishEnabled }">
       <strong>{{ autoPublishEnabled ? '全自动发布已开启' : '全自动发布当前已暂停' }}</strong>
       <span v-if="quarantinedAutoTasks.length > 0">
         {{ quarantinedAutoTasks.length }} 条待核查任务已隔离；{{ autoPublishEnabled ? '其他可执行任务继续排队' : '可恢复全自动继续处理其他任务' }}
       </span>
       <span v-if="manualReviewActive">自动任务停在最终发布前</span>
-      <span>自动选品任务默认进入全自动队列；手动计划与人工发布入口保留。</span>
       <button class="button auto-publish-toggle" :disabled="autoPublishToggleSaving || loading"
         @click="toggleAutoPublish">
         {{ autoPublishToggleSaving ? '保存中…' : autoPublishEnabled ? '暂停全自动' : '恢复全自动' }}
       </button>
     </div>
 
-    <details ref="schedulerDetails" class="scheduler-settings">
+    <details ref="schedulerDetails" class="scheduler-settings" data-workspace-section="publish-scheduler">
       <summary>调度细项 · 随机错峰与逾期补发</summary>
       <div class="scheduler-settings-body">
         <label>
@@ -1351,19 +1440,7 @@ onUnmounted(() => {
     </section>
 
     <section v-if="activeAccount" class="account-workspace">
-      <header class="account-head">
-        <div>
-          <h2>{{ activeAccount.name }}</h2>
-          <p>有效计划 {{ activeCount }} · 待确认 {{ pendingCount }} · 共 {{ accountRows.length }} 条记录</p>
-        </div>
-        <div class="account-actions">
-          <button class="button" :disabled="activeAccount.status !== 'active' || busyId === -activeAccount.id" @click="openCreatorCenter(activeAccount.id)">{{ busyId === -activeAccount.id ? '正在打开…' : '打开创作者中心' }}</button>
-          <button v-if="createFormOpen" class="button" @click="createFormOpen = false">收起新建计划</button>
-        </div>
-      </header>
-      <p v-if="activeAccount.status !== 'active'" class="hint">此账号已停用；队列记录仍可查看，启用后才能创建或处理平台任务。</p>
-
-      <div v-if="createFormOpen" ref="formCardRef" class="card form-card">
+      <div v-if="createFormOpen" ref="formCardRef" class="card form-card" data-workspace-section="publish-create">
         <div class="card-title">
           <h2>添加 {{ activeAccount.name }} 视频计划</h2>
           <span>选择本账号商品和 MP4 视频</span>
@@ -1414,49 +1491,89 @@ onUnmounted(() => {
       </div>
       </div>
 
-      <div class="card list-card">
+      <div class="card list-card" data-workspace-section="publish-records">
         <div class="card-title">
-          <h2>{{ activeAccount.name }}发布记录</h2>
+          <h2>发布记录</h2>
           <span>{{ taskCounts[taskFilter] }} 条任务</span>
-          <button v-if="selectedRetryIds.length" class="button" :disabled="busyId !== null" @click="retrySelected">批量重试已勾选（{{ selectedRetryIds.length }}）</button>
+          <div class="queue-list-actions">
+            <button v-if="!batchDeleteMode && selectedRetryIds.length" type="button" class="button" :disabled="busyId !== null" @click="retrySelected">批量重试（{{ selectedRetryIds.length }}）</button>
+            <button v-if="!batchDeleteMode" type="button" class="button batch-delete-action" :disabled="loading || busyId !== null" @click="setBatchDeleteMode(true)">批量删除</button>
+            <template v-else>
+              <button type="button" class="button" :disabled="batchDeleteRunning" @click="setBatchDeleteMode(false)">退出选择</button>
+              <button type="button" class="button batch-delete-action" :disabled="batchDeleteRunning || loading || busyId !== null || !selectedDeleteRows.length" @click="deleteSelectedPlans">
+                {{ batchDeleteRunning ? '正在删除…' : '删除所选（' + selectedDeleteRows.length + '）' }}
+              </button>
+            </template>
+          </div>
         </div>
+        <p v-if="batchDeleteMode" class="queue-delete-hint">
+          {{ deletablePageRows.length ? '仅可勾选本页可删除的本地计划。' : '本页没有可删除的本地计划。' }}
+        </p>
+        <details v-if="batchDeleteIssues.length" class="queue-delete-issues">
+          <summary>批量删除明细 · {{ batchDeleteIssues.length }} 条未确认删除</summary>
+          <ul><li v-for="issue in batchDeleteIssues" :key="issue">{{ issue }}</li></ul>
+        </details>
         <div class="queue-filters" role="group" aria-label="发布任务状态">
           <button v-for="filter in taskFilters" :key="filter.key" type="button" class="button"
-            :aria-pressed="taskFilter === filter.key" @click="selectTaskFilter(filter.key)">
+            :aria-pressed="taskFilter === filter.key" :disabled="batchDeleteRunning" @click="selectTaskFilter(filter.key)">
             {{ filter.label }} <span>{{ taskCounts[filter.key] }}</span>
           </button>
         </div>
         <p v-if="selectionBatchReadFailed" class="queue-read-warning">本轮无法读取选品检查点，待入队视频暂不可查看。可点击「刷新队列」重新读取。</p>
         <nav v-if="accountPageCount > 1" class="queue-pagination" aria-label="发布记录分页">
           <span>第 {{ accountPage }} / {{ accountPageCount }} 页 · 每页 {{ accountPageSize }} 条</span>
-          <button class="button" :disabled="accountPage <= 1" @click="setAccountPage(accountPage - 1)">上一页</button>
-          <button class="button" :disabled="accountPage >= accountPageCount" @click="setAccountPage(accountPage + 1)">下一页</button>
+          <button class="button" :disabled="accountPage <= 1 || batchDeleteRunning" @click="setAccountPage(accountPage - 1)">上一页</button>
+          <button class="button" :disabled="accountPage >= accountPageCount || batchDeleteRunning" @click="setAccountPage(accountPage + 1)">下一页</button>
         </nav>
         <div v-if="!taskCounts[taskFilter]" class="empty">{{ loading ? '正在读取发布任务…' : taskFilter === 'all' ? '暂无发布任务' : '当前状态下暂无任务' }}</div>
-        <div v-else class="table-wrap">
-          <table>
+        <div v-else class="table-wrap" role="region" aria-label="发布任务，可横向滚动" tabindex="0">
+          <table class="publish-records">
             <thead>
-              <tr><th>重试</th><th>计划时间</th><th>商品与视频</th><th>状态</th><th>操作</th></tr>
+              <tr>
+                <th scope="col" class="retry-col">
+                  <input v-if="batchDeleteMode" type="checkbox" aria-label="选择本页可删除计划"
+                    :checked="allDeletablePageRowsSelected" :disabled="batchDeleteRunning || !deletablePageRows.length" @change="toggleDeletablePageRows">
+                  <template v-else>重试</template>
+                </th>
+                <th scope="col">商品与视频</th>
+                <th scope="col" class="schedule-col">计划时间</th><th scope="col" class="platform-col">发布状态</th>
+                <th scope="col" class="action-col">操作</th>
+              </tr>
             </thead>
             <tbody>
               <tr v-for="item in visiblePreparedTasks" :key="item.key">
                 <td></td>
-                <td class="date-cell">未排期</td>
                 <td class="id-cell">
                   <b :title="item.title">{{ item.title }}</b>
-                  <small>商品 ID {{ item.productId }} · {{ item.videoName }}</small>
+                  <small class="queue-product-id">商品 ID {{ item.productId }}</small>
                 </td>
+                <td class="date-cell">未排期</td>
                 <td class="platform-cell">
                   <span class="badge">视频已备好</span>
-                  <small>{{ item.presentation.reason }}</small>
-                  <small v-if="item.presentation.time">账号原定补齐 {{ item.presentation.time }}</small>
                 </td>
-                <td class="muted">尚未入队</td>
+                <td class="actions">
+                  <span class="muted">尚未入队</span>
+                  <details class="row-more-actions">
+                    <summary>详情</summary>
+                    <div class="row-more-content">
+                      <small>视频文件 {{ item.videoName }}</small>
+                      <small v-if="item.presentation.reason">{{ item.presentation.reason }}</small>
+                      <small v-if="item.presentation.time">账号原定补齐 {{ item.presentation.time }}</small>
+                    </div>
+                  </details>
+                </td>
               </tr>
               <tr v-for="row in visibleAccountRows" :key="row.id" :class="{ cancelled: row.status === 'cancelled' }">
-                <td><input v-if="canRetryManually(row)" v-model="selectedRetryIds" type="checkbox" :value="row.id" :aria-label="`选择重试任务 #${row.id}`"></td>
+                <td>
+                  <input v-if="batchDeleteMode && canBatchDeletePlan(row)" v-model="selectedDeleteIds" type="checkbox"
+                    :value="row.id" :disabled="batchDeleteRunning" :aria-label="'选择删除计划 #' + row.id">
+                  <input v-if="!batchDeleteMode && canRetryManually(row)" v-model="selectedRetryIds" type="checkbox" :value="row.id" :aria-label="`选择重试任务 #${row.id}`">
+                </td>
+                <td class="id-cell">
+                  <b :title="row.product_name">{{ row.product_name || '商品名称未保存' }}</b>
+                  <small class="queue-product-id">商品 ID {{ row.product_id }} · #{{ row.id }}</small>
+                </td>
                 <td class="date-cell">{{ formatSchedule(row.schedule_at) }}</td>
-                <td class="id-cell" :title="`${row.product_id} · ${row.video_path}`"><b>{{ row.product_name || '商品名称未保存' }}</b><small>{{ row.video_path.split(/[\\/]/).pop() }}</small></td>
                 <td class="platform-cell">
                   <span class="badge" :class="row.platform_status">{{ platformStatusLabel(row.platform_status) }}</span>
                   <span v-if="row.status !== 'scheduled'" class="badge" :class="row.status">{{ statusLabel(row.status) }}</span>
@@ -1469,45 +1586,51 @@ onUnmounted(() => {
                     <small v-if="typeof progressForRow(row)?.percent === 'number'">当前阶段 {{ progressForRow(row)?.percent }}%</small>
                     <small v-if="progressForRow(row)?.message">{{ progressForRow(row)?.message }}</small>
                   </div>
-                  <small v-if="queuePresentations.get(row.id)?.reason">
+                  <small v-if="!row.platform_error && queuePresentations.get(row.id)?.reason" class="queue-wait-reason"
+                    :title="queuePresentations.get(row.id)?.reason">
                     {{ queuePresentations.get(row.id)?.reason }}
                   </small>
-                  <small v-if="row.platform_error" class="error-preview" :title="row.platform_error">{{ row.platform_error }}</small>
                 </td>
                 <td class="actions">
-                  <button v-if="row.status === 'awaiting_confirmation'" class="text-button" :disabled="busyId === row.id" @click="confirmSchedule(row)">确认排期</button>
-                  <button v-if="row.status === 'scheduled' && row.platform_status === 'not_uploaded' && !row.auto_publish" class="text-button" :disabled="busyId === row.id" @click="prepareCreatorUpload(row)">上传视频并关联商品（之后发布）</button>
-                  <div v-else-if="row.status === 'scheduled' && row.platform_status === 'not_uploaded' && row.auto_publish" class="immediate-actions">
-                    <button
-                      class="text-button publish-action"
-                      :disabled="busyId === row.id || busyId === -row.account_id || Boolean(conflictingPublishTask(row)) || accounts.find((item) => item.id === row.account_id)?.status !== 'active'"
-                      :title="conflictingPublishTask(row) ? `同账号同商品存在任务 #${conflictingPublishTask(row)?.id} 待核查` : ''"
-                      @click="publishImmediately(row)"
-                    >{{ busyId === row.id ? '发布中…' : '马上发布' }}</button>
-                  </div>
-                  <button v-if="row.platform_status === 'uploaded_waiting_publish'" class="text-button publish-action" :disabled="busyId === row.id || busyId === -row.account_id" @click="submitPublish(row)">{{ busyId === row.id ? '提交中…' : '发布' }}</button>
-                  <button v-if="canRetryManually(row) && row.platform_status !== 'uploaded_waiting_publish'" class="text-button publish-action" :disabled="busyId !== null || progressForRow(row)?.state === 'running' || accounts.find((item) => item.id === row.account_id)?.status !== 'active'" @click="retryManually(row)">{{ busyId === row.id ? '重试中…' : '检查并重试' }}</button>
-                  <details class="row-more-actions">
-                    <summary>详情与更多</summary>
-                    <div class="row-more-content">
-                      <small>任务 #{{ row.id }} · 商品 ID {{ row.product_id }}</small>
-                      <small>视频备注：{{ row.title }} · 文件：{{ row.video_path }}</small>
-                      <small v-if="row.execution_started_at">实际开始：{{ formatSchedule(row.execution_started_at) }}</small>
-                      <small v-if="row.description">简介：{{ row.description }}</small>
-                      <small v-if="row.platform_error">原因：{{ row.platform_error }}</small>
-                      <button v-if="row.status === 'scheduled'" class="text-button" :disabled="busyId === -row.account_id" @click="openCreatorCenter(row.account_id)">打开创作者中心</button>
-                      <button v-if="row.platform_status === 'uploaded_waiting_publish'" class="text-button" :disabled="busyId === row.id" @click="markPublished(row)">我已在抖音发布（仅记录）</button>
-                      <button v-if="row.platform_status === 'needs_review' || row.platform_status === 'uploading'" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainUpload(row)">核实未上传后重置</button>
-                      <button v-if="row.platform_status === 'submission_uncertain' || row.platform_status === 'submitting'" class="text-button" :disabled="busyId === row.id" @click="markPublished(row)">我已确认发布（仅记录）</button>
-                      <button v-if="row.platform_status === 'submission_uncertain' || row.platform_status === 'submitting'" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainSubmission(row)">核实未发布后重置</button>
-                      <button v-if="row.platform_status === 'uploaded_waiting_publish' && canRetryManually(row)" class="text-button" :disabled="busyId !== null" @click="retryManually(row)">恢复原投稿</button>
-                      <button v-if="canRetryManually(row) && row.platform_error" class="text-button" :disabled="busyId !== null" @click="retryManually(row, true)">清除失败提示并重试</button>
-                      <button v-if="row.screenshot_path" class="text-button" @click="openReceiptScreenshot(row)">查看失败截图</button>
-                      <button class="text-button" @click="viewReceiptEvents(row)">过程日志</button>
-                      <button v-if="row.status !== 'cancelled' && (row.platform_status === 'not_uploaded' || row.platform_status === 'isolated')" class="text-button danger" :disabled="busyId === row.id" @click="cancelTask(row)">取消计划</button>
-                      <button v-if="row.platform_status === 'not_uploaded' && ['awaiting_confirmation', 'scheduled', 'cancelled'].includes(row.status)" class="text-button danger" :disabled="busyId === row.id || progressForRow(row)?.state === 'running'" @click="deleteTask(row)">删除计划</button>
+                  <template v-if="batchDeleteMode">
+                    <span v-if="!canBatchDeletePlan(row)" class="muted">不可删除</span>
+                  </template>
+                  <template v-else>
+                    <button v-if="row.status === 'awaiting_confirmation'" class="text-button" :disabled="busyId === row.id" @click="confirmSchedule(row)">确认排期</button>
+                    <button v-if="row.status === 'scheduled' && row.platform_status === 'not_uploaded' && !row.auto_publish" class="text-button" :disabled="busyId === row.id" title="上传视频并关联商品，等待确认发布" @click="prepareCreatorUpload(row)">上传并关联</button>
+                    <div v-else-if="row.status === 'scheduled' && row.platform_status === 'not_uploaded' && row.auto_publish" class="immediate-actions">
+                      <button
+                        class="text-button publish-action"
+                        :disabled="busyId === row.id || busyId === -row.account_id || Boolean(conflictingPublishTask(row)) || accounts.find((item) => item.id === row.account_id)?.status !== 'active'"
+                        :title="conflictingPublishTask(row) ? `同账号同商品存在任务 #${conflictingPublishTask(row)?.id} 待核查` : ''"
+                        @click="publishImmediately(row)"
+                      >{{ busyId === row.id ? '发布中…' : '马上发布' }}</button>
                     </div>
-                  </details>
+                    <button v-if="row.platform_status === 'uploaded_waiting_publish'" class="text-button publish-action" :disabled="busyId === row.id || busyId === -row.account_id" @click="submitPublish(row)">{{ busyId === row.id ? '提交中…' : '发布' }}</button>
+                    <button v-if="canRetryManually(row) && row.platform_status !== 'uploaded_waiting_publish'" class="text-button publish-action" :disabled="busyId !== null || progressForRow(row)?.state === 'running' || accounts.find((item) => item.id === row.account_id)?.status !== 'active'" @click="retryManually(row)">{{ busyId === row.id ? '重试中…' : '检查并重试' }}</button>
+                    <details class="row-more-actions">
+                      <summary>{{ row.platform_error ? '查看原因与日志' : '详情与操作' }}</summary>
+                      <div class="row-more-content">
+                        <small>任务 #{{ row.id }} · 商品 ID {{ row.product_id }}</small>
+                        <small>视频备注：{{ row.title }} · 文件：{{ row.video_path }}</small>
+                        <small v-if="row.execution_started_at">实际开始：{{ formatSchedule(row.execution_started_at) }}</small>
+                        <small v-if="row.description">简介：{{ row.description }}</small>
+                        <p v-if="row.platform_error" class="queue-failure">原因：{{ row.platform_error }}</p>
+                        <small v-else-if="queuePresentations.get(row.id)?.reason">{{ queuePresentations.get(row.id)?.reason }}</small>
+                        <button v-if="row.status === 'scheduled'" class="text-button" :disabled="busyId === -row.account_id" @click="openCreatorCenter(row.account_id)">打开创作者中心</button>
+                        <button v-if="row.platform_status === 'uploaded_waiting_publish'" class="text-button" :disabled="busyId === row.id" @click="markPublished(row)">我已在抖音发布（仅记录）</button>
+                        <button v-if="row.platform_status === 'needs_review' || row.platform_status === 'uploading'" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainUpload(row)">核实未上传后重置</button>
+                        <button v-if="row.platform_status === 'submission_uncertain' || row.platform_status === 'submitting'" class="text-button" :disabled="busyId === row.id" @click="markPublished(row)">我已确认发布（仅记录）</button>
+                        <button v-if="row.platform_status === 'submission_uncertain' || row.platform_status === 'submitting'" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainSubmission(row)">核实未发布后重置</button>
+                        <button v-if="row.platform_status === 'uploaded_waiting_publish' && canRetryManually(row)" class="text-button" :disabled="busyId !== null" @click="retryManually(row)">恢复原投稿</button>
+                        <button v-if="canRetryManually(row) && row.platform_error" class="text-button" :disabled="busyId !== null" @click="retryManually(row, true)">清除失败提示并重试</button>
+                        <button v-if="row.screenshot_path" class="text-button" @click="openReceiptScreenshot(row)">查看失败截图</button>
+                        <button class="text-button" @click="viewReceiptEvents(row)">查看过程日志</button>
+                        <button v-if="row.status !== 'cancelled' && (row.platform_status === 'not_uploaded' || row.platform_status === 'isolated')" class="text-button danger" :disabled="busyId === row.id" @click="cancelTask(row)">取消计划</button>
+                        <button v-if="canDeleteLocalPlan(row)" class="text-button danger" :disabled="busyId === row.id || progressForRow(row)?.state === 'running'" @click="deleteTask(row)">删除计划</button>
+                      </div>
+                    </details>
+                  </template>
                 </td>
               </tr>
             </tbody>
@@ -1583,7 +1706,7 @@ onUnmounted(() => {
 .account-workspace { min-width: 0; }
 .account-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 12px; padding: 13px 15px; border: 1px solid var(--border); border-radius: var(--radius); background: linear-gradient(110deg, var(--bg-app), #ffffff); box-shadow: var(--shadow-card); }
 .account-head h2 { margin: 0; font-size: 16px; }
-.account-head p { margin: 5px 0 0; color: var(--text-muted); font-size: 12px; }
+.account-state-note { width: 100%; margin: 0; color: var(--text-muted); font-size: 12px; }
 .account-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .account-empty { margin-top: 14px; border: 1px dashed var(--border); border-radius: var(--radius); }
 .summary { display: grid; grid-template-columns: 130px 150px 1fr; align-items: center; gap: 14px; margin: 10px 0; padding: 12px 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
@@ -1625,7 +1748,7 @@ th { color: var(--text-muted); font-weight: 500; white-space: nowrap; }
 .platform-cell { min-width: 170px; max-width: 280px; }
 .platform-cell small { max-width: 260px; overflow-wrap: anywhere; }
 .platform-cell .badge + .badge { margin-left: 5px; }
-.error-preview { display: -webkit-box !important; overflow: hidden; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.queue-failure { margin: 0 0 3px; color: var(--danger); line-height: 1.5; overflow-wrap: anywhere; }
 .badge { display: inline-block; padding: 3px 7px; border-radius: 10px; background: var(--brand-soft); color: var(--brand); white-space: nowrap; }
 .badge.awaiting_confirmation { background: #fff7ed; color: #c2410c; }
 .badge.cancelled { background: #f3f4f6; color: var(--text-muted); }
@@ -1658,6 +1781,42 @@ tr.cancelled { color: var(--text-muted); }
 .receipt-events { border-radius: 20px; box-shadow: var(--shadow-float); }
 .receipt-events-mask { background: rgb(29 29 31 / 40%); }
 .card { margin-top: 12px; padding: 16px; }
-.account-head { padding: 14px 16px; }
+.account-head { flex-wrap: wrap; background: var(--bg-panel); padding: 10px 12px; }
+.account-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-width: 0; overflow-wrap: anywhere; }
+.account-metrics { display: flex; flex: 1 1 280px; flex-wrap: wrap; gap: 8px; margin: 0; }
+.account-metrics > div { display: flex; align-items: baseline; justify-content: space-between; flex: 1 1 86px; gap: 7px; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-control); }
+.account-metrics dt { color: var(--text-muted); font-size: 11px; }
+.account-metrics dd { margin: 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.account-metrics .attention-count { color: var(--warning); }
+.list-card { padding: 10px 12px; }
+.list-card .card-title { flex-wrap: wrap; gap: 5px 8px; margin-bottom: 7px; }
+.queue-list-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; }
+.queue-list-actions .button { min-height: 27px; padding: 3px 8px; }
+.queue-list-actions .batch-delete-action { color: var(--danger); }
+.queue-delete-hint, .queue-delete-issues { margin: 0 0 7px; color: var(--text-muted); font-size: 11px; }
+.queue-delete-issues summary { color: var(--warning); }
+.queue-delete-issues ul { overflow-wrap: anywhere; }
+.list-card .queue-filters { gap: 5px; margin-bottom: 7px; }
+.list-card .queue-filters .button { min-height: 27px; padding: 3px 8px; }
+.publish-records { min-width: 840px; table-layout: fixed; }
+.publish-records th, .publish-records td { padding: 5px 8px; line-height: 1.35; }
+.publish-records th { background: var(--surface-muted); }
+.publish-records .badge { padding: 2px 6px; font-size: 11px; }
+.publish-records .id-cell small, .publish-records .platform-cell small { margin-top: 2px; }
+.publish-records .queue-wait-reason { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.publish-records .actions > .text-button, .publish-records .immediate-actions > .text-button { padding: 1px 3px; font-size: 11px; }
+.publish-records .immediate-actions { display: inline-flex; vertical-align: baseline; }
+.publish-records .row-more-actions { display: inline-block; margin: 0 0 0 4px; vertical-align: baseline; }
+.publish-records .row-more-actions[open] { display: block; margin: 4px 0 0; }
+.publish-records .row-more-actions summary { min-height: 0; padding: 1px 0; line-height: 1.4; }
+.publish-records tbody tr:nth-child(even) { background: var(--bg-app); }
+.publish-records tbody tr:hover { background: var(--surface-muted); }
+.publish-records .retry-col { width: 48px; }
+.publish-records .schedule-col { width: 140px; }
+.publish-records .platform-col, .publish-records .action-col { width: 175px; }
+.publish-records input[type="checkbox"] { width: 15px; height: 15px; margin: 0; padding: 0; }
+.publish-records .id-cell b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+.queue-product-id, .publish-records .date-cell { font-variant-numeric: tabular-nums; }
+@media (max-width: 900px) { .account-metrics { flex-basis: auto; width: 100%; } }
 .notice { padding: 10px 12px; }
 </style>

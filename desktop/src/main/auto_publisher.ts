@@ -33,6 +33,7 @@ interface AutoPublishTask {
   video_path: string
   description: string
   schedule_at: string
+  platform_status?: string
 }
 
 interface ManualRetryTask {
@@ -58,6 +59,10 @@ let defaultInitialization: Promise<void> | null = null
 let activeRun: { queueId: number | null; promise: Promise<void> } | null = null
 let manualRetryPending = 0
 let manualRetryWaiters: Array<() => void> = []
+const sessionStart = new Date()
+// 队列保存在本机时间。转换为同样的本地 ISO 格式，保留秒以识别启动前已到点的同分钟任务。
+const sessionStartedAt = new Date(sessionStart.getTime() - sessionStart.getTimezoneOffset() * 60_000)
+  .toISOString().slice(0, 19)
 let currentProgress: AutoPublishProgressPayload = {
   state: 'idle',
   stage: '等待到期发布任务',
@@ -100,18 +105,23 @@ function readCreatorPublishFailure(value: unknown, queueId: number, accountId: n
   return {
     confirmedNotSubmitted,
     layoutBlocked: confirmedNotSubmitted && result.classification === 'CREATOR_LAYOUT_BLOCKED',
+    preSubmitBlock: confirmedNotSubmitted && result.classification === 'CREATOR_PLATFORM_PUBLISH_QUOTA' ? 'platform_quota'
+      : confirmedNotSubmitted && result.classification === 'CREATOR_PRODUCT_UNAVAILABLE' ? 'product_unavailable' : undefined,
     screenshotPath: belongsToTask && typeof result.screenshotPath === 'string' ? result.screenshotPath : ''
   }
 }
 
-/** 只在队列检查点确认保存后，允许上层据明确的布局失败换号。 */
-function freshPageFailureClassification(
-  failure: ReturnType<typeof readCreatorPublishFailure>,
-  checkpointSaved: boolean
+/** 上层只隔离已确认保存的单条发布故障。 */
+function publishRecoveryFailureClassification(
+  failure: ReturnType<typeof readCreatorPublishFailure> | undefined,
+  checkpointSaved: boolean,
+  failureStatus: string | undefined
 ): string | undefined {
   if (!checkpointSaved) return 'CREATOR_FRESH_CHECKPOINT_FAILED'
-  if (!failure.confirmedNotSubmitted) return 'CREATOR_FRESH_SUBMISSION_UNCERTAIN'
-  return failure.layoutBlocked ? 'CREATOR_LAYOUT_BLOCKED' : undefined
+  if (failureStatus === 'submission_uncertain') return 'CREATOR_FRESH_SUBMISSION_UNCERTAIN'
+  if (failure?.preSubmitBlock === 'product_unavailable' && failureStatus === 'isolated') return 'CREATOR_PRODUCT_UNAVAILABLE'
+  if (failure?.preSubmitBlock === 'platform_quota' && failureStatus === 'not_uploaded') return 'CREATOR_PLATFORM_PUBLISH_QUOTA'
+  return failure?.layoutBlocked ? 'CREATOR_LAYOUT_BLOCKED' : undefined
 }
 
 async function runQueueCommand(...args: string[]): Promise<Record<string, unknown>> {
@@ -156,7 +166,6 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
   let submissionAttemptKnown = false
   let submissionStarted = false
   let failedSubmissionResult: Record<string, unknown> | undefined
-  let retriedOnFreshPage = false
   let preparedScreenshotPath = ''
   let stage = immediate ? '校验马上发布任务' : '读取到期自动发布任务'
   const reportStage = (nextStage: string, extra: Partial<AutoPublishProgressPayload> = {}): void => {
@@ -180,7 +189,7 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       ? await runQueueCommand('publish-now', '--id', String(requestedQueueId))
       : await runQueueCommand(
           'auto-next',
-          ...(requestedQueueId === undefined ? [] : ['--id', String(requestedQueueId)])
+          ...(requestedQueueId === undefined ? ['--session-started-at', sessionStartedAt] : ['--id', String(requestedQueueId)])
         )
     const skippedStaleTasks = Array.isArray(next.staleTasksSkipped)
       ? next.staleTasksSkipped.map((value) => asRecord(value))
@@ -204,6 +213,16 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       })
     }
     if (!next.task) {
+      const deferred = asRecord(next.deferred)
+      if (typeof deferred.schedule_at === 'string' && Number.isInteger(deferred.id)) {
+        broadcastProgress({
+          state: 'warning', queueId: Number(deferred.id), accountId: Number(deferred.account_id),
+          stage: '发布额度顺延', classification: 'PUBLISH_QUOTA_DEFERRED',
+          message: `今日发布额度已满，原任务顺延至 ${deferred.schedule_at.replace('T', ' ')}。`,
+          indeterminate: false, error: undefined
+        })
+        return
+      }
       if (requestedQueueId !== undefined) {
         const message = next.autoPublishEnabled === false
           ? '全自动发布当前已关闭；任务保留在队列中，没有触发抖音操作。'
@@ -238,127 +257,131 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       message: `商品：${task.product_name}`
     })
 
-    reportStage('锁定自动发布任务')
-    const started = await runQueueCommand('upload-start', '--id', String(task.id))
-    if (started.ok !== true) throw new Error(String(started.error ?? '无法锁定自动发布任务'))
-    uploadStarted = true
-    if (Number(started.id) !== task.id || Number(started.accountId) !== task.account_id) {
-      throw new Error('上传锁定回执与当前任务或账号不匹配；任务已转待核查')
-    }
-
+    const resumePreparedPost = task.platform_status === 'uploaded_waiting_publish'
+    if (resumePreparedPost) failureCheckpointSaved = true
     reportStage('读取账号专属浏览器配置')
     const profilePath = await getProfilePath(task.account_id)
     validateManagedProfilePath(`account-${task.account_id}`, profilePath)
     const reviewSettings = await runQueueCommand('auto-settings', 'get')
     const manualReviewEnabled = reviewSettings.manualReviewEnabled === true
 
-    reportStage(manualReviewEnabled ? '上传视频并等待人工复核' : '上传视频、关联商品并准备发布')
-    const prepared = await commandManagedBrowser('prepare-douyin-publish', {
-      accountId: task.account_id,
-      queueId: task.id,
-      productId: String(started.productId ?? task.product_id),
-      productName: String(started.productName ?? task.product_name),
-      productUrl: String(started.productUrl ?? task.product_url),
-      videoPath: String(started.videoPath ?? task.video_path),
-      description: String(started.description ?? task.description ?? task.product_name),
-      selectionSettingsDbPath: getClientPaths().databasePath,
-      autoPublish: false,
-      publishMode: 'prepare'
-    }, {
-      profileKey: `account-${task.account_id}`,
-      profilePath
-    }, (progress: ManagedBrowserProgress) => {
-      if (progress.stage === '提交抖音发布') finalSubmitStageReached = true
-      reportStage(progress.stage, {
-        message: progress.message ?? '',
-        percent: progress.percent,
-        indeterminate: progress.indeterminate,
-        index: progress.index,
-        total: progress.total
-      })
-    })
-    preparedScreenshotPath = typeof prepared.screenshotPath === 'string' ? prepared.screenshotPath : ''
-
-    if (
-      prepared.isolated === true &&
-      prepared.classification === 'PUBLISH_VERIFY_OTHER_ROW_ISOLATED' &&
-      String(prepared.productId ?? '') === String(started.productId ?? task.product_id)
-    ) {
-      const warning = String(prepared.warning ?? prepared.error ?? '百应商品核验重查耗尽，本任务已隔离；未上传视频。')
-      reportStage('保存商品核验隔离记录', { message: warning })
-      const isolated = await runQueueCommand('upload-isolate', '--id', String(task.id), '--error', warning,
-        ...(preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : []))
-      if (isolated.ok !== true || isolated.isolated !== true) {
-        throw new Error(String(isolated.error ?? '商品核验隔离检查点未能保存'))
+    if (!resumePreparedPost) {
+      reportStage('锁定自动发布任务')
+      const started = await runQueueCommand('upload-start', '--id', String(task.id))
+      if (started.ok !== true) throw new Error(String(started.error ?? '无法锁定自动发布任务'))
+      uploadStarted = true
+      if (Number(started.id) !== task.id || Number(started.accountId) !== task.account_id) {
+        throw new Error('上传锁定回执与当前任务或账号不匹配；任务已转待核查')
       }
-      failureCheckpointSaved = true
-      broadcastProgress({
-        state: 'warning',
-        queueId: task.id,
+
+      reportStage(manualReviewEnabled ? '上传视频并等待人工复核' : '上传视频、关联商品并准备发布')
+      const prepared = await commandManagedBrowser('prepare-douyin-publish', {
         accountId: task.account_id,
-        productName: task.product_name,
-        stage: '商品核验已隔离',
-        message: warning,
-        percent: 100,
-        indeterminate: false,
-        error: undefined
-      })
-      console.warn(`[自动发布] 任务 #${task.id} 已隔离，队列继续；${warning}`)
-      return
-    }
-
-    if (
-      prepared.isolated === true &&
-      prepared.classification === 'CREATOR_COVER_REQUIRED_ISOLATED' &&
-      Number(prepared.queueId) === task.id &&
-      String(prepared.productId ?? '') === String(started.productId ?? task.product_id)
-    ) {
-      const warning = String(prepared.warning ?? prepared.error ?? '平台要求封面，当前任务已隔离；未记录为发布成功。')
-      reportStage('平台封面要求已隔离', { message: warning })
-      const isolated = await runQueueCommand('upload-isolate', '--id', String(task.id), '--error', warning,
-        ...(preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : []))
-      if (isolated.ok !== true || isolated.isolated !== true) {
-        throw new Error(String(isolated.error ?? '平台封面隔离检查点未能保存'))
-      }
-      failureCheckpointSaved = true
-      broadcastProgress({
-        state: 'warning',
         queueId: task.id,
-        accountId: task.account_id,
-        productName: task.product_name,
-        stage: '平台封面要求已隔离',
-        message: warning,
-        percent: 100,
-        indeterminate: false,
-        error: undefined
+        productId: String(started.productId ?? task.product_id),
+        productName: String(started.productName ?? task.product_name),
+        productUrl: String(started.productUrl ?? task.product_url),
+        videoPath: String(started.videoPath ?? task.video_path),
+        description: String(started.description ?? task.description ?? task.product_name),
+        selectionSettingsDbPath: getClientPaths().databasePath,
+        autoPublish: false,
+        publishMode: 'prepare'
+      }, {
+        profileKey: `account-${task.account_id}`,
+        profilePath
+      }, (progress: ManagedBrowserProgress) => {
+        if (progress.stage === '提交抖音发布') finalSubmitStageReached = true
+        reportStage(progress.stage, {
+          message: progress.message ?? '',
+          percent: progress.percent,
+          indeterminate: progress.indeterminate,
+          index: progress.index,
+          total: progress.total
+        })
       })
-      console.warn(`[自动发布] 任务 #${task.id} 因平台缺封面要求已隔离，队列继续；${warning}`)
-      return
-    }
+      preparedScreenshotPath = typeof prepared.screenshotPath === 'string' ? prepared.screenshotPath : ''
 
-    if (prepared.ok !== true) {
-      if (typeof prepared.submissionAttempted === 'boolean') {
-        submissionMayHaveBeenAttempted = prepared.submissionAttempted
-        submissionAttemptKnown = true
-      } else if (finalSubmitStageReached) {
-        // CDP 在最终提交阶段断开且没有明确结果时，按可能已点击处理，禁止回到上传重试。
-        submissionMayHaveBeenAttempted = true
+      if (
+        prepared.isolated === true &&
+        prepared.classification === 'PUBLISH_VERIFY_OTHER_ROW_ISOLATED' &&
+        String(prepared.productId ?? '') === String(started.productId ?? task.product_id)
+      ) {
+        const warning = String(prepared.warning ?? prepared.error ?? '百应商品核验重查耗尽，本任务已隔离；未上传视频。')
+        reportStage('保存商品核验隔离记录', { message: warning })
+        const isolated = await runQueueCommand('upload-isolate', '--id', String(task.id), '--error', warning,
+          ...(preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : []))
+        if (isolated.ok !== true || isolated.isolated !== true) {
+          throw new Error(String(isolated.error ?? '商品核验隔离检查点未能保存'))
+        }
+        failureCheckpointSaved = true
+        broadcastProgress({
+          state: 'warning',
+          queueId: task.id,
+          accountId: task.account_id,
+          productName: task.product_name,
+          stage: '商品核验已隔离',
+          message: warning,
+          percent: 100,
+          indeterminate: false,
+          error: undefined
+        })
+        console.warn(`[自动发布] 任务 #${task.id} 已隔离，队列继续；${warning}`)
+        return
       }
-      throw new Error(String(prepared.error ?? '创作者中心自动发布未完成'))
+
+      if (
+        prepared.isolated === true &&
+        prepared.classification === 'CREATOR_COVER_REQUIRED_ISOLATED' &&
+        Number(prepared.queueId) === task.id &&
+        String(prepared.productId ?? '') === String(started.productId ?? task.product_id)
+      ) {
+        const warning = String(prepared.warning ?? prepared.error ?? '平台要求封面，当前任务已隔离；未记录为发布成功。')
+        reportStage('平台封面要求已隔离', { message: warning })
+        const isolated = await runQueueCommand('upload-isolate', '--id', String(task.id), '--error', warning,
+          ...(preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : []))
+        if (isolated.ok !== true || isolated.isolated !== true) {
+          throw new Error(String(isolated.error ?? '平台封面隔离检查点未能保存'))
+        }
+        failureCheckpointSaved = true
+        broadcastProgress({
+          state: 'warning',
+          queueId: task.id,
+          accountId: task.account_id,
+          productName: task.product_name,
+          stage: '平台封面要求已隔离',
+          message: warning,
+          percent: 100,
+          indeterminate: false,
+          error: undefined
+        })
+        console.warn(`[自动发布] 任务 #${task.id} 因平台缺封面要求已隔离，队列继续；${warning}`)
+        return
+      }
+
+      if (prepared.ok !== true) {
+        if (typeof prepared.submissionAttempted === 'boolean') {
+          submissionMayHaveBeenAttempted = prepared.submissionAttempted
+          submissionAttemptKnown = true
+        } else if (finalSubmitStageReached) {
+          // CDP 在最终提交阶段断开且没有明确结果时，按可能已点击处理，禁止回到上传重试。
+          submissionMayHaveBeenAttempted = true
+        }
+        throw new Error(String(prepared.error ?? '创作者中心自动发布未完成'))
+      }
+      const preparedForSubmit = prepared.prepareOnly === true &&
+        prepared.submissionAttempted === false &&
+        prepared.manualPublishRequired === true &&
+        prepared.platformStatus === 'uploaded_waiting_publish'
+      if (!preparedForSubmit) {
+        throw new Error('准备阶段未返回明确的待发布检查点；未点击最终发布，任务转待核查')
+      }
+      const held = await runQueueCommand(
+        'upload-finish', '--id', String(task.id), '--status', 'uploaded_waiting_publish',
+        '--product-url', String(prepared.productUrl ?? started.productUrl ?? task.product_url)
+      )
+      if (held.ok !== true) throw new Error(String(held.error ?? '上传准备检查点未能保存'))
+      failureCheckpointSaved = true
     }
-    const preparedForSubmit = prepared.prepareOnly === true &&
-      prepared.submissionAttempted === false &&
-      prepared.manualPublishRequired === true &&
-      prepared.platformStatus === 'uploaded_waiting_publish'
-    if (!preparedForSubmit) {
-      throw new Error('准备阶段未返回明确的待发布检查点；未点击最终发布，任务转待核查')
-    }
-    const held = await runQueueCommand(
-      'upload-finish', '--id', String(task.id), '--status', 'uploaded_waiting_publish',
-      '--product-url', String(prepared.productUrl ?? started.productUrl ?? task.product_url)
-    )
-    if (held.ok !== true) throw new Error(String(held.error ?? '上传准备检查点未能保存'))
-    failureCheckpointSaved = true
     if (manualReviewEnabled) {
       broadcastProgress({
         state: 'warning', queueId: task.id, accountId: task.account_id,
@@ -369,11 +392,22 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       return
     }
     reportStage('锁定最终发布提交', { message: '准备检查点已保存，正在原子锁定本次唯一提交' })
-    const submitStarted = await runQueueCommand('submit-start', '--id', String(task.id))
+    const submitStarted = await runQueueCommand('submit-start', '--id', String(task.id), '--defer')
     if (submitStarted.ok !== true) throw new Error(String(submitStarted.error ?? '无法锁定最终发布提交'))
+    if (submitStarted.deferred === true && submitStarted.id === task.id && submitStarted.accountId === task.account_id &&
+        typeof submitStarted.scheduleAt === 'string' &&
+        submitStarted.platformStatus === 'uploaded_waiting_publish') {
+      broadcastProgress({
+        state: 'warning', queueId: task.id, accountId: task.account_id, productName: task.product_name,
+        stage: '发布额度顺延', classification: 'PUBLISH_QUOTA_DEFERRED',
+        message: `原投稿已准备，顺延到 ${submitStarted.scheduleAt.replace('T', ' ')} 发布。`,
+        indeterminate: false, error: undefined
+      })
+      return
+    }
     submissionStarted = true
     failureCheckpointSaved = false
-    if (Number(submitStarted.id) !== task.id || Number(submitStarted.accountId) !== task.account_id) {
+    if (submitStarted.deferred === true || Number(submitStarted.id) !== task.id || Number(submitStarted.accountId) !== task.account_id) {
       throw new Error('发布提交锁定回执与当前任务或账号不匹配；任务已转待核查')
     }
     reportStage('提交抖音发布', { message: '只提交已准备的投稿，不重新上传或关联商品' })
@@ -412,7 +446,6 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       reportStage('新开投稿页重试发布', {
         message: '旧投稿页未点击发布；正在同账号新开页面重新上传并核对'
       })
-      retriedOnFreshPage = true
       preparedScreenshotPath = ''
       submitted = await commandManagedBrowser('prepare-douyin-publish', {
         accountId: task.account_id,
@@ -487,16 +520,26 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
     console.info(`[自动发布] 任务 #${task.id} 已保存平台状态：${platformStatus}`)
   } catch (error) {
     const message = `${stage}失败：${error instanceof Error ? error.message : String(error)}`
-    const submitFailure = task && submissionStarted
+    const submitFailure = task && (submissionStarted || uploadStarted)
       ? readCreatorPublishFailure(failedSubmissionResult ?? error, task.id, task.account_id, task.product_id)
       : undefined
-    const freshFailure = retriedOnFreshPage ? submitFailure : undefined
+    let failureStatus: string | undefined
+    let nextSchedule = ''
     if (submitFailure?.screenshotPath) preparedScreenshotPath = submitFailure.screenshotPath
     if (task) {
       try {
-        if (submissionStarted) {
+        if ((submissionStarted || !failureCheckpointSaved && uploadStarted) && submitFailure?.preSubmitBlock) {
+          const saved = await runQueueCommand(
+            'pre-submit-block', '--id', String(task.id), '--from-status', submissionStarted ? 'submitting' : 'uploading',
+            '--result', submitFailure.preSubmitBlock, '--error', message,
+            ...(preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : [])
+          )
+          failureStatus = submitFailure.preSubmitBlock === 'platform_quota' ? 'not_uploaded' : 'isolated'
+          failureCheckpointSaved = saved.ok === true && saved.id === task.id && saved.platformStatus === failureStatus
+          if (failureCheckpointSaved && typeof saved.scheduleAt === 'string') nextSchedule = saved.scheduleAt
+        } else if (submissionStarted) {
           // A timeout can lose both progress and the final result. Only a matching negative receipt reopens submission.
-          const failureStatus = submitFailure?.confirmedNotSubmitted
+          failureStatus = submitFailure?.confirmedNotSubmitted
             ? 'uploaded_waiting_publish'
             : 'submission_uncertain'
           const checkpoint = await runQueueCommand(
@@ -506,7 +549,7 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
           failureCheckpointSaved = checkpoint.ok === true && checkpoint.id === task.id &&
             checkpoint.platformStatus === failureStatus
         } else if (!failureCheckpointSaved && uploadStarted) {
-          const failureStatus = submissionMayHaveBeenAttempted || (finalSubmitStageReached && !submissionAttemptKnown)
+          failureStatus = submissionMayHaveBeenAttempted || (finalSubmitStageReached && !submissionAttemptKnown)
             ? 'submission_uncertain'
             : finalSubmitStageReached
               ? 'uploaded_waiting_publish'
@@ -515,7 +558,8 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
             'upload-finish', '--id', String(task.id), '--status', failureStatus, '--error', message,
             ...(typeof preparedScreenshotPath === 'string' && preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : [])
           )
-          failureCheckpointSaved = checkpoint.ok === true && checkpoint.platformStatus === failureStatus
+          failureCheckpointSaved = checkpoint.ok === true && checkpoint.id === task.id &&
+            checkpoint.platformStatus === failureStatus
         } else {
           const checkpoint = await runQueueCommand('auto-hold', '--id', String(task.id), '--error', message)
           failureCheckpointSaved = checkpoint.ok === true && checkpoint.held === true
@@ -525,17 +569,21 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       }
     }
     if (task || requestedQueueId !== undefined) {
+      const classification = task && (uploadStarted || submissionStarted)
+        ? publishRecoveryFailureClassification(submitFailure, failureCheckpointSaved, failureStatus)
+        : undefined
       broadcastProgress({
-        state: 'failed',
+        state: nextSchedule ? 'warning' : 'failed',
         queueId: task?.id ?? requestedQueueId,
         accountId: task?.account_id,
         productName: task?.product_name,
         stage: `${stage}失败`,
-        message: freshFailure && !failureCheckpointSaved ? `${message}；队列检查点未确认保存` : message,
+        message: nextSchedule ? `平台发布额度已满，原任务顺延至 ${nextSchedule.replace('T', ' ')}。`
+          : classification === 'CREATOR_FRESH_CHECKPOINT_FAILED' ? `${message}；队列检查点未确认保存` : message,
         percent: undefined,
         indeterminate: false,
         error: message,
-        classification: freshFailure && freshPageFailureClassification(freshFailure, failureCheckpointSaved)
+        classification
       })
     }
     // 单项任务已隔离时继续调度；只有队列级故障或隔离检查点无法落库时暂停，防止原任务被重复执行。
@@ -890,10 +938,11 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     console.info(`[手动重发] 任务 #${queueId} 已保存平台状态：${platformStatus}`)
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
-    const submitFailure = task && (route === 'submit' || publishDuringPreparation || finalSubmitStageReached)
+    const submitFailure = task && (route === 'submit' || route === 'resume_upload' || route === 'upload_new')
       ? readCreatorPublishFailure(failedSubmissionResult ?? error, queueId, task.accountId, task.productId)
       : undefined
-    const freshFailure = retriedOnFreshPage ? submitFailure : undefined
+    const recoveryFailure = retriedOnFreshPage || submitFailure?.layoutBlocked ? submitFailure : undefined
+    let failureStatus: string | undefined
     if (submitFailure?.screenshotPath) screenshotPath = submitFailure.screenshotPath
     const missingPost = (route === 'resume_upload' &&
       /没有找到(?:本账号)?现有(?:的)?创作者中心视频页|未能确认已有视频预览/.test(reason)) ||
@@ -901,36 +950,45 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     const message = `${stage}失败：${reason}`
     if (route && !checkpointSaved) {
       try {
-        if (route === 'submit') {
-          const failureStatus = submitFailure?.confirmedNotSubmitted ? 'uploaded_waiting_publish' : 'submission_uncertain'
+        if (task && submitFailure?.preSubmitBlock &&
+            (task.autoPublish || submitFailure.preSubmitBlock === 'product_unavailable')) {
+          const saved = await runQueueCommand(
+            'pre-submit-block', '--id', String(queueId), '--from-status', route === 'submit' ? 'submitting' : 'uploading',
+            '--result', submitFailure.preSubmitBlock, '--error', message,
+            ...(screenshotPath ? ['--screenshot-path', screenshotPath] : [])
+          )
+          failureStatus = submitFailure.preSubmitBlock === 'platform_quota' ? 'not_uploaded' : 'isolated'
+          checkpointSaved = saved.ok === true && saved.id === queueId && saved.platformStatus === failureStatus
+        } else if (route === 'submit') {
+          failureStatus = submitFailure?.confirmedNotSubmitted ? 'uploaded_waiting_publish' : 'submission_uncertain'
           const saved = await runQueueCommand(
             'submit-finish', '--id', String(queueId), '--status', failureStatus, '--error', message,
             ...(screenshotPath ? ['--screenshot-path', screenshotPath] : [])
           )
           checkpointSaved = saved.ok === true && saved.id === queueId && saved.platformStatus === failureStatus
         } else if (route === 'resume_upload' || route === 'upload_new') {
-          const failureStatus = submitFailure && !submitFailure.confirmedNotSubmitted
+          failureStatus = (publishDuringPreparation || finalSubmitStageReached) && submitFailure && !submitFailure.confirmedNotSubmitted
             ? 'submission_uncertain'
             : finalSubmitStageReached ? 'uploaded_waiting_publish' : 'needs_review'
           const saved = await runQueueCommand(
             'upload-finish', '--id', String(queueId), '--status', failureStatus, '--error', message,
             ...(screenshotPath ? ['--screenshot-path', screenshotPath] : [])
           )
-          checkpointSaved = saved.ok === true
+          checkpointSaved = saved.ok === true && saved.id === queueId && saved.platformStatus === failureStatus
         }
       } catch (writeError) {
         console.error(`[手动重发] 任务 #${queueId} 失败检查点无法保存：${String(writeError)}`)
       }
     }
-    const canConfirmNoDraft = !freshFailure && missingPost && checkpointSaved &&
+    const canConfirmNoDraft = !recoveryFailure && missingPost && checkpointSaved &&
       (!submitFailure || submitFailure.confirmedNotSubmitted)
     broadcastProgress({
       state: 'failed', queueId, accountId: task?.accountId, productName: task?.productName,
       stage: `${stage}失败`,
       message: checkpointSaved || !route ? message : `${message}；失败检查点保存失败，请先核对队列状态`,
       error: message, percent: undefined, indeterminate: false,
-      classification: freshFailure
-        ? freshPageFailureClassification(freshFailure, checkpointSaved)
+      classification: recoveryFailure || submitFailure?.preSubmitBlock || failureStatus === 'submission_uncertain'
+        ? publishRecoveryFailureClassification(submitFailure, checkpointSaved, failureStatus)
         : canConfirmNoDraft ? 'MANUAL_RETRY_EXISTING_POST_NOT_FOUND' : undefined,
       canConfirmNoDraft
     })
@@ -1020,7 +1078,7 @@ async function runSchedulerCycle(): Promise<void> {
   }, delayMs)
 }
 
-/** 客户端启动后立即补查逾期任务；其后按本机随机错峰间隔串行轮询。 */
+/** 按随机错峰间隔串行轮询本次启动后到点的计划。 */
 export function startAutoPublisher(): void {
   if (timer) return
   stopped = false

@@ -433,8 +433,11 @@ const qianchuan = {
   apiAwemes: (advertiserId: string): Promise<Array<{ id: string; name: string }>> => ipcRenderer.invoke('qianchuan:api:awemes', advertiserId),
   apiVerifyVideo: (path: string): Promise<{ ok: boolean; path: string; bytes?: number; reason?: string }> => ipcRenderer.invoke('qianchuan:api:verifyVideo', path),
   /** 打开千川登录页；可提供绑定的抖音账号以复用百应使用的 Chrome profile */
-  openLogin: (qcId: number): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }> =>
-    ipcRenderer.invoke('qianchuan:openLogin', qcId),
+  openLogin: (accountId: number, workflow?: { advertiserId: string; principalAccountId: number; tabId?: string }): Promise<{
+    ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number
+    workflowTabId?: string; loginRequired?: boolean; error?: string
+  }> =>
+    ipcRenderer.invoke('qianchuan:openLogin', accountId, workflow),
 
   checkLogin: (qcId: number): Promise<AccountLoginState> =>
     ipcRenderer.invoke('qianchuan:checkLogin', qcId),
@@ -458,6 +461,8 @@ const qianchuan = {
   enqueueUpload: (params: { accountId: number; assetIds: number[]; qianchuanAccountId: number }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:upload:enqueue', params),
   runUpload: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:upload:run', jobId),
+  runUploadBatch: (jobIds: number[]): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:upload:runBatch', jobIds),
   retrySafeUpload: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:upload:retrySafe', jobId),
   reviewUploadAbsent: (params: { id: number; note: string }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:upload:reviewAbsent', params),
@@ -473,8 +478,12 @@ const qianchuan = {
   setPostPublishEnabled: (enabled: boolean): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:postPublish:setEnabled', enabled),
   postPublishRuns: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:runs'),
-  retryPostPublishRun: (queueId: number): Promise<Record<string, unknown>> =>
-    ipcRenderer.invoke('qianchuan:postPublish:retry', queueId),
+  checkPostPublishTargets: (
+    queueIds: number[], target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
+  ): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:checkTargets', queueIds, target),
+  retryPostPublishRun: (
+    queueId: number, target?: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
+  ): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:retry', queueId, target),
   planSettings: (qcId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:settings', qcId),
   savePlanSettings: (params: { qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:saveSettings', toPlainIpcPayload(params)),
@@ -496,8 +505,8 @@ const qianchuan = {
   retryBlockedPlan: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:retryBlocked', jobId),
   resolvePlan: (params: { id: number; present: boolean; note: string; remotePlanId?: string }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:resolve', toPlainIpcPayload(params)),
-  scanViolations: (qcId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:violations:scan', qcId),
-  prepareViolationDeletion: (params: { qianchuanAccountId: number; ids: string[] }): Promise<Record<string, unknown>> =>
+  scanViolations: (target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:violations:scan', toPlainIpcPayload(target)),
+  prepareViolationDeletion: (params: { target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }; ids: string[] }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:violations:prepare', toPlainIpcPayload(params)),
   violationBatch: (batchId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:violations:batch', batchId),
   violationHistory: (qcId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:violations:history', qcId),

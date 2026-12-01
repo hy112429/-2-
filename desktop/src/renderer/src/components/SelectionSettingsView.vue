@@ -22,6 +22,8 @@ import {
   CANDIDATE_POOL_START_PERCENT,
   hasBatchCandidatePoolReachedThreshold,
   hasPreparedBatchVideo,
+  batchPublicationProgress,
+  remainingBatchPublishSlots,
   buildSelectionCategoryPlan,
   canAutoResumeSelection,
   compareRecoverySettings,
@@ -40,6 +42,7 @@ import {
   runSequentialSelectionBatch,
   selectCandidateIdsForAccount,
   type SelectionAccountResult,
+  type SelectionBatchOutcome,
   type SelectionAccountState
 } from '../utils/selection_batch'
 
@@ -504,7 +507,7 @@ const DEFAULTS = {
   bannedWords: [...DEFAULT_BANNED_WORDS],
   bannedWordsSeedVersion: 2,
   execution: { publishMode: '自动', pinTime: '', randomIntervalMin: 1, randomIntervalMax: 5 },
-  quota: { perProductVideos: 10, perAccountProducts: 5, perAccountVideos: 50 }
+  quota: { perProductVideos: 10, perAccountVideos: 50 }
 }
 
 const busy = ref(false)
@@ -544,6 +547,7 @@ let selectionProgressFlushTimer: number | null = null
 let pendingSelectionProgressUpdate: (() => void) | null = null
 let selectionViewUnmounted = false
 let stopSelectionCooldownExpired: (() => void) | undefined
+let sessionSelectionBatchId: string | null = null
 let automaticResumeBatchId: string | null = null
 let automaticResumeAccountId: number | null = null
 let candidatePoolResumeTimer: number | null = null
@@ -654,8 +658,30 @@ function poolSourceCounts(rows: SelectionCandidate[]): Record<string, number> {
 
 function hasStartedSelectionConsumer(batch: SelectionRecoveryBatch): boolean {
   return batch.accounts.some((account) => account.sourcePoolState?.batchPoolAdmitted === true ||
-    account.state === 'completed' || (account.completed ?? []).some((item) =>
+    account.state === 'completed' ||
+    (account.completed ?? []).some((item) =>
       item.cartAttempted === true || item.cartAdded === true || Boolean(item.publishQueueTaskId)))
+}
+
+// 两种画幅各有 300 秒的单次上限和一次重试，另留 1 分钟给引擎启动和收尾。
+const DETAIL_VIDEO_ENGINE_TIMEOUT_MS = 21 * 60_000
+const RETRYABLE_DETAIL_VIDEO_TIMEOUT = /；图转视频失败：(Command '\[[^\r\n]*ffmpeg(?:\.exe)?['"][^\r\n]* timed out after 300 seconds|(?:9:16|1:1) 视频第 2 次转码超过 300 秒，已用完一次重试。[\s\S]*)$/i
+
+function hasRetryableDetailVideoTimeout(item: Record<string, unknown>): boolean {
+  return item.cartAdded === true && item.skipped !== true && item.videoProcessingFailed === true &&
+    /^\d{8,20}$/.test(String(item.productId ?? '')) &&
+    typeof item.video9x16 !== 'string' && !item.publishQueueTaskId &&
+    item.publishQueueStatus !== 'published' && item.publishQueueUnknown !== true && !item.publishQueueError &&
+    typeof item.outputDir === 'string' && Boolean(item.outputDir.trim()) &&
+    Array.isArray(item.imagePaths) && item.imagePaths.some((path) => typeof path === 'string' && path.trim()) &&
+    RETRYABLE_DETAIL_VIDEO_TIMEOUT.test(String(item.status ?? ''))
+}
+
+function hasBatchVideoToPrepare(item: Record<string, unknown>): boolean {
+  return hasRetryableDetailVideoTimeout(item) ||
+    (item.cartAdded === true && item.skipped !== true && !item.publishQueueTaskId &&
+      item.publishQueueUnknown !== true && item.publishPermanentFailure !== true &&
+      item.publishQueueStatus !== 'published' && item.videoProcessingFailed !== true)
 }
 
 function summarizeAccountCheckpoint(account: SelectionRecoveryAccount) {
@@ -933,7 +959,7 @@ function armSelectionCooldown(seconds: number, deadlineOverride?: number): void 
   selectionCooldownDeadline = deadlineOverride ?? Date.now() + selectionCooldownRemaining.value * 1000
   const deadline = selectionCooldownDeadline
   const batchId = recoveryBatch.value?.batchId
-  if (batchId && !props.dialogOnly) {
+  if (batchId && batchId === sessionSelectionBatchId && !props.dialogOnly) {
     void window.api.selectionCooldown.schedule({ batchId, deadline }).then((result) => {
       void window.api.selectionCooldown.trace({
         batchId,
@@ -1008,7 +1034,7 @@ function acknowledgeSelectionCooldownEvent(
 }
 
 function onSelectionCooldownExpired(event: { batchId: string; deadline: number; sendCount: number }): void {
-  if (props.dialogOnly || manualPausePending()) {
+  if (props.dialogOnly || event.batchId !== sessionSelectionBatchId || manualPausePending()) {
     acknowledgeSelectionCooldownEvent(event)
     return
   }
@@ -1184,10 +1210,14 @@ function restoreSelectionCooldown(batch: SelectionRecoveryBatch | null): boolean
     autoResumeAccountId.value = null
     return false
   }
-  autoResumeAccountId.value = limitedAccount.accountId
   const duration = toUserSelectionError(limitedAccount.error).cooldownSeconds ?? 60
   const updatedAt = limitedAccount.updatedAt ? Date.parse(limitedAccount.updatedAt) : Number.NaN
   const deadline = Number.isFinite(updatedAt) ? updatedAt + duration * 1000 : Date.now() + duration * 1000
+  if (batch?.batchId !== sessionSelectionBatchId) {
+    if (deadline > Date.now()) armSelectionCooldown(Math.ceil((deadline - Date.now()) / 1000), deadline)
+    return true
+  }
+  autoResumeAccountId.value = limitedAccount.accountId
   const currentIntent = cooldownAutoResumeIntent.value
   const sameIntent = Boolean(currentIntent && batch && currentIntent.batchId === batch.batchId &&
     currentIntent.accountId === limitedAccount.accountId)
@@ -1350,17 +1380,75 @@ async function pauseBatchAtSafeBoundary(batchId: string, stage: string): Promise
 const activeQuotaPool = computed(() => recoveryBatch.value?.payload.candidatePool as BatchCandidatePool | undefined)
 const activePoolSearch = ref('')
 const activePoolPage = ref(1)
-const activePoolPageSize = 20
+const activePoolPageSizeKey = 'touguang.activeCandidatePoolPageSize'
+const activePoolPageSize = ref(readActivePoolPageSize() ?? 20)
+const activePoolPageSizeInput = ref(String(activePoolPageSize.value))
+const activePoolPageSizeError = ref('')
+const activePoolList = ref<HTMLUListElement | null>(null)
+const activePoolFirstVisibleRow = ref(0)
+const activePoolRowHeight = 52
+// 列表最多高 320px。多预留一行覆盖半行，再在滚动区域两端预渲染少量商品。
+const activePoolViewportRows = Math.ceil(320 / activePoolRowHeight) + 1
+const activePoolOverscanRows = 5
 const activePoolFilteredItems = computed(() => {
   const keyword = activePoolSearch.value.trim().toLocaleLowerCase('zh-CN')
   const rows = activeQuotaPool.value?.rows ?? []
   return keyword ? rows.filter((item) => item.productId.includes(keyword) || item.title.toLocaleLowerCase('zh-CN').includes(keyword)) : rows
 })
-const activePoolPageCount = computed(() => Math.max(1, Math.ceil(activePoolFilteredItems.value.length / activePoolPageSize)))
-const activePoolVisibleItems = computed(() => activePoolFilteredItems.value.slice(
-  (activePoolPage.value - 1) * activePoolPageSize, activePoolPage.value * activePoolPageSize))
-watch(activePoolSearch, () => { activePoolPage.value = 1 })
-watch(activeQuotaPool, () => { activePoolPage.value = 1 })
+const activePoolPageCount = computed(() => Math.max(1, Math.ceil(activePoolFilteredItems.value.length / activePoolPageSize.value)))
+const activePoolPageStart = computed(() => (activePoolPage.value - 1) * activePoolPageSize.value)
+const activePoolPageItems = computed(() => activePoolFilteredItems.value.slice(
+  activePoolPageStart.value, activePoolPageStart.value + activePoolPageSize.value))
+const activePoolWindow = computed(() => {
+  const count = activePoolPageItems.value.length
+  const firstVisible = Math.min(activePoolFirstVisibleRow.value, Math.max(0, count - activePoolViewportRows + 1))
+  const start = Math.max(0, firstVisible - activePoolOverscanRows)
+  const end = Math.min(count, firstVisible + activePoolViewportRows + activePoolOverscanRows)
+  return { start, items: activePoolPageItems.value.slice(start, end), trailingRows: count - end }
+})
+
+function parseActivePoolPageSize(value: string | null): number | null {
+  const text = value?.trim() ?? ''
+  const count = Number(text)
+  return /^\d+$/.test(text) && Number.isInteger(count) && count >= 1 && count <= 10000 ? count : null
+}
+
+function readActivePoolPageSize(): number | null {
+  try { return parseActivePoolPageSize(window.localStorage.getItem(activePoolPageSizeKey)) }
+  catch { return null }
+}
+
+function applyActivePoolPageSize(): void {
+  const count = parseActivePoolPageSize(activePoolPageSizeInput.value)
+  if (count === null) {
+    activePoolPageSizeError.value = '请输入 1–10000 的整数。'
+    return
+  }
+  activePoolPageSizeError.value = ''
+  activePoolPageSizeInput.value = String(count)
+  activePoolPageSize.value = count
+  activePoolPage.value = 1
+  resetActivePoolScroll()
+  try { window.localStorage.setItem(activePoolPageSizeKey, String(count)) }
+  catch { /* 本次设置仍然生效。 */ }
+}
+
+function resetActivePoolScroll(): void {
+  activePoolFirstVisibleRow.value = 0
+  if (activePoolList.value) activePoolList.value.scrollTop = 0
+}
+
+function onActivePoolScroll(event: Event): void {
+  const list = event.currentTarget as HTMLUListElement
+  activePoolFirstVisibleRow.value = Math.floor(Math.max(0, list.scrollTop) / activePoolRowHeight)
+}
+
+watch([activePoolSearch, () => recoveryBatch.value?.batchId], () => {
+  activePoolPage.value = 1
+  resetActivePoolScroll()
+})
+watch(activePoolPageCount, (pages) => { activePoolPage.value = Math.min(activePoolPage.value, pages) })
+watch([activePoolPage, activePoolList], resetActivePoolScroll)
 const savedLocalPools = ref<SavedLocalCandidatePool[]>([])
 const savedLocalPoolLoading = ref(false)
 const savedPoolBrowserBatchId = ref<string | null>(null)
@@ -1769,25 +1857,28 @@ function clearSelectionRefillTimer(): void {
   selectionRefillTimer = null
 }
 
-/** 只读取当前批次已落盘的补齐时间；重启后仍从同一账号检查点继续。 */
+/** 已落盘的单条投稿待核对不阻塞批次恢复。 */
 function freshPublishRecoveryBlock(batch: Pick<SelectionRecoveryBatch, 'accounts'> | null): string {
   return batch?.accounts.find((account) => {
     if (account.stage !== 'video_pending' || account.state === 'completed') return false
     const error = String(account.error ?? '')
-    return /^(CREATOR_FRESH_SUBMISSION_UNCERTAIN|CREATOR_FRESH_CHECKPOINT_FAILED)：/.test(error) ||
-      (error.startsWith('CREATOR_LAYOUT_BLOCKED：') && error.includes('账号浏览器关闭失败：'))
+    return error.startsWith('CREATOR_FRESH_CHECKPOINT_FAILED：') || error.includes('账号浏览器关闭失败：')
   })?.error ?? ''
 }
 
 function scheduleSelectionRefill(batch: SelectionRecoveryBatch | null): void {
   clearSelectionRefillTimer()
-  if (!batch || props.dialogOnly || manualPausePending() || batch.state !== 'needs_retry') return
-  if (freshPublishRecoveryBlock(batch) || batch.accounts.some((account) => String(account.error ?? '').includes('账号浏览器关闭失败') ||
-    (account.state === 'failed' && !requiresManualAccountRecovery(account)))) return
+  if (!batch || batch.batchId !== sessionSelectionBatchId || props.dialogOnly ||
+      manualPausePending() || batch.state !== 'needs_retry') return
+  if (freshPublishRecoveryBlock(batch) || batch.accounts.some((account) => {
+    const error = String(account.error ?? '')
+    const savedSubmissionReview = account.stage === 'video_pending' && error.startsWith('CREATOR_FRESH_SUBMISSION_UNCERTAIN：')
+    return error.includes('账号浏览器关闭失败') ||
+      (account.state === 'failed' && !savedSubmissionReview && !requiresManualAccountRecovery(account))
+  })) return
   const pending = batch.accounts.filter((account) => account.state === 'needs_retry' &&
     !String(account.error ?? '').startsWith(COLLECTOR_WAIT_NOTICE) &&
     Number(account.sourcePoolState?.refillRound ?? 0) >= 1 &&
-    Number(account.sourcePoolState?.refillRound ?? 0) <= MAX_SELECTION_REFILL_ROUNDS &&
     Number.isFinite(Date.parse(account.sourcePoolState?.refillRetryAt ?? '')))
     .sort((left, right) => Date.parse(left.sourcePoolState!.refillRetryAt!) -
       Date.parse(right.sourcePoolState!.refillRetryAt!) || left.accountId - right.accountId)
@@ -1827,7 +1918,7 @@ function scheduleSelectionRefill(batch: SelectionRecoveryBatch | null): void {
     })().catch((cause) => {
       error.value = '补齐轮自动启动失败：' + conciseFailureMessage(cause)
     })
-  }, Math.max(1_000, retryAt - Date.now()))
+  }, Math.min(2_147_483_647, Math.max(1_000, retryAt - Date.now())))
 }
 
 async function finishUnchangedSelectionRefill(
@@ -1944,7 +2035,8 @@ async function canResumePendingCandidatePool(batch: SelectionRecoveryBatch, pool
 function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchCandidatePool): void {
   clearCandidatePoolResumeTimer()
   const readyAccountRecovery = hasStaleReadyPoolAccount(batch, pool)
-  if (props.dialogOnly || manualPauseRequested.value || batchIsManuallyPaused(batch) || batch.state !== 'needs_retry' ||
+  if (batch.batchId !== sessionSelectionBatchId || props.dialogOnly || manualPauseRequested.value ||
+      batchIsManuallyPaused(batch) || batch.state !== 'needs_retry' ||
       !batch.accounts.some((item) => item.state === 'queued' ||
         (item.state === 'needs_retry' && !Number(item.sourcePoolState?.refillRound ?? 0) && !requiresManualAccountRecovery(item))) ||
       freshPublishRecoveryBlock(batch) || (pool.status !== 'collecting' && !readyAccountRecovery) ||
@@ -2011,7 +2103,8 @@ function cooldownAutoResumeDecision(intent: CooldownAutoResumeIntent) {
 }
 
 function scheduleCooldownAutoResume(): boolean {
-  if (manualPausePending()) {
+  const batchIdForSession = recoveryBatch.value?.batchId
+  if (!batchIdForSession || batchIdForSession !== sessionSelectionBatchId || manualPausePending()) {
     clearAutoResumeTimer()
     return false
   }
@@ -2195,20 +2288,38 @@ const filterCatalogUpdatedAt = ref('')
 const defaultDownloadRoot = ref('')
 const browserVisible = ref(false)
 const settingsScrollRef = ref<HTMLElement | null>(null)
-function jumpToSelectionSection(sectionId: string): void {
-  const container = settingsScrollRef.value
-  const target = container?.querySelector<HTMLElement>(`#${sectionId}`)
-  if (!container || !target) return
-  if (target instanceof HTMLDetailsElement) target.open = true
-  if (sectionId === 'account-filters') {
-    const nested = target.querySelector<HTMLDetailsElement>('details.filter-card')
-    if (nested) nested.open = true
+const settingsSections = [
+  { key: 'target', label: '本批目标' },
+  { key: 'pool', label: '候选池设置' },
+  { key: 'filters', label: '商品筛选' },
+  { key: 'advanced', label: '高级设置' }
+] as const
+type SelectionSettingsSection = typeof settingsSections[number]['key'] | 'pools'
+const settingsSection = ref<SelectionSettingsSection>('target')
+const editingAccountPublishTargets = computed(() =>
+  !props.dialogOnly && activeTab.value === '账号个性化' && settingsSection.value === 'target')
+
+function showSettingsSection(section: SelectionSettingsSection): void {
+  if (section === 'pools') {
+    const savedPageSize = readActivePoolPageSize()
+    if (savedPageSize !== null && savedPageSize !== activePoolPageSize.value) {
+      activePoolPageSize.value = savedPageSize
+      activePoolPageSizeInput.value = String(savedPageSize)
+      activePoolPageSizeError.value = ''
+      activePoolPage.value = 1
+      resetActivePoolScroll()
+    }
   }
-  container.scrollTo({
-    top: container.scrollTop + target.getBoundingClientRect().top - container.getBoundingClientRect().top - 44,
-    behavior: 'smooth'
-  })
+  settingsSection.value = section
+  settingsScrollRef.value?.scrollTo({ top: 0 })
 }
+
+function changeSettingsScope(scope: typeof activeTab.value): void {
+  if (scope === activeTab.value) return
+  activeTab.value = scope
+  showSettingsSection('target')
+}
+
 const browserProfileKey = computed(() => accountId.value !== null ? `account-${accountId.value}` : 'general')
 const global = reactive(structuredClone(DEFAULTS))
 const globalFilterSettings = computed<SelectionFilterSettings>({
@@ -2239,15 +2350,45 @@ const accountDraft = reactive({
   excludedCategorySelection: { level1: [] as string[], level2: [] as string[], level3: [] as string[] },
   browserProfilePath: '',
   downloadPath: '',
-  dailyQuotaOverride: { enabled: false, perAccountProducts: 5, perAccountVideos: 50 }
+  dailyQuotaOverride: { enabled: false, perAccountVideos: 50 }
 })
 const accountFilterOverridesEnabled = ref(false)
 const accountFilterDraft = ref<SelectionFilterSettings>(createSelectionFilterSettings())
+const accountPublishTargetOverride = ref<number | null>(null)
+const savedAccountPublishTarget = ref<number | null>(null)
+const loadedSettingsAccountId = ref<number | null>(null)
+const readingSettingsAccountId = ref<number | null>(null)
+let accountSettingsLoadVersion = 0
+const accountSettingsReady = computed(() => accountId.value !== null && accountId.value === loadedSettingsAccountId.value)
+interface AccountPublishTargetDraft {
+  accountId: number
+  savedTarget: number | null
+  target: number | null
+}
+const accountPublishTargetDrafts = ref<AccountPublishTargetDraft[]>([])
+const accountPublishTargetsLoading = ref(false)
+const accountPublishTargetsError = ref('')
+const accountPublishTargetRows = computed(() => {
+  const drafts = new Map(accountPublishTargetDrafts.value.map((draft) => [draft.accountId, draft]))
+  return selectionScopeAccounts.value.flatMap((account) => {
+    const draft = drafts.get(account.id)
+    return draft ? [{ account, draft }] : []
+  })
+})
+const changedAccountPublishTargets = computed(() => accountPublishTargetRows.value
+  .map(({ draft }) => draft).filter((draft) => draft.target !== draft.savedTarget))
+const selectionSettingsSaveDisabled = computed(() => busy.value || (
+  activeTab.value === '账号个性化' && (editingAccountPublishTargets.value
+    ? accountPublishTargetsLoading.value || Boolean(accountPublishTargetsError.value) || !changedAccountPublishTargets.value.length
+    : !accountSettingsReady.value)
+))
+const selectionSettingsSaveLabel = computed(() => busy.value ? '保存中…' : activeTab.value === '通用设置'
+  ? '保存默认设置' : editingAccountPublishTargets.value ? '保存账号目标' : '保存账号设置')
 const savedAccountPaths = reactive({ browserProfilePath: '', downloadPath: '' })
-const accountPathsHaveUnsavedChanges = computed(() =>
+const accountPathsHaveUnsavedChanges = computed(() => accountSettingsReady.value && (
   accountDraft.browserProfilePath !== savedAccountPaths.browserProfilePath ||
   accountDraft.downloadPath !== savedAccountPaths.downloadPath
-)
+))
 const bannedWordsText = ref(DEFAULT_BANNED_WORDS.join('\n'))
 const bannedWordsDialogOpen = ref(false)
 
@@ -2316,6 +2457,11 @@ interface ProductPublishLock {
   taskIds: number[]
   queueStatuses: string[]
   platformStatuses: string[]
+  scheduleTimes: string[]
+  permanentFailures: boolean[]
+  legacyPlatformQuota: boolean[]
+  autoPublish: boolean[]
+  deferredSubmissions: boolean[]
 }
 
 async function loadProductPublishLocks(accountId: number, productIds: readonly string[]): Promise<Map<string, ProductPublishLock>> {
@@ -2332,7 +2478,53 @@ async function loadProductPublishLocks(accountId: number, productIds: readonly s
     .map((lock) => [lock.productId, lock]))
 }
 
-function productPublishLockLabel(lock: ProductPublishLock): string {
+async function refreshBatchPublishCheckpoints(account: SelectionRecoveryAccount): Promise<boolean> {
+  const items = (account.completed ?? []).filter((item) => item.cartAdded === true &&
+    Number.isInteger(item.publishQueueTaskId) && ![38, 39, 42].includes(Number(item.publishQueueTaskId)))
+  if (!items.length) return false
+  const locks = await loadProductPublishLocks(account.accountId, items.map((item) => String(item.productId ?? '')))
+  let changed = false
+  for (const item of items) {
+    const lock = locks.get(String(item.productId ?? ''))
+    const queueId = Number(item.publishQueueTaskId)
+    if (!lock) continue
+    const index = lock.taskIds.indexOf(queueId)
+    if (index < 0) continue
+    const queueStatus = lock.queueStatuses[index]
+    let platformStatus = lock.platformStatuses[index]
+    let scheduleAt = lock.scheduleTimes?.[index] ?? ''
+    const permanentFailure = lock.permanentFailures?.[index] === true
+    if (lock.legacyPlatformQuota?.[index] && lock.autoPublish?.[index] && queueStatus === 'scheduled') {
+      const restored = await runEngine('publish_queue.py', [
+        '--db', DB_PATH, 'pre-submit-block', '--id', String(queueId), '--from-status', 'needs_review',
+        '--result', 'platform_quota', '--error', ''
+      ])
+      if (restored.ok === true && restored.id === queueId && restored.platformStatus === 'not_uploaded' &&
+          typeof restored.scheduleAt === 'string') {
+        platformStatus = 'not_uploaded'
+        scheduleAt = restored.scheduleAt
+      }
+    }
+    const ready = queueStatus === 'scheduled' &&
+      (platformStatus === 'not_uploaded' || lock.deferredSubmissions?.[index] === true) && lock.autoPublish?.[index] === true &&
+      Number.isFinite(Date.parse(scheduleAt)) && Date.parse(scheduleAt) <= Date.now() &&
+      typeof item.video9x16 === 'string' && Boolean(item.video9x16.trim())
+    const status = platformStatus === 'not_uploaded' ? queueStatus : platformStatus
+    if (item.publishQueueStatus !== status || item.publishScheduleAt !== scheduleAt ||
+        item.publishPermanentFailure !== permanentFailure || item.batchVideoReady !== ready) {
+      Object.assign(item, { publishQueueStatus: status, publishScheduleAt: scheduleAt, publishPermanentFailure: permanentFailure, batchVideoReady: ready })
+      changed = true
+    }
+    if ((platformStatus === 'published' || platformStatus === 'not_uploaded') && (item.publishQueueError || item.publishQueueUnknown)) {
+      delete item.publishQueueError
+      delete item.publishQueueUnknown
+      changed = true
+    }
+  }
+  return changed
+}
+
+function productPublishLockLabel(lock: Pick<ProductPublishLock, 'taskIds' | 'platformStatuses'>): string {
   const taskIds = Array.isArray(lock.taskIds) ? lock.taskIds : []
   const platformStatuses = Array.isArray(lock.platformStatuses) ? lock.platformStatuses : []
   const taskText = taskIds.length ? `队列任务 #${taskIds.join('、')}` : '已有发布队列任务'
@@ -2592,7 +2784,6 @@ async function loadGlobal(): Promise<void> {
   }
   global.quota = {
     perProductVideos: positiveQuota(savedQuota.perProductVideos, defaultQuota.perProductVideos),
-    perAccountProducts: positiveQuota(savedQuota.perAccountProducts, defaultQuota.perAccountProducts),
     perAccountVideos: positiveQuota(savedQuota.perAccountVideos, defaultQuota.perAccountVideos)
   }
   global.poolPriority = [...((settings.poolPriority as string[] | undefined) ?? cloneDefault().poolPriority)]
@@ -2627,6 +2818,7 @@ async function refreshSelectionAccounts(announce = true): Promise<void> {
     if (announce) {
       notice.value = `账号列表已刷新：${accounts.value.length} 个。未保存的通用设置保持不变；新账号可继承通用设置，也可单独覆盖。`
     }
+    if (editingAccountPublishTargets.value) await loadAccountPublishTargets()
   } catch (cause) {
     const message = `刷新账号列表失败：${String(cause instanceof Error ? cause.message : cause)}`
     if (announce || !error.value) error.value = message
@@ -2636,10 +2828,100 @@ async function refreshSelectionAccounts(announce = true): Promise<void> {
   }
 }
 
+function validAccountPublishTarget(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 10
+}
+
+async function loadAccountPublishTargets(): Promise<void> {
+  if (accountPublishTargetsLoading.value) return
+  accountPublishTargetsLoading.value = true
+  accountPublishTargetsError.value = ''
+  try {
+    const result = await runEngine('selection_settings.py', ['--db', DB_PATH, 'publish-targets', 'list'])
+    if (result.ok !== true || !Array.isArray(result.targets)) throw new Error('读取账号发布目标失败')
+    const savedRows = result.targets as Array<{ accountId: number; target: number | null }>
+    const previous = new Map(accountPublishTargetDrafts.value.map((draft) => [draft.accountId, draft]))
+    let changedExternally = false
+    accountPublishTargetDrafts.value = savedRows.map(({ accountId, target }) => {
+      const draft = previous.get(accountId)
+      if (draft && draft.savedTarget === target) return draft
+      if (draft && draft.target !== draft.savedTarget && draft.target !== target) changedExternally = true
+      return { accountId, savedTarget: target, target }
+    })
+    if (changedExternally) notice.value = '部分账号的发布目标已有更新，已显示最新值。请核对后再保存。'
+  } catch (cause) {
+    accountPublishTargetsError.value = String(cause instanceof Error ? cause.message : cause)
+  } finally {
+    accountPublishTargetsLoading.value = false
+  }
+}
+
+async function saveAccountPublishTargets(): Promise<boolean> {
+  if (selectionSettingsSaveDisabled.value) return false
+  const changes = changedAccountPublishTargets.value.map(({ accountId, target, savedTarget }) => ({
+    accountId, target, expectedTarget: savedTarget
+  }))
+  const invalid = changes.find((change) => change.target !== null && !validAccountPublishTarget(change.target))
+  if (invalid) {
+    const name = selectionScopeAccounts.value.find((account) => account.id === invalid.accountId)?.name ?? invalid.accountId
+    error.value = name + '的发布目标须填写 1–10 的整数。'
+    return false
+  }
+  busy.value = true
+  error.value = ''
+  try {
+    const result = await runEngine('selection_settings.py', ['--db', DB_PATH, 'publish-targets', 'save'],
+      changes)
+    if (result.ok !== true || !Array.isArray(result.targets) || result.targets.length !== changes.length) {
+      throw new Error('未收到完整的账号目标保存结果，请刷新后核对')
+    }
+    const saved = new Map((result.targets as Array<{ accountId: number; target: number | null }>)
+      .map(({ accountId, target }) => [accountId, target]))
+    if (changes.some((change) => !saved.has(change.accountId) || saved.get(change.accountId) !== change.target)) {
+      throw new Error('账号目标保存回执与本次设置不一致，请刷新后核对')
+    }
+    for (const draft of accountPublishTargetDrafts.value) {
+      const target = saved.get(draft.accountId)
+      if (target === undefined) continue
+      draft.savedTarget = target
+      draft.target = target
+      if (draft.accountId === accountId.value) {
+        accountPublishTargetOverride.value = target
+        savedAccountPublishTarget.value = target
+      }
+    }
+    notice.value = '已保存 ' + changes.length + ' 个账号的发布目标，新建批次时生效。'
+    return true
+  } catch (cause) {
+    error.value = String(cause instanceof Error ? cause.message : cause)
+    return false
+  } finally {
+    busy.value = false
+  }
+}
+
+function editAccountFiltersFromTarget(id: number): void {
+  accountId.value = id
+  showSettingsSection('filters')
+}
+
 async function loadAccountSettings(): Promise<void> {
-  if (accountId.value === null) return
   const id = accountId.value
-  const result = await runEngine('selection_settings.py', ['--db', DB_PATH, 'get', '--account-id', String(id)])
+  const version = ++accountSettingsLoadVersion
+  loadedSettingsAccountId.value = null
+  readingSettingsAccountId.value = id
+  if (id === null) return
+  const isCurrentRequest = () => accountId.value === id && version === accountSettingsLoadVersion
+  let result: Record<string, unknown>
+  try {
+    result = await runEngine('selection_settings.py', ['--db', DB_PATH, 'get', '--account-id', String(id)])
+  } catch (cause) {
+    if (isCurrentRequest()) throw cause
+    return
+  } finally {
+    if (version === accountSettingsLoadVersion) readingSettingsAccountId.value = null
+  }
+  if (!isCurrentRequest()) return
   const settings = result.settings as { account?: Record<string, unknown>; inherited?: boolean } | undefined
   const value = settings?.account ?? {}
   accountDraft.selectionMode = value.selectionMode === 'general' || value.selectionMode === 'category'
@@ -2661,23 +2943,35 @@ async function loadAccountSettings(): Promise<void> {
   accountDraft.downloadPath = String(value.downloadPath ?? '')
   const savedDailyQuota = (value.dailyQuotaOverride ?? {}) as Record<string, unknown>
   accountDraft.dailyQuotaOverride.enabled = savedDailyQuota.enabled === true
-  const savedProducts = Number(savedDailyQuota.perAccountProducts)
   const savedVideos = Number(savedDailyQuota.perAccountVideos)
-  accountDraft.dailyQuotaOverride.perAccountProducts = Number.isInteger(savedProducts) && savedProducts >= 1
-    ? savedProducts : global.quota.perAccountProducts
   accountDraft.dailyQuotaOverride.perAccountVideos = Number.isInteger(savedVideos) && savedVideos >= 1
     ? savedVideos : global.quota.perAccountVideos
-  const savedFilterOverrides = value.filterOverrides
-  accountFilterOverridesEnabled.value = Boolean(savedFilterOverrides && typeof savedFilterOverrides === 'object' && !Array.isArray(savedFilterOverrides))
+  const storedOverrides = value.filterOverrides
+  const savedFilterOverrides = storedOverrides && typeof storedOverrides === 'object' && !Array.isArray(storedOverrides)
+    ? storedOverrides as Record<string, unknown> : {}
+  const rawTarget = savedFilterOverrides.candidateLimit
+  const target = typeof rawTarget === 'string' && /^\d{1,3}$/.test(rawTarget.trim()) ? Number(rawTarget) : rawTarget
+  accountPublishTargetOverride.value = validAccountPublishTarget(target) ? target : null
+  savedAccountPublishTarget.value = accountPublishTargetOverride.value
+  accountFilterOverridesEnabled.value = Object.keys(savedFilterOverrides)
+    .some((key) => key !== 'candidateLimit' && key !== 'commissionRateRule')
   accountFilterDraft.value = createSelectionFilterSettings(
     accountFilterOverridesEnabled.value ? savedFilterOverrides : globalFilterSettings.value,
     globalFilterSettings.value
   )
   savedAccountPaths.browserProfilePath = accountDraft.browserProfilePath
   savedAccountPaths.downloadPath = accountDraft.downloadPath
+  loadedSettingsAccountId.value = id
   if (settings?.inherited && !['in_progress', 'needs_retry'].includes(recoveryBatch.value?.state ?? '')) {
     notice.value = `账号「${accounts.value.find((a) => a.id === id)?.name ?? id}」尚未单独配置，将继承通用筛选设置。`
   }
+}
+
+function readVisibleAccountSettings(): void {
+  if (error.value.startsWith('读取账号设置失败：')) error.value = ''
+  void loadAccountSettings().catch((cause) => {
+    error.value = '读取账号设置失败：' + String(cause instanceof Error ? cause.message : cause)
+  })
 }
 
 async function reloadCatalog(): Promise<void> {
@@ -3144,7 +3438,6 @@ async function saveGlobal(): Promise<void> {
     validateExperienceScoreThreshold(global.thresholds.experienceScore, '通用设置')
     for (const [label, value] of Object.entries({
       '每品视频上限': global.quota.perProductVideos,
-      '通用每账号商品上限': global.quota.perAccountProducts,
       '通用每账号视频上限': global.quota.perAccountVideos
     })) {
       if (!Number.isInteger(value) || value < 1) throw new Error(`${label}必须是大于 0 的整数。`)
@@ -3179,7 +3472,7 @@ function appendOptionalMallTitleBannedWords(): void {
     return
   }
   bannedWordsText.value = [...currentWords, ...additions].join('\n')
-  notice.value = `已将 ${additions.length} 个候选词加入编辑框；点击「保存通用设置」后生效。`
+  notice.value = `已将 ${additions.length} 个候选词加入编辑框；点击「保存默认设置」后生效。`
 }
 
 function validateCommissionRange(lower: number | null | undefined, upper: number | null | undefined, scope: string): void {
@@ -3250,7 +3543,7 @@ async function chooseGlobalDownloadPath(): Promise<void> {
 
 function ensureAccountPathsSaved(): boolean {
   if (!accountPathsHaveUnsavedChanges.value) return true
-  error.value = '账号路径还没保存，选品没有启动。请展开“调整筛选条件与账号设置”，点击“保存账号设置”；如果浏览器资料路径填的是视频文件夹，请先点该路径旁的“恢复默认”。'
+  error.value = '账号路径还没保存，选品没有启动。请打开「选品设置」的「按账号设置 → 高级设置」，点击「保存账号设置」；如果浏览器资料路径填的是视频文件夹，请先点该路径旁的“恢复默认”。'
   return false
 }
 
@@ -3319,7 +3612,7 @@ async function refreshAccountCategories(): Promise<void> {
 }
 
 async function saveAccount(): Promise<boolean> {
-  if (accountId.value === null || busy.value) return false
+  if (accountId.value === null || busy.value || !accountSettingsReady.value) return false
   const targetAccountId = accountId.value
   if (!isSelectionAccountInScope(targetAccountId)) {
     error.value = '所选账号已不存在，账号设置未保存。'
@@ -3350,8 +3643,9 @@ async function saveAccount(): Promise<boolean> {
       }
       accountDraft.downloadPath = downloadValidation.path
     }
-    if (accountFilterOverridesEnabled.value && (!Number.isInteger(accountFilterDraft.value.candidateLimit) || accountFilterDraft.value.candidateLimit < 1 || accountFilterDraft.value.candidateLimit > 10)) {
-      throw new Error('每轮每账号新增商品目标数须为 1–10 的整数。')
+    if (props.dialogOnly && accountPublishTargetOverride.value !== null &&
+        !validAccountPublishTarget(accountPublishTargetOverride.value)) {
+      throw new Error('此账号本批发布目标须为 1–10 的整数。')
     }
     if (accountFilterOverridesEnabled.value) {
       validateCommissionRange(accountFilterDraft.value.thresholds.commissionRate, accountFilterDraft.value.thresholds.commissionRateMax, '账号个性化')
@@ -3359,14 +3653,20 @@ async function saveAccount(): Promise<boolean> {
       validateExperienceScoreThreshold(accountFilterDraft.value.thresholds.experienceScore, '账号个性化')
     }
     if (accountDraft.dailyQuotaOverride.enabled && (
-      !Number.isInteger(accountDraft.dailyQuotaOverride.perAccountProducts) || accountDraft.dailyQuotaOverride.perAccountProducts < 1 ||
       !Number.isInteger(accountDraft.dailyQuotaOverride.perAccountVideos) || accountDraft.dailyQuotaOverride.perAccountVideos < 1
     )) {
-      throw new Error('账号每日商品数和视频数上限必须填写大于 0 的整数。')
+      throw new Error('账号每日发布条数上限必须填写大于 0 的整数。')
     }
     const effectiveSelectionMode = accountDraft.selectionMode === 'inherit' ? global.selectionMode : accountDraft.selectionMode
     if (effectiveSelectionMode === 'category' && accountDraft.categoryMode === 'manual' && !hasSelectedCategory(accountDraft.categorySelection)) {
       throw new Error('该账号已选择手动选类目，请至少勾选一个类目；或改为继承通用设置/自动推荐。')
+    }
+    const filterOverrides: Record<string, unknown> = accountFilterOverridesEnabled.value
+      ? { ...createSelectionFilterSettings(accountFilterDraft.value, globalFilterSettings.value), commissionRateRule: 'minimum' }
+      : {}
+    delete filterOverrides.candidateLimit
+    if (validAccountPublishTarget(accountPublishTargetOverride.value)) {
+      filterOverrides.candidateLimit = accountPublishTargetOverride.value
     }
     const accountSettings = {
       selectionMode: accountDraft.selectionMode,
@@ -3377,20 +3677,24 @@ async function saveAccount(): Promise<boolean> {
       downloadPath: accountDraft.downloadPath,
       dailyQuotaOverride: {
         enabled: accountDraft.dailyQuotaOverride.enabled,
-        perAccountProducts: accountDraft.dailyQuotaOverride.enabled
-          ? accountDraft.dailyQuotaOverride.perAccountProducts : global.quota.perAccountProducts,
         perAccountVideos: accountDraft.dailyQuotaOverride.enabled
           ? accountDraft.dailyQuotaOverride.perAccountVideos : global.quota.perAccountVideos
       },
-      ...(accountFilterOverridesEnabled.value
-        ? { filterOverrides: { ...createSelectionFilterSettings(accountFilterDraft.value, globalFilterSettings.value), commissionRateRule: 'minimum' } }
-        : {})
+      ...(Object.keys(filterOverrides).length ? { filterOverrides } : {})
     }
     const snapshot = JSON.parse(JSON.stringify(global)) as Record<string, unknown>
     const prepared = await prepareAccountRunContexts(selectionScopeAccounts.value, snapshot, targetAccountId, accountSettings)
     const resourceError = prepared.errors.get(targetAccountId)
     if (resourceError) throw new Error('账号资源隔离校验失败：' + resourceError)
-    await runEngine('selection_settings.py', ['--db', DB_PATH, 'save', '--account-id', String(targetAccountId)], accountSettings)
+    const targetWasEdited = props.dialogOnly && accountPublishTargetOverride.value !== savedAccountPublishTarget.value
+    const saved = await runEngine('selection_settings.py', [
+      '--db', DB_PATH, 'save', '--account-id', String(targetAccountId),
+      ...(targetWasEdited ? [] : ['--preserve-publish-target'])
+    ], accountSettings)
+    const savedSettings = saved.settings as { filterOverrides?: { candidateLimit?: number } } | undefined
+    const savedTarget = savedSettings?.filterOverrides?.candidateLimit
+    accountPublishTargetOverride.value = validAccountPublishTarget(savedTarget) ? savedTarget : null
+    savedAccountPublishTarget.value = accountPublishTargetOverride.value
     savedAccountPaths.browserProfilePath = accountDraft.browserProfilePath
     savedAccountPaths.downloadPath = accountDraft.downloadPath
     notice.value = accountDraft.dailyQuotaOverride.enabled
@@ -3425,23 +3729,37 @@ function closeDialog(): void {
 
 function openSelectionSettingsDialog(): void {
   selectionSettingsDialogOpen.value = true
+  showSettingsSection('target')
   void refreshSelectionAccounts(false)
   void loadSavedLocalPools()
+}
+
+function openSelectionPoolDialog(): void {
+  selectionSettingsDialogOpen.value = true
+  showSettingsSection('pools')
+  void loadSavedLocalPools()
+}
+
+function previewSettingsCandidates(): void {
+  showSettingsSection('pools')
+  void previewCandidates()
 }
 
 function closeSelectionSettingsDialog(): void {
   if (!busy.value) selectionSettingsDialogOpen.value = false
 }
 
-async function saveSelectionSettingsAndClose(): Promise<void> {
-  if (busy.value) return
+async function saveVisibleSelectionSettings(): Promise<boolean> {
+  if (selectionSettingsSaveDisabled.value) return false
   if (activeTab.value === '通用设置') {
     await saveGlobal()
-    if (!error.value) selectionSettingsDialogOpen.value = false
-    return
+    return !error.value
   }
-  const saved = await saveAccount()
-  if (saved) selectionSettingsDialogOpen.value = false
+  return editingAccountPublishTargets.value ? saveAccountPublishTargets() : saveAccount()
+}
+
+async function saveSelectionSettingsAndClose(): Promise<void> {
+  if (await saveVisibleSelectionSettings()) selectionSettingsDialogOpen.value = false
 }
 
 async function filterByLocalRegistry(
@@ -4487,7 +4805,6 @@ async function prepareBatchCandidatePlans(
     account: AccountRow
     settings: Record<string, unknown>
     preview: Record<string, unknown>
-    quota: Record<string, unknown>
     rows: SelectionCandidate[]
     targetCount: number
   }>()
@@ -4573,13 +4890,7 @@ async function prepareBatchCandidatePlans(
         : `只读采集热点趋势、联盟榜单和选品广场并统一筛选（${poolReuseReason}）`
     })
     let preview: Record<string, unknown>
-    let quota: Record<string, unknown>
     try {
-      // 先完成本地配额查询，再启动较慢的百应页面采集。并行时若本地命令
-      // 30 秒超时，浏览器仍可能采集到“候选预览完成”，导致界面误报整轮失败。
-      quota = await runEngine('selection_settings.py', [
-        '--db', DB_PATH, 'quota', 'get', '--account-id', String(account.id)
-      ])
       const previewRequest: Promise<Record<string, unknown>> = reuseAllowed
         ? Promise.resolve({
             ok: true,
@@ -4658,7 +4969,7 @@ async function prepareBatchCandidatePlans(
     ))
     const rawTarget = Number(settings.candidateLimit ?? 5)
     const targetCount = Number.isFinite(rawTarget) ? Math.max(1, Math.min(10, rawTarget)) : 5
-    pendingByAccount.set(account.id, { account, settings, preview, quota, rows, targetCount })
+    pendingByAccount.set(account.id, { account, settings, preview, rows, targetCount })
   }
 
   if (pendingByAccount.size) {
@@ -4683,7 +4994,7 @@ async function prepareBatchCandidatePlans(
   for (const [targetIndex, account] of orderedTargets.entries()) {
     const pending = pendingByAccount.get(account.id)
     if (!pending) continue
-    const { settings, preview, quota, rows: rawRows, targetCount } = pending
+    const { settings, preview, rows: rawRows, targetCount } = pending
     const snapshot = registrySnapshots[registryAccountKey(account.id)]
     if (!snapshot) throw new Error(`账号「${account.name}」缺少本机商品 ID 查重结果；已停止本轮选品。`)
     const registry = filterRowsByLocalRegistry(
@@ -4715,43 +5026,21 @@ async function prepareBatchCandidatePlans(
       rows = rows.filter((candidate) => reviewedProducts.has(candidate.productId))
     }
     const excluded = [...registry.excluded]
-    const quotaSettings = (settings.quota ?? DEFAULTS.quota) as typeof DEFAULTS.quota
-    const usage = (quota.account ?? {}) as { products?: number; videos?: number }
     const savedTask = recoveryBatch.value?.batchId === batchSeed
       ? recoveryBatch.value.accounts.find((item) => item.accountId === account.id) : undefined
-    const savedCartCount = (savedTask?.completed ?? []).filter((item) => item.cartAdded === true).length
-    const savedPublishedCount = (savedTask?.completed ?? []).filter((item) => item.cartAdded === true &&
-      item.skipped !== true && item.publishQueueStatus === 'published').length
-    const savedPublishPending = (savedTask?.completed ?? []).some((item) => hasPreparedBatchVideo(item) ||
-      (item.cartAdded === true && !item.publishQueueError && ['scheduled', 'awaiting_confirmation', 'queued', 'publishing']
-        .includes(String(item.publishQueueStatus ?? ''))))
-    const replacingFailedPublish = Boolean(collectorPool && savedTask?.sourcePoolState?.firstSelectionPassFinished && savedCartCount >= targetCount &&
-      savedPublishedCount < targetCount && !savedPublishPending)
-    const remainingCapacity = Math.max(0, Math.min(
-      replacingFailedPublish ? Number.POSITIVE_INFINITY :
-        Number(quotaSettings.perAccountProducts) - Number(usage.products ?? 0),
-      Number(quotaSettings.perAccountVideos) - Number(usage.videos ?? 0),
-      replacingFailedPublish ? targetCount - savedPublishedCount
-        : collectorPool ? targetCount - savedCartCount : targetCount
-    ))
-    reportSelectionProgress(account.id, '检查每日商品配额', {
+    const remainingCapacity = remainingBatchPublishSlots(savedTask?.completed ?? [], targetCount)
+    reportSelectionProgress(account.id, '核对本批发布缺额', {
       accountIndex: targetIndex + 1,
       accountTotal: orderedTargets.length,
       completedAccounts: targetIndex,
       percent: 100,
-      message: `账号剩余可加车容量 ${remainingCapacity} 个；每商品每日视频配额已读取。`
+      message: `本批已发布和待发布商品之外，还需补 ${remainingCapacity} 件。`
     })
-    const productUsage = (quota.productUsage ?? {}) as Record<string, number>
     const publishLocks = await loadProductPublishLocks(account.id, rows.map((candidate) => candidate.productId))
     rows = rows.filter((candidate) => {
       const lock = publishLocks.get(candidate.productId)
-      const dailyVideos = Number(productUsage[candidate.productId] ?? 0)
       if (lock) {
         excluded.push({ candidate, reason: '该商品已有排队或已发布任务' })
-        return false
-      }
-      if (dailyVideos >= Number(quotaSettings.perProductVideos)) {
-        excluded.push({ candidate, reason: '该商品今日已达到每品视频配额' })
         return false
       }
       return true
@@ -5005,14 +5294,12 @@ async function prepareAccountRunContext(
     const override = dailyQuotaOverride as Record<string, unknown>
     if (override.enabled === true) {
       const quota = (settings.quota ?? {}) as Record<string, unknown>
-      const perAccountProducts = Number(override.perAccountProducts ?? quota.perAccountProducts ?? 5)
       const perAccountVideos = Number(override.perAccountVideos ?? quota.perAccountVideos ?? 50)
-      if (!Number.isInteger(perAccountProducts) || perAccountProducts < 1 || !Number.isInteger(perAccountVideos) || perAccountVideos < 1) {
+      if (!Number.isInteger(perAccountVideos) || perAccountVideos < 1) {
         throw new Error('账号每日配额设置无效，请到账号个性化设置中检查。')
       }
       settings.quota = {
         ...quota,
-        perAccountProducts,
         perAccountVideos
       }
     }
@@ -5098,6 +5385,8 @@ async function prepareAccountRunContexts(
   return { contexts, errors }
 }
 
+type SelectionExecutionPhase = 'select' | 'publish' | 'resume_publication'
+
 async function executeAccountSelection(
   targetAccountId: number,
   previewOnly: boolean,
@@ -5110,9 +5399,11 @@ async function executeAccountSelection(
   poolConsumerOnly = false,
   blockedOtherProductIds: ReadonlySet<string> = new Set(),
   manualSourceBatchId = '',
-  batchPhase: 'select' | 'publish' = 'select'
+  batchPhase: SelectionExecutionPhase = 'select'
 ): Promise<SelectionAccountResult> {
   const publishPreparedOnly = batchPhase === 'publish'
+  const publishExistingFirst = batchPhase === 'resume_publication'
+  const publishVideos = publishPreparedOnly || publishExistingFirst
   let stage = '读取账号设置'
   let recoveryStage = recovery?.state.stage ?? 'quota_check'
   let categoryWarnings: string[] = []
@@ -5153,6 +5444,7 @@ async function executeAccountSelection(
       ? recovery.state.selectedIndexes : []
     let completed: Array<Record<string, unknown>> = Array.isArray(recovery?.state.completed)
       ? recovery.state.completed : []
+    const prepareSavedVideo = !publishPreparedOnly && completed.some(hasBatchVideoToPrepare)
     const blockedCartProductIds = new Set([
       ...blockedOtherProductIds,
       ...completed.filter((item) => item.cartAttempted === true && item.cartAdded !== true)
@@ -5204,7 +5496,7 @@ async function executeAccountSelection(
       completed,
       Number(context.settings.candidateLimit ?? 5)
     )
-    if (poolConsumerOnly && candidatePlan && !recoveryMode.resumeCart && !recoveryMode.resumeAfterCart) {
+    if (poolConsumerOnly && candidatePlan && !prepareSavedVideo && !recoveryMode.resumeCart && !recoveryMode.resumeAfterCart) {
       // 旧恢复路径曾误入三来源预览，把缺类目候选记为“已跳过”。这些商品尚未
       // 用消费账号按 ID 打开详情，不能让旧来源判断代替本账号的详情核验。
       const before = completed.length
@@ -5421,8 +5713,8 @@ async function executeAccountSelection(
     }
 
     const canFillFromSavedPool = savedStage === 'candidate_refilling' && Boolean(candidatePlan?.candidates.length)
-    const resumeAfterCart = publishPreparedOnly || (recoveryMode.resumeAfterCart && !canFillFromSavedPool)
-    const resumeCart = !publishPreparedOnly && recoveryMode.resumeCart
+    const resumeAfterCart = publishVideos || prepareSavedVideo || (recoveryMode.resumeAfterCart && !canFillFromSavedPool)
+    const resumeCart = !publishVideos && !prepareSavedVideo && recoveryMode.resumeCart
 
     if (!resumeAfterCart) {
       let eligible: SelectionCandidate[]
@@ -5603,71 +5895,16 @@ async function executeAccountSelection(
         completed = [...completed.filter((item) =>
           !duplicateSkips.some((skipped) => String(item.productId ?? '') === String(skipped.productId ?? ''))
         ), ...duplicateSkips]
-        const quota = await runEngine('selection_settings.py', [
-          '--db', DB_PATH, 'quota', 'get', '--account-id', String(targetAccountId)
-        ])
-        const accountUsage = (quota.account ?? {}) as { products?: number; videos?: number }
-        const quotaSettings = (settings.quota ?? cloneDefault().quota) as typeof DEFAULTS.quota
-        const alreadyAddedCount = completed.filter((item) => item.cartAdded === true).length
-        const publishedCount = completed.filter((item) => item.cartAdded === true &&
-          item.skipped !== true && item.publishQueueStatus === 'published').length
-        const publishPending = completed.some((item) => item.cartAdded === true && !item.publishQueueError &&
-          ['scheduled', 'awaiting_confirmation', 'queued', 'publishing'].includes(String(item.publishQueueStatus ?? '')))
-        const replacingFailedPublish = poolConsumerOnly && recovery?.state.sourcePoolState?.firstSelectionPassFinished === true &&
-          !completed.some(hasPreparedBatchVideo) && alreadyAddedCount >= candidateLimit &&
-          publishedCount < candidateLimit && !publishPending
-        const remainingAccountQuota = Math.max(0, Math.min(
-          replacingFailedPublish ? Number.POSITIVE_INFINITY : quotaSettings.perAccountProducts - (accountUsage.products ?? 0),
-          quotaSettings.perAccountVideos - (accountUsage.videos ?? 0)
-        ))
-        // candidateLimit controls candidate discovery; an account task must drain
-        // its complete remaining snapshot before the batch advances to the next account.
-        const remainingBatchTarget = poolConsumerOnly
-          ? Math.max(0, Math.min(remainingAccountQuota,
-              replacingFailedPublish ? candidateLimit - publishedCount : candidateLimit - alreadyAddedCount))
-          : Math.max(0, remainingAccountQuota)
-        if (remainingBatchTarget > 0 && remainingAccountQuota <= 0 && remainingCandidates.length) {
-          throw new Error('该账号当前剩余商品或视频配额为 0；恢复检查点已保留，配额恢复后再继续。')
-        }
-        maxSelectedProducts = Math.min(
-          remainingBatchTarget,
-          remainingAccountQuota
-        )
-        const productUsage = (quota.productUsage ?? {}) as Record<string, number>
+        const remainingBatchTarget = remainingBatchPublishSlots(completed, candidateLimit)
+        maxSelectedProducts = remainingBatchTarget
         eligible = remainingBatchTarget > 0 ? remainingCandidates.filter((candidate) =>
-          !productLocks.has(candidate.productId) &&
-          (productUsage[candidate.productId] ?? 0) < quotaSettings.perProductVideos
+          !productLocks.has(candidate.productId)
         ) : []
         selectedIndexesToExecute = eligible.map((candidate) => candidate.cardIndex)
         if (!eligible.length && !completed.length) {
           throw new Error('恢复任务中的候选快照不完整，已保留任务，请重新预览后再启动新批次。')
         }
       } else {
-        await persistStage('quota_check')
-        stage = '校验每日配额'
-        accountStatuses[targetAccountId] = '校验每日配额'
-        const quota = await runEngine('selection_settings.py', [
-          '--db', DB_PATH, 'quota', 'get', '--account-id', String(targetAccountId)
-        ])
-        const accountUsage = (quota.account ?? {}) as { products?: number; videos?: number }
-        const quotaSettings = (settings.quota ?? cloneDefault().quota) as typeof DEFAULTS.quota
-        const previousCartCount = completed.filter((item) => item.cartAdded === true).length
-        const previousPublishedCount = completed.filter((item) => item.cartAdded === true &&
-          item.skipped !== true && item.publishQueueStatus === 'published').length
-        const previousPublishPending = completed.some((item) => item.cartAdded === true && !item.publishQueueError &&
-          ['scheduled', 'awaiting_confirmation', 'queued', 'publishing'].includes(String(item.publishQueueStatus ?? '')))
-        const replacingFailedPublish = poolConsumerOnly && recovery?.state.sourcePoolState?.firstSelectionPassFinished === true &&
-          !completed.some(hasPreparedBatchVideo) && previousCartCount >= candidateLimit &&
-          previousPublishedCount < candidateLimit && !previousPublishPending
-        const maxProducts = Math.min(
-          replacingFailedPublish ? Number.POSITIVE_INFINITY : quotaSettings.perAccountProducts - (accountUsage.products ?? 0),
-          quotaSettings.perAccountVideos - (accountUsage.videos ?? 0)
-        )
-        if (maxProducts <= 0 && previousCartCount === 0) {
-          const reason = '该账号今日商品或视频配额已用完；已保存缺额，继续下一账号，配额恢复后再补齐。'
-          await recovery?.persist({ state: 'needs_retry', stage: 'candidate_refilling', error: reason, completed })
-          return { status: '部分完成', message: reason, continueBatch: true }
-        }
 
         if (cooldownRemaining() > 0 && fetched.length < candidateLimit) {
           const reason = `来源连续返回同一商品池；保留 ${fetched.length}/${candidateLimit} 缺额，${sourcePoolState.nextRetryAt} 后再查。`
@@ -5892,7 +6129,6 @@ async function executeAccountSelection(
             detail: reason, productId, productTitle: String(candidate.title ?? '')
           })
         }
-        const usage = (quota.productUsage ?? {}) as Record<string, number>
         const chosenProducts = selectCandidateIdsForAccount(
           targetAccountId,
           reviewedPreviewAccountId === undefined ? previewAccountId.value : reviewedPreviewAccountId,
@@ -5911,24 +6147,15 @@ async function executeAccountSelection(
         completed = [...completed.filter((item) =>
           !duplicateSkips.some((skipped) => String(item.productId ?? '') === skipped.productId)
         ), ...duplicateSkips]
-        // Run every eligible product for this account in one account task. The
-        // account quota remains the hard upper bound; candidateLimit only limits
-        // how many candidates are discovered upstream.
-        const previouslyAddedCount = completed.filter((item) => item.cartAdded === true).length
-        maxSelectedProducts = poolConsumerOnly
-          ? Math.max(0, Math.min(maxProducts,
-              replacingFailedPublish ? candidateLimit - previousPublishedCount : candidateLimit - previouslyAddedCount))
-          : maxProducts
+        maxSelectedProducts = remainingBatchPublishSlots(completed, candidateLimit)
         eligible = maxSelectedProducts > 0 ? fetched.filter((candidate) =>
-          chosenProducts.has(candidate.productId) && !productLocks.has(candidate.productId) &&
-          (usage[candidate.productId] ?? 0) < quotaSettings.perProductVideos
+          chosenProducts.has(candidate.productId) && !productLocks.has(candidate.productId)
         ) : []
-        if (eligible.length < candidateLimit && !hasExplicitPreviewSelection && !poolConsumerOnly) {
+        if (eligible.length < maxSelectedProducts && !hasExplicitPreviewSelection && !poolConsumerOnly) {
           await refillCandidatePool(true)
           const eligibleProductIds = new Set([...chosenProducts, ...fetched.map((candidate) => candidate.productId)])
           eligible = fetched.filter((candidate) =>
-            eligibleProductIds.has(candidate.productId) && !productLocks.has(candidate.productId) &&
-            (usage[candidate.productId] ?? 0) < quotaSettings.perProductVideos
+            eligibleProductIds.has(candidate.productId) && !productLocks.has(candidate.productId)
           )
         }
         if (!eligible.length && !completed.some((item) => item.cartAdded === true)) {
@@ -6324,13 +6551,12 @@ async function executeAccountSelection(
     }
 
     if (!completed.length) throw new Error('恢复任务中没有可继续处理的商品结果。')
-    const quotaSettings = (settings.quota ?? cloneDefault().quota) as typeof DEFAULTS.quota
-    stage = '记录加车配额'
-    accountStatuses[targetAccountId] = '记录加车配额'
+    stage = '记录已加车商品'
+    accountStatuses[targetAccountId] = '记录已加车商品'
     const quotaProducts = completed.filter((item) => item.skipped !== true && item.cartAdded === true && String(item.productId ?? ''))
     for (const [quotaIndex, item] of quotaProducts.entries()) {
       const productId = String(item.productId ?? '')
-      reportSelectionProgress(targetAccountId, '记录加车配额', {
+      reportSelectionProgress(targetAccountId, '记录已加车商品', {
         itemIndex: quotaIndex + 1,
         itemTotal: quotaProducts.length,
         message: `记录商品 ${quotaIndex + 1}/${quotaProducts.length} 的配额`
@@ -6351,8 +6577,8 @@ async function executeAccountSelection(
     const pausedBeforeVideo = await stopCurrentAccountForPause('video_pending')
     if (pausedBeforeVideo) return pausedBeforeVideo
 
-    stage = publishPreparedOnly ? '发布本批已备视频' : '商品详情图转视频'
-    accountStatuses[targetAccountId] = publishPreparedOnly ? '本批统一发布中' : '商品详情图转视频中'
+    stage = publishExistingFirst ? '续发已加车商品' : publishPreparedOnly ? '发布本批已备视频' : '商品详情图转视频'
+    accountStatuses[targetAccountId] = stage
     reportSelectionProgress(targetAccountId, stage, {
       itemIndex: 0,
       itemTotal: completed.length,
@@ -6380,17 +6606,22 @@ async function executeAccountSelection(
         const autoPublish = queued.autoPublish === true
         const alreadyExists = queued.alreadyExists === true
         let existingPlatformStatus = ''
+        let existingScheduleAt = ''
+        let existingDeferredSubmission = false
         if (alreadyExists) {
           const lock = (await loadProductPublishLocks(targetAccountId, [productId])).get(productId)
           const index = lock?.taskIds.indexOf(queueId) ?? -1
           existingPlatformStatus = index >= 0 ? String(lock?.platformStatuses[index] ?? '') : ''
+          existingScheduleAt = index >= 0 ? String(lock?.scheduleTimes?.[index] ?? '') : ''
+          existingDeferredSubmission = index >= 0 && lock?.deferredSubmissions?.[index] === true
           if (!existingPlatformStatus) throw new Error('已有发布队列状态无法按任务编号核对，检查点已保留')
         }
         const queueStatusText = queueStatus === 'awaiting_confirmation'
           ? '待确认'
           : queueStatus === 'scheduled' ? (autoPublish ? '全自动发布已排期' : '已确认排期') : queueStatus
         const rolledDays = Number(queued.rolledDays ?? 0)
-        const scheduleAt = String(queued.scheduleAt ?? '')
+        const scheduleAt = String(queued.scheduleAt ?? existingScheduleAt)
+        if (scheduleAt) item.publishScheduleAt = scheduleAt
         let publishQueueStatus = existingPlatformStatus && existingPlatformStatus !== 'not_uploaded' ? existingPlatformStatus : queueStatus
         let queueMessage = alreadyExists
           ? `队列已有任务 #${queueId}（${existingPlatformStatus === 'published' ? '发布成功' : queueStatusText}）`
@@ -6402,7 +6633,9 @@ async function executeAccountSelection(
         let queueError = alreadyExists && publishQueueStatus !== 'published'
           ? String(item.publishQueueError ?? '') : ''
         let publishStop: FreshPagePublishStop | undefined
-        const shouldRunAutoPublish = autoPublish && !alreadyExists && rolledDays <= 0
+        const shouldRunAutoPublish = autoPublish && rolledDays <= 0 && (!alreadyExists ||
+          (queueStatus === 'scheduled' && (existingPlatformStatus === 'not_uploaded' || existingDeferredSubmission) &&
+            Boolean(scheduleAt) && Date.parse(scheduleAt) <= Date.now()))
         if (recovery) {
           item.publishQueueTaskId = queueId
           item.publishQueueStatus = publishQueueStatus
@@ -6437,13 +6670,46 @@ async function executeAccountSelection(
             } else {
               const reason = String(publishProgress.error ?? publishProgress.message ?? '自动发布未完成，任务已保留待核查')
               const code = publishProgress.classification
-              if (publishProgress.state === 'failed' && (code === 'CREATOR_LAYOUT_BLOCKED' ||
-                  code === 'CREATOR_FRESH_SUBMISSION_UNCERTAIN' || code === 'CREATOR_FRESH_CHECKPOINT_FAILED')) {
-                const sameTask = publishProgress.queueId === queueId && publishProgress.accountId === targetAccountId
+              const sameTask = publishProgress.queueId === queueId && publishProgress.accountId === targetAccountId
+              const submissionUncertain = code === 'CREATOR_FRESH_SUBMISSION_UNCERTAIN'
+              if (sameTask && (code === 'CREATOR_PLATFORM_PUBLISH_QUOTA' || code === 'PUBLISH_QUOTA_DEFERRED')) {
+                publishQueueStatus = 'scheduled'
+                queueMessage = String(publishProgress.message ?? '发布额度已满，原任务已顺延。')
+                queueError = ''
+                const lock = (await loadProductPublishLocks(targetAccountId, [productId])).get(productId)
+                const index = lock?.taskIds.indexOf(queueId) ?? -1
+                if (index >= 0) {
+                  const platformStatus = lock?.platformStatuses[index]
+                  if (platformStatus && platformStatus !== 'not_uploaded') publishQueueStatus = platformStatus
+                  item.publishScheduleAt = lock?.scheduleTimes?.[index] ?? ''
+                }
+              } else if (publishProgress.state === 'failed' && sameTask && code === 'CREATOR_PRODUCT_UNAVAILABLE') {
+                publishQueueStatus = 'isolated'
+                item.publishPermanentFailure = true
+                queueMessage = '平台明确判定该商品无法发布，原记录已保留，将补对应缺额。'
+                queueError = reason
+                await recovery?.logFailure({
+                  stage: '自动发布', code, message: queueMessage, detail: reason,
+                  productId, productTitle: String(item.title ?? '')
+                })
+              } else if (publishProgress.state === 'failed' && sameTask && submissionUncertain) {
+                publishQueueStatus = 'submission_uncertain'
+                item.publishQueueUnknown = true
+                hasQueueFailure = true
+                queueMessage = `队列 #${queueId} 的提交结果已保存为待核对，继续处理其他商品。`
+                queueError = reason
+                await recovery?.logFailure({
+                  stage: '自动发布', code,
+                  message: conciseFailureMessage(queueMessage), detail: reason,
+                  productId, productTitle: String(item.title ?? '')
+                })
+              } else if (publishProgress.state === 'failed' && code && (
+                code === 'CREATOR_LAYOUT_BLOCKED' || code === 'CREATOR_FRESH_CHECKPOINT_FAILED' || submissionUncertain
+              )) {
                 const continueBatch = sameTask && code === 'CREATOR_LAYOUT_BLOCKED'
                 queueMessage = continueBatch
-                  ? `新投稿页仍遮挡，确认未提交；保留队列 #${queueId}，关闭当前账号浏览器后换号。`
-                  : `队列 #${queueId} 的新页提交结果或检查点需要核查，已暂停本批后续账号。`
+                  ? `投稿页的发布按钮仍不可点击，确认未提交。已保存队列 #${queueId}，确认关闭当前账号浏览器后换号。`
+                  : `队列 #${queueId} 的发布检查点未确认保存，批次等待核查。`
                 queueError = `${queueMessage} ${reason}`
                 if (!continueBatch) item.publishQueueUnknown = true
                 publishStop = {
@@ -6509,8 +6775,11 @@ async function executeAccountSelection(
       const pausedBetweenProducts = await stopCurrentAccountForPause('video_pending')
       if (pausedBetweenProducts) return pausedBetweenProducts
       const productId = String(item.productId ?? '')
+      const retrySavedVideo = !publishPreparedOnly && hasRetryableDetailVideoTimeout(item)
       if (publishPreparedOnly && !hasPreparedBatchVideo(item)) continue
-      reportSelectionProgress(targetAccountId, publishPreparedOnly ? '发布本批已备视频' : '准备本批选品视频', {
+      if (publishExistingFirst && [38, 39, 42].includes(Number(item.publishQueueTaskId))) continue
+      if (publishExistingFirst && !hasPreparedBatchVideo(item) && !hasBatchVideoToPrepare(item)) continue
+      reportSelectionProgress(targetAccountId, stage, {
         itemIndex: productIndex + 1,
         itemTotal: completed.length,
         message: `商品 ${productIndex + 1}/${completed.length}：${String(item.title ?? productId)}`
@@ -6524,14 +6793,15 @@ async function executeAccountSelection(
         videoResults.push(String(item.title ?? productId) + '：加车未确认，任务保留待重试')
         continue
       }
-      if (item.videoProcessingFailed === true) {
-        videoResults.push(String(item.title ?? productId) + '：原视频任务失败已保留，继续用新商品补发布目标')
+      if (item.videoProcessingFailed === true && !retrySavedVideo) {
+        videoResults.push(String(item.title ?? productId) + '：视频任务失败，原商品保留待恢复')
         continue
       }
       if (item.publishQueueUnknown === true) {
         videoResults.push(String(item.title ?? productId) + '：发布队列写入结果待核查，原任务不重复提交')
         continue
       }
+      if (item.publishPermanentFailure === true || item.publishQueueStatus === 'published') continue
       if (typeof item.video9x16 === 'string') {
         if (recovery && productId) {
           await runRecovery([
@@ -6539,7 +6809,7 @@ async function executeAccountSelection(
             '--product-id', productId, '--event', 'video', '--videos', '1'
           ])
         }
-        if (publishPreparedOnly) {
+        if (publishVideos) {
           publishStop = await enqueueGeneratedVideo(item, productId)
           if (publishStop) break
         } else if (!item.publishQueueTaskId) {
@@ -6642,11 +6912,20 @@ async function executeAccountSelection(
         continue
       }
       try {
+        if (retrySavedVideo) {
+          item.status = String(item.status).replace(RETRYABLE_DETAIL_VIDEO_TIMEOUT, '')
+          delete item.videoProcessingFailed
+          await recovery?.logEvent({
+            stage: '详情图转视频', code: 'INFO_DETAIL_VIDEO_TIMEOUT_RECOVERY',
+            message: '上次 FFmpeg 转码超时，正在使用本地已保存的详情图恢复。',
+            productId, productTitle: String(item.title ?? '')
+          })
+        }
         const video = await runEngine(
           'image_to_video.py',
           ['--output-dir', item.outputDir],
           { images: imagePaths },
-          5 * 60_000,
+          DETAIL_VIDEO_ENGINE_TIMEOUT_MS,
           (event) => reportSelectionProgress(targetAccountId, event.stage ?? '详情图转视频', {
             itemIndex: productIndex + 1,
             itemTotal: completed.length,
@@ -6713,6 +6992,9 @@ async function executeAccountSelection(
         })
         if (recovery) await recovery.persist({ state: 'in_progress', stage: 'video_pending', completed })
       }
+      if (publishExistingFirst && hasPreparedBatchVideo(item)) {
+        publishStop = await enqueueGeneratedVideo(item, productId)
+      }
       if (publishStop) break
     }
 
@@ -6722,7 +7004,7 @@ async function executeAccountSelection(
     const publishableItems = completed.filter((item) =>
       item.skipped !== true && item.cartAdded === true && typeof item.video9x16 === 'string' && String(item.productId ?? '')
     )
-    const publishedConfirmedCount = publishableItems.filter((item) => item.publishQueueStatus === 'published').length
+    const { published: publishedConfirmedCount, pending: pendingPublishCount } = batchPublicationProgress(completed)
     if (publishStop) {
       const message = `${publishStop.code}：抖音发布确认 ${publishedConfirmedCount}/${targetProductCount}；${publishStop.reason}`
       if (recovery) {
@@ -6740,8 +7022,7 @@ async function executeAccountSelection(
         message, continueBatch: publishStop.continueBatch
       }
     }
-    const hasIncompleteProduct = hasQuotaFailure || quotaProducts.length < targetProductCount ||
-      publishedConfirmedCount < targetProductCount
+    const hasIncompleteProduct = hasQuotaFailure || pendingPublishCount > 0 || publishedConfirmedCount < targetProductCount
     const dedupeSkipped = completed.filter((item) => item.skipped === true && (
       item.registryExcluded === true || item.mutualExclusionSkipped === true || Array.isArray(item.publishQueueTaskIds)
     ))
@@ -6756,7 +7037,7 @@ async function executeAccountSelection(
       ? `跳过可恢复的类目 / 来源读取问题 ${categoryWarnings.length} 项（原因已记录）`
       : ''
     const preparedVideoCount = publishableItems.filter(hasPreparedBatchVideo).length
-    const publishSummary = publishPreparedOnly
+    const publishSummary = publishVideos
       ? `抖音发布确认 ${publishedConfirmedCount}/${targetProductCount}`
       : `已备视频 ${preparedVideoCount} 件，等待本批统一发布`
     const summary = [categorySummary, dedupeSummary, publishSummary,
@@ -6795,8 +7076,8 @@ async function executeAccountSelection(
     }
     const partial = hasIncompleteProduct
     accountStatuses[targetAccountId] = `选品 ${publishableItems.length}/${targetProductCount}，` +
-      (publishPreparedOnly ? `发布 ${publishedConfirmedCount}/${targetProductCount}` : `已备视频 ${preparedVideoCount} 件`)
-    const resultStage = publishPreparedOnly ? '当前账号本轮发布结束' : '当前账号本轮选品结束'
+      (publishVideos ? `发布 ${publishedConfirmedCount}/${targetProductCount}` : `已备视频 ${preparedVideoCount} 件`)
+    const resultStage = publishVideos ? '当前账号本轮发布结束' : '当前账号本轮选品结束'
     reportSelectionProgress(targetAccountId, resultStage, {
       itemIndex: completed.length,
       itemTotal: completed.length,
@@ -6806,7 +7087,7 @@ async function executeAccountSelection(
     return {
       status: partial ? '部分完成' : '完成',
       message: `本轮目标 ${batchTarget} 个，已加车 ${quotaProducts.length} 个。${summary}`,
-      continueBatch: !publishPreparedOnly || poolConsumerOnly
+      continueBatch: true
     }
   } catch (cause) {
     const reason = String(cause instanceof Error ? cause.message : cause)
@@ -7172,7 +7453,7 @@ async function abandonStaleBatch(): Promise<void> {
   const accepted = window.confirm(
     '结束待恢复批次 ' + batch.batchId + '？\n\n' +
     '待恢复账号：' + (pendingNames || '无') + '\n\n' +
-    '结束后不会再自动恢复此批次；候选、商品结果及配额事件检查点会保留，批次不会被标记为成功。'
+    '候选、商品结果及配额事件检查点会保留。下次自动选品将从准备新批次的候选池开始。'
   )
   if (!accepted) return
 
@@ -7186,13 +7467,16 @@ async function abandonStaleBatch(): Promise<void> {
     const ended = result.batch as SelectionRecoveryBatch
     stopManualPauseAutoResume()
     manualPauseRequested.value = false
+    sessionSelectionBatchId = null
     recoveryBatch.value = null
+    selectedLocalPoolBatchId.value = null
+    selectedLocalPoolCategoryTree.value = null
     candidatePoolProgress.value = null
     selectionProgress.value = null
     for (const item of ended.accounts) {
       if (item.state !== 'completed') accountStatuses[item.accountId] = '已结束（检查点保留）'
     }
-    notice.value = '批次 ' + ended.batchId + ' 已结束；检查点与配额事件保留，未标记成功。现在可以创建新批次。'
+    notice.value = '批次 ' + ended.batchId + ' 已结束。下次自动选品将先准备新批次的候选池。'
   } catch (cause) {
     error.value = String(cause instanceof Error ? cause.message : cause)
     await loadRecoveryStatus()
@@ -8011,7 +8295,7 @@ async function runSelectionBatch(): Promise<void> {
         selectedLocalPoolBatchId.value && selectedLocalPoolCategoryTree.value
           ? selectedLocalPoolCategoryTree.value : categories.value
       ))
-      if (commissionRuleMigrationRequired.value) throw new Error('旧佣金设置按上限保存；请核对最低佣金率并保存通用设置后再新建批次。')
+      if (commissionRuleMigrationRequired.value) throw new Error('旧佣金设置按上限保存；请核对最低佣金率并保存默认设置后再新建批次。')
       const collectorIds = Array.isArray(snapshot.candidateCollectorAccountIds)
         ? snapshot.candidateCollectorAccountIds.map(Number) : []
       const selectedPoolTarget = validateQuotaRules(
@@ -8090,34 +8374,6 @@ async function runSelectionBatch(): Promise<void> {
     }
 
     if (await pauseBatchAtSafeBoundary(batch.batchId, '手动暂停于候选池准备阶段')) return
-    const selectedSourceBatchId = String(batch.payload.candidatePoolReuseBatchId ?? '')
-    if (selectedSourceBatchId && batch.payload.candidatePool) {
-      const resumedBatchId = batch.batchId
-      const checked = await runRecovery(['batch', 'pool-reuse', '--batch-id', resumedBatchId], {
-        filterFingerprint: batchCandidatePoolFingerprint(snapshot),
-        sourceBatchId: selectedSourceBatchId
-      })
-      if (typeof checked.error === 'string' && checked.error) throw new Error(checked.error)
-      const summary = checked.pool as {
-        sourceBatchIds?: string[]; importedCount?: number
-        discardedHistoryHints?: number; discardedHistoryRows?: number
-      } | undefined
-      if (summary?.sourceBatchIds?.length !== 1 || summary.sourceBatchIds[0] !== selectedSourceBatchId) {
-        throw new Error('所选历史候选池无法核对，已保留原批次检查点。')
-      }
-      const imported = summary.importedCount ?? 0
-      const discardedHints = summary.discardedHistoryHints ?? 0
-      const discardedRows = summary.discardedHistoryRows ?? 0
-      if (imported || discardedHints || discardedRows) {
-        batch = requireRecoveryBatchResult(await runRecovery(['batch', 'latest']), resumedBatchId)
-        recoveryBatch.value = batch
-        await runRecovery(['log', 'append', '--batch-id', resumedBatchId, '--account-id', '0'], {
-          stage: '候选池恢复', code: 'INFO_SELECTED_POOL_REUSE_SCOPE_RESTORED',
-          message: `从所选历史池补入 ${imported} 件候选，清理旧重核线索 ${discardedHints} 条、旧历史候选记录 ${discardedRows} 条。消费账号按当前商品详情选品。`,
-          detail: `所选来源批次 ${selectedSourceBatchId}。账号加车、发布和商品占用继续按原检查点恢复。`
-        })
-      }
-    }
     showSavedPoolCheckpoint(batch)
     const persistedAccounts = batch.accounts
     const activeById = new Map(accounts.value.map((account) => [account.id, account]))
@@ -8159,7 +8415,9 @@ async function runSelectionBatch(): Promise<void> {
       else if (activeById.get(item.accountId)?.status !== 'active') accountStatuses[item.accountId] = '待恢复（账号未启用）'
     }
     const batchId = batch.batchId
+    sessionSelectionBatchId = batchId
     const batchPayload = batch.payload
+    const selectedSourceBatchId = String(batchPayload.candidatePoolReuseBatchId ?? '')
     const poolMode = Array.isArray((batchPayload.settingsSnapshot as Record<string, unknown> | undefined)?.candidateCollectorAccountIds) &&
       ((batchPayload.settingsSnapshot as Record<string, unknown>).candidateCollectorAccountIds as unknown[]).length > 0
     batchProgressPhase.value = poolMode ? 'pool' : 'account'
@@ -8236,16 +8494,17 @@ async function runSelectionBatch(): Promise<void> {
       return { pool, rows }
     }
     if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于消费账号启动前')) return
-    const gateAccount = persistedAccounts.find((task) =>
-      task.state !== 'completed' && activeTaskAccounts.some((account) => account.id === task.accountId)
-    )
     let recheckBlockedCollectors = userInitiated
     const collectPool = (current: SelectionRecoveryBatch, canUsePool: () => Promise<boolean>) => {
       const recheck = recheckBlockedCollectors
       recheckBlockedCollectors = false
       return collectBatchCandidatePool(current, contexts, canUsePool, recheck)
     }
-    if (poolMode && gateAccount && !hasStartedSelectionConsumer(batch)) {
+    const ensureConsumerPoolReady = async (): Promise<boolean> => {
+      const gateAccount = persistedAccounts.find((task) =>
+        task.state !== 'completed' && activeTaskAccounts.some((account) => account.id === task.accountId)
+      )
+      if (!poolMode || !gateAccount || hasStartedSelectionConsumer(batch)) return true
       const sharedPoolReachedThreshold = async (): Promise<boolean> => {
         const saved = await readValidBatchPool()
         return Boolean(saved && hasBatchCandidatePoolReachedThreshold(saved.rows.length, saved.pool.target))
@@ -8253,7 +8512,7 @@ async function runSelectionBatch(): Promise<void> {
       const collection = !await sharedPoolReachedThreshold() && !manualPausePending()
         ? await collectPool(recoveryBatch.value!, sharedPoolReachedThreshold) : undefined
       const admitted = await sharedPoolReachedThreshold()
-      if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于共享候选池准备阶段')) return
+      if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于共享候选池准备阶段')) return false
       if (!admitted) {
         const updated = requireRecoveryBatchResult(
           await runRecovery(['batch', 'update', '--batch-id', batchId, '--state', 'needs_retry']), batchId
@@ -8271,7 +8530,7 @@ async function runSelectionBatch(): Promise<void> {
         if (savedPool && await canResumePendingCandidatePool(updated, savedPool)) {
           scheduleCandidatePoolResume(updated, savedPool)
         }
-        return
+        return false
       }
       await persistAccount(gateAccount, {
         sourcePoolState: {
@@ -8283,17 +8542,17 @@ async function runSelectionBatch(): Promise<void> {
         stage: '共享候选池', code: 'INFO_BATCH_POOL_ADMITTED',
         message: `共享候选池达到 ${CANDIDATE_POOL_START_PERCENT}%，开始全批账号选品。`
       })
+      return true
     }
     const firstSelectionPassFinished = (task: SelectionRecoveryAccount): boolean =>
       task.state === 'completed' || task.sourcePoolState?.firstSelectionPassFinished === true
     const allFirstSelectionPassesFinished = (): boolean => persistedAccounts
       .filter((task) => activeById.get(task.accountId)?.status === 'active')
       .every(firstSelectionPassFinished)
-    const firstPassRunning = !allFirstSelectionPassesFinished()
+    let firstPassRunning = !allFirstSelectionPassesFinished()
     const hasPendingPreparedVideo = (account: AccountRow): boolean =>
       Boolean(persistedAccounts.find((task) => task.accountId === account.id)?.completed?.some(hasPreparedBatchVideo))
-    const resumePublication = !firstPassRunning && activeBatchAccounts.some(hasPendingPreparedVideo)
-    let batchPhase: 'select' | 'publish' = 'select'
+    let batchPhase: SelectionExecutionPhase = 'select'
     let selectionRoundInterrupted = false
     const runAccount = async (account: AccountRow): Promise<SelectionAccountResult> => {
         if (account.id === requestedRefillAccountId) refillAccountStarted = true
@@ -8358,19 +8617,28 @@ async function runSelectionBatch(): Promise<void> {
           return { status: '完成' as const, message: '已完成，跳过重复执行' }
         }
 
-        if (batchPhase === 'select' && selectedSourceBatchId && task.candidates?.length) {
-          const processedIds = new Set((task.completed ?? []).filter((item) =>
-            item.cartAttempted === true || item.cartAdded === true || item.publishQueueTaskId)
-            .map((item) => String(item.productId ?? '')))
-          const scopedCandidates = task.candidates.filter((item) =>
-            !item.reusedFromBatchId || item.reusedFromBatchId === selectedSourceBatchId || processedIds.has(item.productId))
-          if (scopedCandidates.length !== task.candidates.length) {
-            const retainedIndexes = new Set(scopedCandidates.map((item) => item.cardIndex))
-            await persist({
-              candidates: scopedCandidates,
-              selectedIndexes: (task.selectedIndexes ?? []).filter((index) => retainedIndexes.has(index))
-            })
+        try {
+          if (batchPhase === 'select' && selectedSourceBatchId && task.candidates?.length) {
+            const processedIds = new Set((task.completed ?? []).filter((item) =>
+              item.cartAttempted === true || item.cartAdded === true || item.publishQueueTaskId)
+              .map((item) => String(item.productId ?? '')))
+            const scopedCandidates = task.candidates.filter((item) =>
+              !item.reusedFromBatchId || item.reusedFromBatchId === selectedSourceBatchId || processedIds.has(item.productId))
+            if (scopedCandidates.length !== task.candidates.length) {
+              const retainedIndexes = new Set(scopedCandidates.map((item) => item.cardIndex))
+              await persist({
+                candidates: scopedCandidates,
+                selectedIndexes: (task.selectedIndexes ?? []).filter((index) => retainedIndexes.has(index))
+              })
+            }
           }
+        } catch (cause) {
+          const reason = cause instanceof Error ? cause.message : String(cause)
+          await appendAccountLog({
+            stage: '账号选品启动', code: 'ACCOUNT_CANDIDATE_SCOPE_FAILED',
+            message: '账号候选范围检查失败：' + conciseFailureMessage(reason), detail: reason
+          })
+          throw cause
         }
         let candidatePlan = poolMode ? undefined : batchCandidatePlans[String(account.id)]
         let validPoolCandidateCount = 0
@@ -8417,9 +8685,40 @@ async function runSelectionBatch(): Promise<void> {
         let browserCloseFailure = ''
         const resumingPartialAccount = task.state === 'needs_retry' || task.state === 'failed'
         try {
+          let changedPublication = await refreshBatchPublishCheckpoints(task)
+          if (batchPhase === 'resume_publication') {
+            const priority = await runEngine('publish_queue.py', [
+              '--db', DB_PATH, 'prioritize-batch-publication', '--batch-id', batchId, '--account-id', String(task.accountId)
+            ])
+            if (priority.ok !== true) throw new Error(String(priority.error ?? '未确认原批次任务的待发排期'))
+            if (Number(priority.prioritized) > 0) changedPublication = (await refreshBatchPublishCheckpoints(task)) || changedPublication
+          }
+          if (changedPublication) await persist({ completed: task.completed })
+          const publishTarget = Math.max(1, Math.min(10, Number(context.settings.candidateLimit ?? 5) || 5))
+          const savedItems = task.completed ?? []
+          const progress = batchPublicationProgress(savedItems)
+          const prepareSavedVideo = savedItems.some(hasBatchVideoToPrepare)
+          const newProductSlots = remainingBatchPublishSlots(savedItems, publishTarget)
+          if (progress.published >= publishTarget && progress.pending === 0) {
+            await persist({ state: 'completed', stage: 'completed', error: '' })
+            return { status: '完成', message: `本批确认发布 ${progress.published}/${publishTarget}。`, continueBatch: true }
+          }
+          if (batchPhase === 'resume_publication' && !savedItems.some((item) =>
+            ![38, 39, 42].includes(Number(item.publishQueueTaskId)) &&
+              (hasBatchVideoToPrepare(item) || hasPreparedBatchVideo(item)))) {
+            const reason = `已加车商品已核对，${progress.pending} 件等待原排期或平台核查。`
+            await persist({ state: 'needs_retry', stage: 'video_pending', error: reason })
+            await appendAccountLog({ stage: '续发已加车商品', code: 'INFO_EXISTING_PUBLICATION_WAITING', message: reason })
+            return { status: '部分完成', message: reason, continueBatch: true }
+          }
+          if (batchPhase === 'select' && !prepareSavedVideo &&
+              (newProductSlots === 0 || savedItems.some(hasPreparedBatchVideo))) {
+            const reason = `本批确认发布 ${progress.published}/${publishTarget}，已有 ${progress.pending} 件保留原发布任务。`
+            await persist({ state: 'needs_retry', stage: 'video_pending', error: reason })
+            return { status: '部分完成', message: reason, continueBatch: true }
+          }
           if (poolMode && batchPhase === 'select') {
-            const publishTarget = Math.max(1, Math.min(10, Number(context.settings.candidateLimit ?? 5) || 5))
-            const resumeExistingCart = getSelectionRecoveryMode(
+            const resumeExistingCart = prepareSavedVideo || getSelectionRecoveryMode(
               task.stage || '', Boolean(task.candidates?.length && task.selectedIndexes?.length),
               task.completed ?? [], publishTarget
             ).resumeAfterCart
@@ -8436,10 +8735,10 @@ async function runSelectionBatch(): Promise<void> {
             }
             const savedPool = recoveryBatch.value?.payload.candidatePool as BatchCandidatePool | undefined
             if (!canConsume) {
-              const progress = `当前账号可分配候选 ${candidatePlan?.candidates.length ?? 0}/${candidatePlan?.remainingCapacity ?? publishTarget}`
+              const allocation = `当前账号可分配候选 ${candidatePlan?.candidates.length ?? 0}/${candidatePlan?.remainingCapacity ?? newProductSlots}`
               const reason = savedPool?.status === 'ready'
-                ? progress + '，已达到当前采集上限，账号缺额和检查点已保存。'
-                : collectorWait || progress + '，已保留检查点等待补齐。'
+                ? allocation + '，当前池无新增可用商品，发布缺额和检查点已保存。'
+                : collectorWait || allocation + '，已保留检查点等待补齐。'
               await persist({ state: 'needs_retry', stage: task.stage || 'queued', error: reason })
               await appendAccountLog({ stage: '候选分配', code: 'WARNING_ACCOUNT_POOL_INSUFFICIENT', message: reason })
               return { status: '部分完成' as const, message: reason, continueBatch: true }
@@ -8568,7 +8867,7 @@ async function runSelectionBatch(): Promise<void> {
               (item.publishQueueStatus === 'published' ||
                 (!item.videoProcessingFailed && !item.publishQueueUnknown && !item.publishQueueError)))
               .map((item) => String(item.productId ?? '')).filter(Boolean)).size
-            if (batchPhase === 'select' && usableCartCount < target && !manualPausePending() &&
+            if (batchPhase === 'select' && !prepareSavedVideo && usableCartCount < target && !manualPausePending() &&
                 (exhaustedManualRefill || (automaticRefill && !previousItems.some(
                   (item) => item.historicalCartCheckRound === refillRound
                 )))) {
@@ -8765,7 +9064,65 @@ async function runSelectionBatch(): Promise<void> {
           percent: stagePercent
         }
     }
-    const selectionAccounts = resumePublication ? [] : firstPassRunning
+    const resumePublicationAccounts = userInitiated && resumingExistingBatch ? activeTaskAccounts.filter((account) =>
+      persistedAccounts.some((task) => task.accountId === account.id && task.state !== 'completed' &&
+        batchPublicationProgress(task.completed ?? []).pending > 0)
+    ) : []
+    let resumeOutcomes: SelectionBatchOutcome[] = []
+    if (resumePublicationAccounts.length) {
+      batchPhase = 'resume_publication'
+      livePublicationBatchId.value = batchId
+      phaseAccounts = resumePublicationAccounts
+      batchProgressPhase.value = 'account'
+      await appendBatchLog({
+        stage: '续发已加车商品', code: 'INFO_EXISTING_PUBLICATION_STARTED',
+        message: `恢复原批次，先处理 ${resumePublicationAccounts.length} 个账号已确认加车的待发商品。`
+      })
+      resumeOutcomes = await runSequentialSelectionBatch(resumePublicationAccounts, runAccount, onBatchAccountStatus, null, true)
+      selectionRoundInterrupted = resumeOutcomes.some((item) => item.status === '失败' || item.status === '未执行' ||
+        String(item.message ?? '').includes('账号浏览器关闭失败')) || manualPausePending()
+      batchPhase = 'select'
+      livePublicationBatchId.value = null
+      phaseAccounts = activeTaskAccounts
+      handledAccountIds.clear()
+      firstPassRunning = !allFirstSelectionPassesFinished()
+    }
+    if (!selectionRoundInterrupted) {
+      if (selectedSourceBatchId && batchPayload.candidatePool && persistedAccounts.some((task) =>
+        task.state !== 'completed' && activeTaskAccounts.some((account) => account.id === task.accountId))) {
+        const checked = await runRecovery(['batch', 'pool-reuse', '--batch-id', batchId], {
+          filterFingerprint: batchCandidatePoolFingerprint(snapshot),
+          sourceBatchId: selectedSourceBatchId
+        })
+        if (typeof checked.error === 'string' && checked.error) throw new Error(checked.error)
+        const summary = checked.pool as {
+          sourceBatchIds?: string[]; importedCount?: number
+          discardedHistoryHints?: number; discardedHistoryRows?: number
+        } | undefined
+        if (summary?.sourceBatchIds?.length !== 1 || summary.sourceBatchIds[0] !== selectedSourceBatchId) {
+          throw new Error('所选历史候选池无法核对，已保留原批次检查点。')
+        }
+        const imported = summary.importedCount ?? 0
+        const discardedHints = summary.discardedHistoryHints ?? 0
+        const discardedRows = summary.discardedHistoryRows ?? 0
+        if (imported || discardedHints || discardedRows) {
+          const updated = requireRecoveryBatchResult(await runRecovery(['batch', 'latest']), batchId)
+          recoveryBatch.value = updated
+          showSavedPoolCheckpoint(updated)
+          await runRecovery(['log', 'append', '--batch-id', batchId, '--account-id', '0'], {
+            stage: '候选池恢复', code: 'INFO_SELECTED_POOL_REUSE_SCOPE_RESTORED',
+            message: `从所选历史池补入 ${imported} 件候选，清理旧重核线索 ${discardedHints} 条、旧历史候选记录 ${discardedRows} 条。消费账号按当前商品详情选品。`,
+            detail: `所选来源批次 ${selectedSourceBatchId}。账号加车、发布和商品占用继续按原检查点恢复。`
+          })
+        }
+      }
+      if (!await ensureConsumerPoolReady()) return
+    }
+    const resumePublication = !firstPassRunning && activeTaskAccounts.some(hasPendingPreparedVideo)
+    const selectionAccounts = selectionRoundInterrupted ? [] : resumePublication
+      ? taskAccounts.filter((account) => persistedAccounts.find((task) => task.accountId === account.id)
+        ?.completed?.some((item) => hasBatchVideoToPrepare(item) || Boolean(item.publishQueueTaskId)))
+      : firstPassRunning
       ? taskAccounts.filter((account) => {
         const task = persistedAccounts.find((item) => item.accountId === account.id)
         return task && !firstSelectionPassFinished(task)
@@ -8799,8 +9156,11 @@ async function runSelectionBatch(): Promise<void> {
       resumePriorityAccountId,
       true
     )
+    for (const resumed of resumeOutcomes) {
+      if (!outcomes.some((item) => item.accountId === resumed.accountId)) outcomes.push(resumed)
+    }
     if (!selectionRoundInterrupted && !manualPausePending() && allFirstSelectionPassesFinished()) {
-      const publishingAccounts = activeBatchAccounts.filter(hasPendingPreparedVideo)
+      const publishingAccounts = (userInitiated ? activeTaskAccounts : activeBatchAccounts).filter(hasPendingPreparedVideo)
       if (publishingAccounts.length) {
         batchPhase = 'publish'
         livePublicationBatchId.value = batchId
@@ -8828,22 +9188,18 @@ async function runSelectionBatch(): Promise<void> {
             String(outcome.message ?? '').startsWith(COLLECTOR_WAIT_NOTICE)) continue
         const previousRound = Math.max(0, Number(task.sourcePoolState?.refillRound ?? 0) || 0)
         const round = previousRound + 1
-        const minutes = selectionRefillDelayMinutes(round)
-        if (minutes === null) {
-          const capped = await runRecovery(['account', 'update', '--batch-id', batchId,
-            '--account-id', String(task.accountId)], {
-            sourcePoolState: { ...(task.sourcePoolState ?? { sources: {}, samePoolCount: 0 }),
-              refillRound: previousRound, refillStartFailures: undefined, refillRetryAt: undefined }
-          })
-          Object.assign(task, capped.account as SelectionRecoveryAccount)
-          await runRecovery(['log', 'append', '--batch-id', batchId, '--account-id', String(task.accountId)], {
-            stage: '批次末尾补齐', code: 'WARNING_ACCOUNT_REFILL_LIMIT_REACHED',
-            message: `账号已达到 ${MAX_SELECTION_REFILL_ROUNDS} 轮自动补齐上限；缺额和商品检查点保留待恢复。`,
-            detail: task.error || '发布成功数尚未达到账号目标。'
-          })
-          continue
-        }
-        const retryAt = new Date(Date.now() + minutes * 60_000).toISOString()
+        const minutes = selectionRefillDelayMinutes(round) ?? 60
+        const items = task.completed ?? []
+        const target = Math.max(1, Math.min(10, Number(contexts.get(task.accountId)?.settings.candidateLimit ?? 5) || 5))
+        const waitingOnPublication = remainingBatchPublishSlots(items, target) === 0 &&
+          !items.some(hasBatchVideoToPrepare) && !items.some(hasPreparedBatchVideo)
+        const now = Date.now()
+        const futureSchedules = items.filter((item) => item.publishQueueStatus === 'scheduled' || item.publishQueueStatus === 'uploaded_waiting_publish')
+          .map((item) => Date.parse(String(item.publishScheduleAt ?? '')))
+          .filter((time) => Number.isFinite(time) && time > now)
+        const nextTime = waitingOnPublication && futureSchedules.length
+          ? Math.min(...futureSchedules) : now + (waitingOnPublication ? Math.max(60, minutes) : minutes) * 60_000
+        const retryAt = new Date(nextTime).toISOString()
         const saved = await runRecovery(['account', 'update', '--batch-id', batchId,
           '--account-id', String(task.accountId)], {
           sourcePoolState: { ...(task.sourcePoolState ?? { sources: {}, samePoolCount: 0 }),
@@ -8852,7 +9208,7 @@ async function runSelectionBatch(): Promise<void> {
         Object.assign(task, saved.account as SelectionRecoveryAccount)
         await runRecovery(['log', 'append', '--batch-id', batchId, '--account-id', String(task.accountId)], {
           stage: '批次末尾补齐', code: 'INFO_ACCOUNT_REFILL_SCHEDULED',
-          message: `账号缺额已保存；第 ${round}/${MAX_SELECTION_REFILL_ROUNDS} 轮补齐安排在 ${retryAt}，等待 ${minutes} 分钟。`,
+          message: `账号发布缺额已保存；第 ${round} 轮续跑安排在 ${retryAt}。`,
           detail: task.error || '按原筛选条件、原账号和原商品检查点补齐。'
         })
       }
@@ -9055,8 +9411,10 @@ async function startSelectionFromButton(): Promise<void> {
   await startSelection(true)
 }
 
-async function startSelection(userInitiated = false): Promise<boolean> {
+async function startSelection(userInitiated = false, scheduled = false): Promise<boolean> {
   if (manualPausePending()) return false
+  if (!userInitiated && !scheduled && (!sessionSelectionBatchId ||
+      recoveryBatch.value?.batchId !== sessionSelectionBatchId)) return false
   const autoStartBatchId = automaticResumeBatchId
   const autoStartAccountId = automaticResumeAccountId
   const intent = cooldownAutoResumeIntent.value
@@ -9301,7 +9659,7 @@ async function handleScheduledSelectionStart(due: SelectionScheduleDue): Promise
         await traceScheduledRun(due, 'attempt_started', attempts)
         error.value = ''
         notice.value = `每日计划 ${due.time}：正在运行选品流程（第 ${attempts} 次尝试）。`
-        const started = await startSelection()
+        const started = await startSelection(false, true)
         if (freshPublishRecoveryBlock(recoveryBatch.value)) continue
         if (manualPausePending()) {
           outcome = 'manual-paused'
@@ -9410,15 +9768,15 @@ watch(accountId, () => {
   candidateSelectionCustomized.value = false
   previewCandidatePool.value = null
   previewCandidatePoolCount.value = 0
-  if (selectionUiDataReady.value && (props.active || props.dialogOnly) && activeTab.value === '账号个性化') {
-    void loadAccountSettings()
+})
+watch([activeTab, accountId, editingAccountPublishTargets], ([tab, , editingTargets]) => {
+  if (!editingTargets && selectionUiDataReady.value && (props.active || props.dialogOnly) && tab === '账号个性化') {
+    readVisibleAccountSettings()
   }
 })
-watch(activeTab, (tab) => {
-  if (selectionUiDataReady.value && (props.active || props.dialogOnly) && tab === '账号个性化') {
-    void loadAccountSettings()
-  }
-})
+watch([editingAccountPublishTargets, () => props.active], ([editingTargets, active]) => {
+  if (editingTargets && active) void loadAccountPublishTargets()
+}, { immediate: true })
 watch([() => props.active, selectionInitialized], ([active, initialized]) => {
   if (active && initialized) void ensureSelectionUiData()
 })
@@ -9480,20 +9838,6 @@ onMounted(async () => {
   } finally {
     busy.value = false
     selectionInitialized.value = true
-    const pendingBatch = recoveryBatch.value
-    const pendingPool = pendingBatch?.payload.candidatePool as BatchCandidatePool | undefined
-    if (pendingBatch?.state === 'needs_retry' && pendingPool?.status === 'collecting' &&
-        !loginPreflight.value && await canResumePendingCandidatePool(pendingBatch, pendingPool)) {
-      scheduleCandidatePoolResume(pendingBatch, pendingPool)
-      const consumerStatus = hasStartedSelectionConsumer(pendingBatch)
-        ? '本批消费账号此前已启动，候选不足时按原条件补采。'
-        : `共享候选池有效候选达到 ${CANDIDATE_POOL_START_PERCENT}% 后，全批账号开始选品。`
-      notice.value = `候选池 ${pendingPool.rows.length}/${pendingPool.target}，已恢复检查点，将按当前账号需求复核候选。` + consumerStatus
-    } else if (pendingBatch && pendingPool && !loginPreflight.value &&
-        hasStaleReadyPoolAccount(pendingBatch, pendingPool)) {
-      scheduleCandidatePoolResume(pendingBatch, pendingPool)
-      notice.value = '候选池已达标；旧账号候选均不可用，客户端将从现成池自动重分配并续选。'
-    }
   }
 })
 
@@ -9546,9 +9890,9 @@ onUnmounted(() => {
             <span class="muted">账号可单独覆盖通用设置</span>
           </div>
           <div class="category-mode-options" role="group" aria-label="账号选品模式">
-            <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode" value="inherit" :disabled="busy"> 沿用通用模式</label>
-            <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode" value="general" :disabled="busy"> 通用数据模式</label>
-            <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode" value="category" :disabled="busy"> 品类模式</label>
+            <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode" value="inherit" :disabled="busy"> 沿用默认类目设置</label>
+            <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode" value="general" :disabled="busy"> 全部类目（可排除）</label>
+            <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode" value="category" :disabled="busy"> 按类目选品</label>
           </div>
           <p v-if="accountDraft.selectionMode === 'inherit'" class="hint">当前通用模式：{{ global.selectionMode === 'category' ? '品类模式' : '通用数据模式（全部类目，排除 ' + selectedCategoryCount(global.excludedCategorySelection) + ' 个类目）' }}。</p>
           <p v-else-if="accountDraft.selectionMode === 'general'" class="hint">该账号使用通用数据模式，并应用本账号设置中的 {{ selectedCategoryCount(accountDraft.excludedCategorySelection) }} 个排除类目。</p>
@@ -9620,16 +9964,28 @@ onUnmounted(() => {
           </template>
         </section>
         <section class="card">
-          <h2>本账号每日配额</h2>
+          <h2>此账号的本批发布目标</h2>
+          <div class="form-grid">
+            <label>本批发布条数
+              <input
+                :value="accountPublishTargetOverride ?? ''" type="number" min="1" max="10" step="1"
+                :placeholder="'默认 ' + global.candidateLimit + ' 条'" :disabled="busy"
+                @input="accountPublishTargetOverride = ($event.target as HTMLInputElement).value === '' ? null : ($event.target as HTMLInputElement).valueAsNumber"
+              >
+            </label>
+          </div>
+          <p class="hint">留空时继承默认发布目标 {{ global.candidateLimit }} 条。</p>
+        </section>
+        <section class="card">
+          <h2>此账号的每日发布上限</h2>
           <label class="check-row account-filter-toggle">
             <input v-model="accountDraft.dailyQuotaOverride.enabled" type="checkbox" :disabled="busy">
             单独设置此账号的每日限额
           </label>
           <div class="form-grid">
-            <label>每日商品数上限<input v-model.number="accountDraft.dailyQuotaOverride.perAccountProducts" type="number" min="1" :disabled="busy || !accountDraft.dailyQuotaOverride.enabled"></label>
-            <label>每日视频数上限<input v-model.number="accountDraft.dailyQuotaOverride.perAccountVideos" type="number" min="1" :disabled="busy || !accountDraft.dailyQuotaOverride.enabled"></label>
+            <label>每日发布条数<input v-model.number="accountDraft.dailyQuotaOverride.perAccountVideos" type="number" min="1" :disabled="busy || !accountDraft.dailyQuotaOverride.enabled"></label>
           </div>
-          <p class="hint">关闭时继承通用默认值（{{ global.quota.perAccountProducts }} 个商品 / {{ global.quota.perAccountVideos }} 条视频）。只影响后续选品和新建计划；已有计划仍计入对应日期用量。限额是客户端调度设置，不代表平台承诺的处理能力。</p>
+          <p class="hint">关闭时继承每日发布 {{ global.quota.perAccountVideos }} 条。额度用于排期和发布，已加车商品按原任务续做。</p>
         </section>
         <section class="card">
           <label class="check-row account-filter-toggle">
@@ -9646,6 +10002,7 @@ onUnmounted(() => {
             :rank-category-options="quotaCategoryOptions"
             :filter-catalog-updated-at="filterCatalogUpdatedAt"
             :disabled="busy"
+            :show-target="false"
             :show-sync="true"
             :syncing="busy"
             @sync="refreshFilterCatalog"
@@ -9665,7 +10022,7 @@ onUnmounted(() => {
       </div>
       <footer class="account-settings-foot">
         <button class="btn" :disabled="busy" @click="closeDialog">取消</button>
-        <button class="btn primary" :disabled="busy || accountId === null" @click="saveAccount">{{ busy ? '保存中…' : '保存' }}</button>
+        <button class="btn primary" :disabled="busy || !accountSettingsReady" @click="saveAccount">{{ busy ? '保存中…' : '保存' }}</button>
       </footer>
     </div>
   </section>
@@ -9677,13 +10034,13 @@ onUnmounted(() => {
     <Teleport to="body">
       <div v-if="selectionSettingsDialogOpen" class="selection-settings-dialog-backdrop" @click="closeSelectionSettingsDialog" @keydown.esc.window.stop="closeSelectionSettingsDialog"></div>
     </Teleport>
-    <header class="page-head">
+    <header class="page-head" data-workspace-section="selection-progress">
       <div>
         <h1>开始选品</h1>
         <p>按已保存的规则，为启用账号自动挑选商品</p>
       </div>
       <div class="head-actions">
-        <button class="btn" type="button" :disabled="busy" title="在当前客户端内打开居中设置面板" @click="openSelectionSettingsDialog">打开设置面板</button>
+        <button class="btn" type="button" :disabled="busy" data-workspace-section-trigger="selection-settings selection-pools" data-workspace-section-stage="0" @click="openSelectionSettingsDialog">选品设置</button>
         <button v-if="(busy && selectionProgress?.mode === 'batch' && selectionProgress?.state === 'running') || (!busy && recoveryBatch?.state === 'needs_retry') || manualPausePending()" class="btn selection-pause-action" type="button" :disabled="manualPausePending() || manualPauseSaving" @click="requestManualSelectionPause">
           {{ manualPausePending() ? (busy ? '正在安全暂停…' : '已暂停选品') : '暂停选品' }}
         </button>
@@ -9707,15 +10064,15 @@ onUnmounted(() => {
     <p v-if="notice" class="notice selection-top-feedback" role="status">{{ selectionNoticePresentation.userMessage }}</p>
     <div v-if="savedLocalPools[0] && savedLocalPools[0].count + savedLocalPools[0].pendingRevalidationCount > 0" class="saved-local-pool-banner" role="status">
       <span>本机已有候选池：{{ savedLocalPools[0].count + savedLocalPools[0].pendingRevalidationCount }} 件已存。手动选择历史池后，可用候选直接进入批次。</span>
-      <button class="btn" type="button" :disabled="busy" @click="openSelectionSettingsDialog">查看并使用</button>
+      <button class="btn" type="button" :disabled="busy" @click="openSelectionPoolDialog">查看候选池</button>
     </div>
-    <details class="client-advanced">
+    <details class="client-advanced" data-workspace-section="selection-daily">
       <summary>每日定时选品：{{ dailySelectionSchedule.enabled ? `已开启，每天 ${dailySelectionSchedule.time}` : '未开启' }}</summary>
     <section class="daily-selection-schedule" aria-label="每日定时选品">
       <div class="daily-selection-copy">
         <strong>每日定时选品</strong>
         <span>{{ dailySelectionSchedule.enabled ? `每天 ${dailySelectionSchedule.time} 为所有启用账号启动当前自动流程` : '关闭中；启用后按每天设定时间自动开始' }}</span>
-        <small>到设定时间自动启动；用户手动暂停时等待点击“继续选品”，未登录或需人工验证时暂停，其余失败保留进度并持续重试。完成后等待下一天计划；客户端需保持运行，安装版可选登录启动。</small>
+        <small>客户端运行期间到点自动启动。错过时间的旧批次保留，点击“继续选品”接续。用户手动暂停、未登录或需要验证时等待处理。</small>
       </div>
       <label class="daily-schedule-toggle">
         <input v-model="dailySelectionSchedule.enabled" type="checkbox" :disabled="dailySelectionSchedule.saving" @change="!dailySelectionSchedule.enabled && (dailySelectionSchedule.launchAtLogin = false)">
@@ -9734,13 +10091,13 @@ onUnmounted(() => {
       </button>
     </section>
     </details>
-    <details v-if="accounts.length" class="account-statuses"><summary>账号选品状态（{{ accounts.length }}）</summary><span v-for="account in accounts" :key="account.id">{{ account.name }}：{{ accountStatuses[account.id] }}</span></details>
+    <details v-if="accounts.length" class="account-statuses" data-workspace-section="selection-accounts"><summary>账号选品状态（{{ accounts.length }}）</summary><span v-for="account in accounts" :key="account.id">{{ account.name }}：{{ accountStatuses[account.id] }}</span></details>
     <section v-if="selectionCooldownArmed" class="selection-cooldown" role="status" aria-live="polite">
       <strong>百应暂时限流</strong>
       <p v-if="selectionCooldownRemaining > 0 && autoResumeAccountId !== null">已暂停后续百应请求，约 {{ selectionCooldownRemaining }} 秒后将从本机保存的检查点自动继续选品。</p>
-      <p v-else-if="selectionCooldownRemaining > 0">百应请求暂缓约 {{ selectionCooldownRemaining }} 秒；当前没有可自动恢复的限流检查点。</p>
+      <p v-else-if="selectionCooldownRemaining > 0">百应请求暂缓约 {{ selectionCooldownRemaining }} 秒，到期后可手动继续选品。</p>
       <p v-else-if="autoResumeAccountId !== null">冷却已结束，正在从保存的检查点自动继续；也可手动点击“继续选品”。</p>
-      <p v-else>冷却已结束；当前没有可自动恢复的限流检查点，可在确认页面后重新选品。</p>
+      <p v-else>冷却已结束，可点击“继续选品”。</p>
     </section>
     <section v-if="showCandidatePoolProgress" class="selection-progress-card selection-pool-progress" :class="{ finished: batchStageProgress?.started, failed: batchProgressPhase === 'pool' && selectionProgress?.state === 'failed' }" aria-live="polite">
       <div class="selection-progress-head">
@@ -9802,7 +10159,7 @@ onUnmounted(() => {
             <tr v-for="task in batchStageProgress.tasks" :key="task.id"
               :class="{ current: batchStageProgress.running && selectionProgress?.accountId === task.id }">
               <th scope="row">{{ task.name }}</th>
-              <td>{{ task.state === 'failed' ? '待处理' : task.firstPassFinished ? '已结束' :
+              <td>{{ task.state === 'failed' ? '待处理' : task.firstPassFinished ? '首轮已结束' :
                 batchStageProgress.done ? '未完成' : batchStageProgress.paused || task.state === 'needs_retry' ? '待恢复' :
                   batchStageProgress.running && task.state === 'in_progress' ? '选品中' :
                     task.state === 'in_progress' ? '待恢复' : '等待开始' }}</td>
@@ -9867,68 +10224,149 @@ onUnmounted(() => {
 
     <details class="client-advanced selection-settings-advanced" :class="{ 'selection-settings-advanced--dialog': selectionSettingsDialogOpen }" :open="selectionSettingsDialogOpen || Boolean(error) || recoveryBatch?.state === 'needs_retry' || undefined">
       <summary @click="selectionSettingsDialogOpen && $event.preventDefault()">
-        {{ selectionSettingsDialogOpen ? `选品设置 — ${activeTab === '通用设置' ? '通用' : accounts.find((item) => item.id === accountId)?.name ?? '账号'}` : '调整筛选条件与账号设置' }}
+        选品设置
       </summary>
       <button v-if="selectionSettingsDialogOpen" class="selection-settings-dialog-close" type="button" aria-label="关闭选品设置" :disabled="busy" @click="closeSelectionSettingsDialog">×</button>
-      <div class="selection-settings-dialog-content">
+      <div class="selection-settings-dialog-content" data-workspace-section="selection-settings">
       <p v-if="selectionSettingsDialogOpen && error" class="error selection-settings-dialog-feedback" role="alert">{{ selectionErrorPresentation.userMessage }}</p>
       <p v-else-if="selectionSettingsDialogOpen && notice" class="notice selection-settings-dialog-feedback" role="status">{{ selectionNoticePresentation.userMessage }}</p>
       <div class="advanced-actions">
-        <button class="btn" :disabled="busy || (activeTab === '账号个性化' && accountId === null)" @click="activeTab === '通用设置' ? saveGlobal() : saveAccount()">{{ busy ? '保存中…' : activeTab === '通用设置' ? '保存通用设置' : '保存账号设置' }}</button>
+        <button v-if="!editingAccountPublishTargets || !selectionSettingsDialogOpen" class="btn"
+          :disabled="selectionSettingsSaveDisabled" @click="saveVisibleSelectionSettings">{{ selectionSettingsSaveLabel }}</button>
         <button class="btn" type="button" :disabled="busy" @click="refreshSelectionAccounts()">刷新账号（{{ accounts.length }}）</button>
-        <button class="btn" :disabled="busy" @click="previewCandidates">预览候选</button>
+        <button class="btn" :disabled="busy" @click="previewSettingsCandidates">预览候选商品</button>
       </div>
-    <div class="tabs">
-      <button :class="{ active: activeTab === '通用设置' }" @click="activeTab = '通用设置'">通用设置</button>
-      <button :class="{ active: activeTab === '账号个性化' }" @click="activeTab = '账号个性化'">账号个性化选品</button>
-      <button v-if="activeTab === '账号个性化'" class="account-state" disabled>当前账号：{{ accounts.find((item) => item.id === accountId)?.name ?? '未选择' }}</button>
+    <div class="tabs settings-scope" role="group" aria-label="设置适用范围">
+      <button type="button" :class="{ active: activeTab === '通用设置' }" :aria-pressed="activeTab === '通用设置'" :disabled="busy" @click="changeSettingsScope('通用设置')">默认设置</button>
+      <button type="button" :class="{ active: activeTab === '账号个性化' }" :aria-pressed="activeTab === '账号个性化'" :disabled="busy" @click="changeSettingsScope('账号个性化')">按账号设置</button>
+      <label v-if="activeTab === '账号个性化' && !editingAccountPublishTargets" class="settings-account-scope">
+        账号
+        <select v-model.number="accountId" class="account-select" :disabled="busy">
+          <option :value="null" disabled>请选择账号</option>
+          <option v-for="account in selectionScopeAccounts" :key="account.id" :value="account.id">{{ account.name }}{{ account.status === 'active' ? '' : '（已停用）' }}</option>
+        </select>
+      </label>
     </div>
 
+    <nav class="settings-jumps" aria-label="选品设置分组">
+      <button v-for="section in settingsSections" :key="section.key" class="btn" type="button"
+        :class="{ active: settingsSection === section.key }" :aria-pressed="settingsSection === section.key" :disabled="busy"
+        @click="showSettingsSection(section.key)">{{ section.label }}</button>
+      <button class="btn settings-pool-link" type="button" :class="{ active: settingsSection === 'pools' }"
+        :aria-pressed="settingsSection === 'pools'" :disabled="busy" data-workspace-section-trigger="selection-pools" data-workspace-section-stage="1" @click="showSettingsSection('pools')">查看候选池</button>
+    </nav>
+
     <div class="body-layout">
-      <div ref="settingsScrollRef" class="settings-scroll">
-        <nav class="settings-jumps" aria-label="快速定位设置">
+      <div ref="settingsScrollRef" class="settings-scroll" data-workspace-section="selection-pools">
+        <section v-if="settingsSection === 'target'" class="card settings-target-card">
+          <h2>本批发布目标</h2>
           <template v-if="activeTab === '通用设置'">
-            <button class="btn" type="button" @click="jumpToSelectionSection('candidate-collector-pool')">候选池配额</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('global-mode')">选品模式</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('global-path')">下载路径</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('global-filters')">选品条件</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('global-quota')">执行与配额</button>
-            <button class="btn" type="button" :disabled="busy" @click="bannedWordsDialogOpen = true">屏蔽词</button>
+            <div class="form-grid">
+              <label>每账号本批发布目标（条）
+                <input :value="global.candidateLimit" type="number" min="1" max="10" step="1" :disabled="busy"
+                  @input="global.candidateLimit = Number(($event.target as HTMLInputElement).value)">
+              </label>
+            </div>
+            <p class="hint">以抖音确认发布成功的条数为准。单个账号可在「按账号设置」中使用独立目标。</p>
           </template>
           <template v-else>
-            <button class="btn" type="button" @click="jumpToSelectionSection('account-mode')">账号模式</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('account-quota')">每日配额</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('account-filters')">账号筛选</button>
-            <button class="btn" type="button" @click="jumpToSelectionSection('account-path')">账号路径</button>
+            <p class="hint">默认每账号 {{ global.candidateLimit }} 条。这里设置的是新建批次的抖音确认发布目标。</p>
+            <p v-if="accountPublishTargetsLoading" class="hint" role="status">正在读取各账号发布目标…</p>
+            <div v-else-if="accountPublishTargetsError" class="account-publish-target-read-error">
+              <p class="error" role="alert">{{ accountPublishTargetsError }}</p>
+              <button class="btn" type="button" :disabled="busy" @click="loadAccountPublishTargets">重试读取</button>
+            </div>
+            <div v-else-if="accountPublishTargetRows.length" class="account-publish-target-scroll">
+              <table class="account-publish-target-table" aria-label="各账号本批发布目标">
+                <thead>
+                  <tr><th scope="col">账号</th><th scope="col">设置方式</th><th scope="col">发布目标（条）</th><th scope="col">操作</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="{ account, draft } in accountPublishTargetRows" :key="account.id">
+                    <th scope="row">
+                      {{ account.name }}<small v-if="account.status !== 'active'" class="hint">（已停用）</small>
+                    </th>
+                    <td>
+                      <select :value="draft.target === null ? 'default' : 'override'" :disabled="busy"
+                        :aria-label="account.name + '的发布目标设置方式'"
+                        @change="draft.target = ($event.target as HTMLSelectElement).value === 'default' ? null : draft.savedTarget ?? global.candidateLimit">
+                        <option value="default">继承默认</option>
+                        <option value="override">单独设置</option>
+                      </select>
+                    </td>
+                    <td>
+                      <span v-if="draft.target === null">{{ global.candidateLimit }}</span>
+                      <input v-else :value="Number.isNaN(draft.target) ? '' : draft.target"
+                        type="number" min="1" max="10" step="1" :disabled="busy"
+                        :aria-label="account.name + '的本批发布目标（条）'"
+                        @input="draft.target = ($event.target as HTMLInputElement).valueAsNumber">
+                    </td>
+                    <td><button class="btn" type="button" :disabled="busy" @click="editAccountFiltersFromTarget(account.id)">编辑筛选</button></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <p v-else class="hint">暂无可设置的账号。</p>
           </template>
-          <button v-if="candidates.length" class="btn" type="button" @click="jumpToSelectionSection('candidate-pool')">候选池 {{ candidates.length }}</button>
-        </nav>
-        <section v-if="activeTab === '通用设置' && activeQuotaPool?.rows.length" class="card" aria-label="当前批次候选池商品">
+        </section>
+
+        <section v-if="settingsSection === 'pools' && activeQuotaPool?.rows.length" class="card" aria-label="当前批次候选池商品">
           <h2>当前批次候选池（{{ activeQuotaPool.rows.length }}/{{ activeQuotaPool.target }}）</h2>
           <p class="hint">这里显示当前批次检查点已保存的候选商品；查看详情只读取本机数据，不代表消费账号已核验或加车。</p>
           <label class="active-pool-search">搜索商品 ID 或名称
             <input v-model="activePoolSearch" type="search" placeholder="输入商品 ID 或名称">
           </label>
           <p v-if="!activePoolFilteredItems.length" class="hint">没有找到匹配的商品。</p>
-          <ul v-else class="saved-pool-items">
-            <li v-for="item in activePoolVisibleItems" :key="item.productId">
+          <ul
+            v-else ref="activePoolList" class="saved-pool-items active-pool-items"
+            :style="{ '--active-pool-row-height': activePoolRowHeight + 'px' }"
+            aria-label="本页候选商品" tabindex="0" @scroll.passive="onActivePoolScroll"
+          >
+            <li
+              v-if="activePoolWindow.start" class="active-pool-spacer" aria-hidden="true"
+              :style="{ height: activePoolWindow.start * activePoolRowHeight + 'px' }"
+            ></li>
+            <li
+              v-for="(item, index) in activePoolWindow.items" :key="item.productId" class="active-pool-row"
+              :aria-posinset="activePoolWindow.start + index + 1" :aria-setsize="activePoolPageItems.length"
+            >
               <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
                 <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}</small>
               </button>
             </li>
+            <li
+              v-if="activePoolWindow.trailingRows" class="active-pool-spacer" aria-hidden="true"
+              :style="{ height: activePoolWindow.trailingRows * activePoolRowHeight + 'px' }"
+            ></li>
           </ul>
-          <div v-if="activePoolFilteredItems.length" class="saved-pool-pagination">
-            <span>共 {{ activePoolFilteredItems.length }} 件 · 第 {{ activePoolPage }}/{{ activePoolPageCount }} 页</span>
+          <div class="saved-pool-pagination">
+            <span aria-live="polite">
+              共 {{ activePoolFilteredItems.length }} 件
+              <template v-if="activePoolPageItems.length"> · 显示 {{ activePoolPageStart + 1 }}–{{ activePoolPageStart + activePoolPageItems.length }} 件</template>
+              · 第 {{ activePoolPage }}/{{ activePoolPageCount }} 页
+            </span>
+            <form class="active-pool-page-size" @submit.prevent="applyActivePoolPageSize">
+              <label>每页
+                <input
+                  v-model="activePoolPageSizeInput" type="text" inputmode="numeric" autocomplete="off"
+                  aria-label="每页条数（1 至 10000）" :aria-invalid="Boolean(activePoolPageSizeError)"
+                  @input="activePoolPageSizeError = ''"
+                >
+                条
+              </label>
+              <button class="btn" type="submit">应用</button>
+            </form>
             <button class="btn" type="button" :disabled="activePoolPage <= 1" @click="activePoolPage -= 1">上一页</button>
             <button class="btn" type="button" :disabled="activePoolPage >= activePoolPageCount" @click="activePoolPage += 1">下一页</button>
           </div>
+          <p v-if="activePoolPageSizeError" class="active-pool-page-size-error" role="alert">{{ activePoolPageSizeError }}</p>
         </section>
-        <section v-if="activeTab === '通用设置'" class="card saved-local-pools" aria-label="本机已有候选池">
+        <section v-if="settingsSection === 'pools'" class="card saved-local-pools" aria-label="本机已有候选池">
           <div class="section-title">
-            <h2>本机已有候选池</h2>
+            <h2>历史候选池</h2>
             <button class="btn" type="button" :disabled="busy || savedLocalPoolLoading" @click="loadSavedLocalPools">刷新候选池</button>
           </div>
-          <p class="hint">这里显示已落盘的商品 ID。使用时会把该池的筛选条件保存为当前通用设置，保留当前账号目标与执行设置；启动后先剔除已登记商品，再由当前启用账号逐个核验详情。池内数量不等于已加车数量。</p>
+          <p class="hint">使用历史池会沿用该池的筛选条件。各账号仍按商品 ID 核对后加车。</p>
           <p v-if="savedLocalPoolLoading" class="hint">正在读取本机候选池…</p>
           <p v-else-if="!savedLocalPools.length" class="hint">本机还没有已保存商品的候选池。</p>
           <article v-for="pool in savedLocalPools.slice(0, 3)" :key="pool.batchId" class="saved-local-pool">
@@ -10035,12 +10473,12 @@ onUnmounted(() => {
         </details>
 
         <template v-if="activeTab === '通用设置'">
-          <section id="global-mode" class="card">
-            <div class="section-title"><h2>选品模式</h2><button class="btn" @click="browserVisible = !browserVisible">{{ browserVisible ? '隐藏百应登录入口' : '显示百应登录入口' }}</button></div>
-            <p class="hint">默认从选品广场、热点趋势和联盟榜单采集候选，按统一数据门槛筛选。通用模式可排除指定类目，品类模式可自动推荐或手动限定类目。</p>
+          <section v-if="settingsSection === 'filters'" id="global-mode" class="card">
+            <div class="section-title"><h2>选品类目</h2><button v-if="!selectionSettingsDialogOpen" class="btn" @click="browserVisible = !browserVisible">{{ browserVisible ? '隐藏百应登录入口' : '显示百应登录入口' }}</button></div>
+            <p class="hint">选择全部类目或指定类目，也可以排除不想选的类目。</p>
             <div class="category-mode-options" role="group" aria-label="通用选品模式">
-              <label><input v-model="global.selectionMode" type="radio" name="global-selection-mode" value="general" :disabled="busy"> 通用数据模式（默认全部类目）</label>
-              <label><input v-model="global.selectionMode" type="radio" name="global-selection-mode" value="category" :disabled="busy"> 品类模式</label>
+              <label><input v-model="global.selectionMode" type="radio" name="global-selection-mode" value="general" :disabled="busy"> 全部类目（可排除）</label>
+              <label><input v-model="global.selectionMode" type="radio" name="global-selection-mode" value="category" :disabled="busy"> 按类目选品</label>
             </div>
             <template v-if="global.selectionMode === 'general'">
               <details class="category-picker">
@@ -10108,23 +10546,25 @@ onUnmounted(() => {
             </template>
           </section>
 
-          <section id="global-path" class="card">
+          <section v-if="settingsSection === 'advanced'" id="global-path" class="card">
             <div class="section-title">
-              <h2>通用下载目录</h2>
+              <h2>默认视频保存目录</h2>
               <button class="btn" :disabled="busy" @click="chooseGlobalDownloadPath">选择下载目录</button>
             </div>
-            <label class="path-field global-download-path">当前通用根目录
+            <label class="path-field global-download-path">当前默认目录
               <input :value="defaultDownloadRoot || '正在读取…'" readonly>
             </label>
             <details class="compact-help"><summary>路径规则</summary><p class="hint">选择后立即保存。账号独立下载路径优先；未设置时在通用目录下按账号、日期和商品分层。已有素材不会移动。</p></details>
           </section>
 
-          <details id="global-filters" class="card filter-card">
-            <summary>选品条件 · 每轮每账号目标 {{ global.candidateLimit }} 个商品</summary>
-            <p v-if="commissionRuleMigrationRequired" class="warning">旧设置把佣金率当上限；请核对现在显示的最低佣金率并保存通用设置，旧批次不会自动改写。</p>
+          <section v-if="settingsSection === 'filters'" id="global-filters" class="card">
+            <p v-if="commissionRuleMigrationRequired" class="warning">旧设置把佣金率当上限；请核对现在显示的最低佣金率并保存默认设置，旧批次不会自动改写。</p>
             <SelectionFilterEditor
               v-model="globalFilterSettings"
-              title="选品条件"
+              title="商品筛选条件"
+              section="filters"
+              :show-target="false"
+              :disabled="busy"
               :filter-groups="filterGroups"
               :feature-options="featureOptions"
               :rank-category-options="quotaCategoryOptions"
@@ -10132,26 +10572,40 @@ onUnmounted(() => {
               :show-sync="true"
               :syncing="busy"
               @sync="refreshFilterCatalog"
-            />
-          </details>
+            >
+              <template #actions>
+                <button class="btn" type="button" :disabled="busy" @click="bannedWordsDialogOpen = true">编辑标题屏蔽词</button>
+              </template>
+            </SelectionFilterEditor>
+          </section>
 
-          <section id="candidate-collector-pool" class="card">
-            <h2>候选池来源与类目配额</h2>
-            <p class="hint">可分别设置热点趋势、联盟榜单、选品广场各选多少件，并继续细分每个来源下的类目数量。</p>
+          <section v-if="settingsSection === 'pool'" id="candidate-collector-pool" class="card">
+            <h2>候选池采集设置</h2>
+            <fieldset class="settings-collector-list">
+              <legend>采集账号（选 1–2 个）</legend>
+              <label v-for="account in selectionScopeAccounts" :key="account.id">
+                <input v-model="global.candidateCollectorAccountIds" type="checkbox" :value="account.id" :disabled="busy || (!global.candidateCollectorAccountIds.includes(account.id) && (account.status !== 'active' || global.candidateCollectorAccountIds.length >= 2))">
+                {{ account.name }}（ID {{ account.id }}）
+              </label>
+            </fieldset>
+            <SelectionFilterEditor v-model="globalFilterSettings" title="候选采集来源" section="sources"
+              :filter-groups="filterGroups" :feature-options="featureOptions" :rank-category-options="quotaCategoryOptions"
+              :disabled="busy" />
+            <h3 class="settings-subheading">候选池采集数量</h3>
             <div class="candidate-quota-modes" role="group" aria-label="候选池数量设置方式">
               <button type="button" class="btn" :class="{ active: global.candidatePoolMode === 'total' }" :aria-pressed="global.candidatePoolMode === 'total'" :disabled="busy" @click="global.candidatePoolMode = 'total'">仅设置总数</button>
               <button type="button" class="btn" :class="{ active: global.candidatePoolMode === 'quota' }" :aria-pressed="global.candidatePoolMode === 'quota'" :disabled="busy" @click="global.candidatePoolMode = 'quota'">分别设置来源与类目数量</button>
             </div>
             <p v-if="quotaEditError" class="warning" role="alert">{{ quotaEditError }}</p>
             <div class="form-grid">
-              <label v-if="global.candidatePoolMode === 'total'">采集目标商品数<input v-model.number="global.candidatePoolTarget" type="number" min="1" max="2000" step="1" :disabled="busy"></label>
+              <label v-if="global.candidatePoolMode === 'total'">候选池目标（件）<input v-model.number="global.candidatePoolTarget" type="number" min="1" max="2000" step="1" :disabled="busy"></label>
             </div>
             <p v-if="global.candidatePoolMode === 'total'" class="hint">当前仅设总数，不限定各来源占比。需要分别填写三来源数量时，请点击上方“分别设置来源与类目数量”。</p>
             <template v-if="global.candidatePoolMode === 'quota'">
               <p class="hint">先填写各来源合计，再分配其中的类目数量。例：热点共 30 件，可分为指定类目 10 件、其他允许类目 20 件；细分类目不会增加来源合计。来源目标为 0 时不分配，需先移除该来源的指定类目。</p>
               <div class="candidate-quota-sources">
                 <section v-for="source in quotaSources" :key="source.key" class="candidate-quota-source">
-                  <div class="candidate-quota-source-head"><strong>{{ source.label }}</strong><label><input v-model="global.sources[source.enabledKey]" type="checkbox" :disabled="busy">启用来源</label></div>
+                  <div class="candidate-quota-source-head"><strong>{{ source.label }}</strong><span class="hint">{{ global.sources[source.enabledKey] ? '已启用' : '已停用' }}</span></div>
                   <label>来源合计（件）<input type="number" min="0" max="2000" step="1" :value="sourceQuotaTarget(source.key)" :disabled="busy" @change="setSourceQuotaTarget(source.key, $event.target as HTMLInputElement)"></label>
                   <p class="hint">指定类目 {{ sourceQuotaTarget(source.key) - sourceQuotaRemainder(source.key) }} 件 · 其他允许类目 {{ sourceQuotaRemainder(source.key) }} 件</p>
                   <p v-if="!global.sources[source.enabledKey] && sourceQuotaTarget(source.key) > 0" class="warning">来源已停用；请重新启用，或先移除类目并将来源合计设为 0。</p>
@@ -10196,36 +10650,49 @@ onUnmounted(() => {
                 </p>
               </div>
             </template>
-            <p class="hint">批次先由下列 1–2 个账号顺序只读采集，达到目标数量后，其他账号才从候选池领商品。采集账号也能参加后续选品。</p>
-            <label v-for="account in selectionScopeAccounts" :key="account.id">
-              <input v-model="global.candidateCollectorAccountIds" type="checkbox" :value="account.id" :disabled="busy || (!global.candidateCollectorAccountIds.includes(account.id) && (account.status !== 'active' || global.candidateCollectorAccountIds.length >= 2))">
-              {{ account.name }}（ID {{ account.id }}）
-            </label>
           </section>
 
-          <section id="global-quota" class="card">
-            <h2>执行设置与每日配额</h2>
+          <section v-if="settingsSection === 'advanced'" id="global-quota" class="card">
+            <h2>客户端发布排期上限</h2>
             <div class="form-grid">
-              <label>置顶发布时间<input v-model="global.execution.pinTime" type="time"></label>
-              <label>随机间隔下限（分钟）<input v-model.number="global.execution.randomIntervalMin" type="number" min="0"></label>
-              <label>随机间隔上限（分钟）<input v-model.number="global.execution.randomIntervalMax" type="number" min="0"></label>
-              <label>通用默认每品视频上限<input v-model.number="global.quota.perProductVideos" type="number" min="1"></label>
-              <label>通用默认每账号商品上限<input v-model.number="global.quota.perAccountProducts" type="number" min="1"></label>
-              <label>通用默认每账号视频上限<input v-model.number="global.quota.perAccountVideos" type="number" min="1"></label>
+              <label>同账号同商品每日上限（条）<input v-model.number="global.quota.perProductVideos" type="number" min="1" :disabled="busy"></label>
+              <label>每账号每日上限（条）<input v-model.number="global.quota.perAccountVideos" type="number" min="1" :disabled="busy"></label>
             </div>
-            <p class="hint">每轮目标数量在“选品条件”设置；这里是每日累计上限。账号未单独设置时使用这些默认值。限额只控制客户端选品和发布计划，不代表平台吞吐承诺；待确认和已排期任务会占用计划日期用量。</p>
+            <p class="hint">这里决定客户端每天安排多少条。超过当天可用额度的任务会顺延。</p>
+            <details class="compact-help settings-legacy-options">
+              <summary>旧版执行选项</summary>
+              <div class="form-grid">
+                <label>置顶发布时间<input v-model="global.execution.pinTime" type="time" :disabled="busy"></label>
+                <label>随机间隔下限（分钟）<input v-model.number="global.execution.randomIntervalMin" type="number" min="0" :disabled="busy"></label>
+                <label>随机间隔上限（分钟）<input v-model.number="global.execution.randomIntervalMax" type="number" min="0" :disabled="busy"></label>
+              </div>
+            </details>
           </section>
         </template>
 
         <template v-else>
-          <section id="account-mode" class="card">
-            <div class="section-title"><h2>账号与品类</h2><select v-model.number="accountId" class="account-select" :disabled="busy"><option v-for="account in selectionScopeAccounts" :key="account.id" :value="account.id">{{ account.name }}（{{ account.status }}）</option></select></div>
-            <p v-if="!accounts.length" class="hint">请先在账号管理中添加账号。</p>
+          <div v-if="['pool', 'filters', 'advanced'].includes(settingsSection) && accountId !== null && !accountSettingsReady" class="card">
+            <p class="hint" role="status">{{ readingSettingsAccountId === accountId ? '正在读取账号设置…' : '请先读取账号设置。' }}</p>
+            <button v-if="readingSettingsAccountId !== accountId" class="btn" type="button" :disabled="busy"
+              @click="readVisibleAccountSettings">重新读取账号设置</button>
+          </div>
+          <template v-else>
+          <section v-if="settingsSection === 'pool'" class="card">
+            <h2>此账号的来源条件</h2>
+            <p class="hint">共享候选池的采集账号和总数在「默认设置 → 候选池设置」中调整。</p>
+            <SelectionFilterEditor v-if="accountId !== null && accountFilterOverridesEnabled"
+              v-model="accountFilterDraft" title="候选来源" section="sources"
+              :filter-groups="filterGroups" :feature-options="featureOptions" :rank-category-options="quotaCategoryOptions"
+              :disabled="busy" />
+            <p v-else class="hint">此账号继承默认来源条件。可在「商品筛选」开启单独筛选。</p>
+          </section>
+          <section v-if="settingsSection === 'filters' && accountId !== null" id="account-mode" class="card">
+            <h2>此账号的选品类目</h2>
             <p class="hint">账号可继承通用数据/品类模式，也可单独切换；切换为单独模式后，可在下方配置本账号排除类目。</p>
             <div class="category-mode-options" role="group" aria-label="账号选品模式">
-              <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode-settings" value="inherit" :disabled="busy"> 沿用通用模式</label>
-              <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode-settings" value="general" :disabled="busy"> 通用数据模式</label>
-              <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode-settings" value="category" :disabled="busy"> 品类模式</label>
+              <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode-settings" value="inherit" :disabled="busy"> 沿用默认类目设置</label>
+              <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode-settings" value="general" :disabled="busy"> 全部类目（可排除）</label>
+              <label><input v-model="accountDraft.selectionMode" type="radio" name="account-selection-mode-settings" value="category" :disabled="busy"> 按类目选品</label>
             </div>
             <p v-if="accountDraft.selectionMode === 'inherit'" class="hint">当前通用模式：{{ global.selectionMode === 'category' ? '品类模式' : '通用数据模式（全部类目，排除 ' + selectedCategoryCount(global.excludedCategorySelection) + ' 个类目）' }}。</p>
             <p v-else-if="accountDraft.selectionMode === 'general'" class="hint">该账号使用通用数据模式，并应用本账号设置中的 {{ selectedCategoryCount(accountDraft.excludedCategorySelection) }} 个排除类目。</p>
@@ -10287,43 +10754,36 @@ onUnmounted(() => {
             </template>
             </template>
           </section>
-          <section id="account-quota" class="card">
-            <h2>本账号每日配额</h2>
+          <p v-if="settingsSection === 'advanced' && accountId === null" class="card hint">请选择要设置的账号。</p>
+          <section v-if="settingsSection === 'advanced' && accountId !== null" id="account-quota" class="card">
+            <h2>此账号的每日发布上限</h2>
             <label class="check-row account-filter-toggle">
               <input v-model="accountDraft.dailyQuotaOverride.enabled" type="checkbox" :disabled="busy">
               单独设置此账号的每日限额
             </label>
             <div class="form-grid">
-              <label>每日商品数上限<input v-model.number="accountDraft.dailyQuotaOverride.perAccountProducts" type="number" min="1" :disabled="busy || !accountDraft.dailyQuotaOverride.enabled"></label>
-              <label>每日视频数上限<input v-model.number="accountDraft.dailyQuotaOverride.perAccountVideos" type="number" min="1" :disabled="busy || !accountDraft.dailyQuotaOverride.enabled"></label>
+              <label>每日发布条数<input v-model.number="accountDraft.dailyQuotaOverride.perAccountVideos" type="number" min="1" :disabled="busy || !accountDraft.dailyQuotaOverride.enabled"></label>
             </div>
-            <p class="hint">关闭时继承通用默认值（{{ global.quota.perAccountProducts }} 个商品 / {{ global.quota.perAccountVideos }} 条视频）。只影响后续选品和新建计划；已有计划仍计入对应日期用量。限额是客户端调度设置，不代表平台承诺的处理能力。</p>
+            <p class="hint">关闭时继承每日发布 {{ global.quota.perAccountVideos }} 条。额度用于排期和发布，已加车商品按原任务续做。</p>
           </section>
-          <section id="account-filters" class="card">
-            <label class="check-row account-filter-toggle">
-              <input type="checkbox" :checked="accountFilterOverridesEnabled" :disabled="busy" @change="setAccountFilterOverrides(($event.target as HTMLInputElement).checked)">
-              为此账号单独配置选品筛选条件
+          <section v-if="settingsSection === 'filters'" id="account-filters" class="card">
+            <label v-if="accountId !== null" class="check-row account-filter-toggle">
+              <input type="checkbox" :checked="accountFilterOverridesEnabled" :disabled="busy"
+                @change="setAccountFilterOverrides(($event.target as HTMLInputElement).checked)">
+              为此账号单独设置商品筛选和来源条件
             </label>
-            <p class="hint">关闭时继承通用筛选条件。屏蔽词始终全局生效，执行设置保持通用。</p>
-            <details v-if="accountFilterOverridesEnabled" class="filter-card account-filter-details">
-              <summary>编辑账号选品条件</summary>
-              <SelectionFilterEditor
-                v-model="accountFilterDraft"
-                title="账号选品条件"
-                :filter-groups="filterGroups"
-                :feature-options="featureOptions"
-                :rank-category-options="quotaCategoryOptions"
-                :filter-catalog-updated-at="filterCatalogUpdatedAt"
-                :disabled="busy"
-                :show-sync="true"
-                :syncing="busy"
-                @sync="refreshFilterCatalog"
-              />
-            </details>
-            <p v-else class="account-inherit-state">当前账号继承通用筛选设置。</p>
+            <SelectionFilterEditor v-if="accountId !== null && accountFilterOverridesEnabled"
+              v-model="accountFilterDraft" title="此账号的商品筛选条件" section="filters" :show-target="false"
+              :filter-groups="filterGroups" :feature-options="featureOptions" :rank-category-options="quotaCategoryOptions"
+              :filter-catalog-updated-at="filterCatalogUpdatedAt" :disabled="busy"
+              :show-sync="true" :syncing="busy" @sync="refreshFilterCatalog" />
+            <template v-else>
+              <h2>此账号的商品筛选条件</h2>
+              <p class="hint">{{ accountId === null ? '请选择要设置的账号。' : '当前继承默认商品筛选和来源条件。' }}</p>
+            </template>
           </section>
-          <section id="account-path" class="card">
-            <div class="section-title"><h2>账号路径</h2><button class="btn" :disabled="busy" @click="resetAccountPaths">恢复两个路径默认值</button></div>
+          <section v-if="settingsSection === 'advanced' && accountId !== null" id="account-path" class="card">
+            <div class="section-title"><h2>此账号的视频与浏览器目录</h2><button class="btn" :disabled="busy" @click="resetAccountPaths">恢复两个路径默认值</button></div>
             <label class="path-field">视频保存位置<div><input v-model="accountDraft.downloadPath" placeholder="留空使用软件默认位置"><button class="btn" @click="chooseDownloadPath">选择文件夹</button><button class="btn" @click="accountDraft.downloadPath = ''">恢复默认</button></div></label>
             <details class="compact-help browser-profile-advanced" :open="Boolean(accountDraft.browserProfilePath) || undefined"><summary>浏览器登录资料（{{ accountDraft.browserProfilePath ? '已自定义' : '使用默认' }}，一般无需修改）</summary>
               <label class="path-field">浏览器登录资料文件夹<div><input v-model="accountDraft.browserProfilePath" placeholder="留空使用软件默认位置"><button class="btn" @click="chooseProfilePath">选择文件夹</button><button class="btn" @click="accountDraft.browserProfilePath = ''">恢复默认</button></div></label>
@@ -10331,10 +10791,11 @@ onUnmounted(() => {
             </details>
             <p v-if="accountPathsHaveUnsavedChanges" class="hint warning">路径有未保存修改；新批次仍会使用上次保存的目录。点击“保存账号设置”后才生效；已有素材不会移动，已开始处理的恢复批次沿用原路径。</p>
           </section>
+          </template>
         </template>
 
-        <section v-if="candidates.length" id="candidate-pool" class="card candidate-card">
-          <h2>三源候选池（{{ candidates.length }}）</h2>
+        <section v-if="settingsSection === 'pools' && candidates.length" id="candidate-pool" class="card candidate-card">
+          <h2>预览候选商品（{{ candidates.length }}）</h2>
           <p class="hint">候选来自选品广场、热点趋势和联盟榜单的当前可见列表，统一按数据门槛筛选并按商品 ID 去重；已登记或受配额、发布任务占用的商品会排除。正式批次会复用匹配的预览池，并在执行前再次检查登记状态。</p>
           <div v-if="categoryRecommendations.length" class="category-recommendations">
             <strong>系统重点类目推荐</strong>
@@ -10364,8 +10825,8 @@ onUnmounted(() => {
         <span>设置保存后用于后续选品任务</span>
         <div>
           <button class="btn" type="button" :disabled="busy" @click="closeSelectionSettingsDialog">关闭</button>
-          <button class="btn primary" type="button" :disabled="busy || (activeTab === '账号个性化' && accountId === null)" @click="saveSelectionSettingsAndClose">
-            {{ busy ? '保存中…' : activeTab === '通用设置' ? '保存通用设置' : '保存账号设置' }}
+          <button class="btn primary" type="button" :disabled="selectionSettingsSaveDisabled" @click="saveSelectionSettingsAndClose">
+            {{ selectionSettingsSaveLabel }}
           </button>
         </div>
       </footer>
@@ -10409,10 +10870,10 @@ onUnmounted(() => {
               <strong>可选的商城标题过滤词</strong>
               <button class="btn" type="button" :disabled="busy" @click="appendOptionalMallTitleBannedWords">加入未添加项</button>
             </div>
-            <p class="hint">参考抖音商城推荐标题规范：{{ OPTIONAL_MALL_TITLE_BANNED_WORDS.join('、') }}。这些词不默认屏蔽，也不代表平台禁售；加入后会按商品名称包含规则全局排除，编辑完成仍需保存通用设置。</p>
+            <p class="hint">参考抖音商城推荐标题规范：{{ OPTIONAL_MALL_TITLE_BANNED_WORDS.join('、') }}。这些词不默认屏蔽，也不代表平台禁售；加入后会按商品名称包含规则全局排除，编辑完成仍需保存默认设置。</p>
           </section>
           <footer class="banned-words-foot">
-            <span class="hint">关闭后仍需点击页面底部「保存通用设置」使修改生效。</span>
+            <span class="hint">关闭后仍需点击页面底部「保存默认设置」使修改生效。</span>
             <button class="btn primary" type="button" @click="bannedWordsDialogOpen = false">完成</button>
           </footer>
         </div>
@@ -10632,7 +11093,43 @@ onUnmounted(() => {
 @keyframes selection-progress-slide { from { transform: translateX(-20%); } to { transform: translateX(210%); } }
 .body-layout { display: flex; flex: 1; min-height: 0; gap: 10px; }
 .settings-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior-y: contain; overflow-anchor: none; scrollbar-gutter: stable; padding: 1px 4px 12px 1px; scroll-padding-top: 48px; }
-.settings-jumps { position: sticky; top: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 6px; padding: 7px 2px; border-bottom: 1px solid var(--border); background: var(--bg-app); }
+.settings-jumps { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 6px; margin: 0 12px; padding: 7px 2px; border-bottom: 1px solid var(--border); background: var(--bg-app); }
+.settings-jumps .active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
+.settings-jumps .settings-pool-link { margin-left: auto; }
+.settings-scope { flex-wrap: wrap; align-items: center; }
+.settings-target-card .form-grid { grid-template-columns: minmax(0, 1fr); max-width: 260px; }
+.account-publish-target-scroll { overflow-x: auto; }
+.account-publish-target-table {
+  width: 100%;
+  min-width: 420px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+.account-publish-target-table th, .account-publish-target-table td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+.account-publish-target-table thead { background: var(--bg-app); color: var(--text-muted); }
+.account-publish-target-table tbody tr:last-child > * { border-bottom: 0; }
+.account-publish-target-table select, .account-publish-target-table input {
+  box-sizing: border-box;
+  min-height: 30px;
+  padding: 3px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-panel);
+  color: var(--text);
+}
+.account-publish-target-table input { width: 70px; }
+.account-publish-target-table :is(select, input):focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.account-publish-target-read-error { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.settings-account-scope { display: inline-flex; align-items: center; gap: 8px; min-width: 0; max-width: 100%; }
+.settings-account-scope select { min-width: 0; max-width: 100%; }
+.settings-collector-list { display: flex; flex-wrap: wrap; gap: 8px 16px; min-width: 0; margin: 0 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius-control); }
+.settings-collector-list legend, .settings-subheading { color: var(--text); font-size: 13px; font-weight: 600; }
+.settings-subheading { margin: 16px 0 8px; }
+.settings-legacy-options .form-grid { margin-top: 10px; }
 .settings-jumps .btn { flex: 0 0 auto; min-height: 28px; padding: 0 10px; white-space: nowrap; font-size: 12px; }
 .browser-panel { width: 43%; min-width: 0; min-height: 0; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
 .card { margin-bottom: 10px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
@@ -10785,6 +11282,31 @@ onUnmounted(() => {
 .candidate-detail-trigger small { color: var(--text-muted); overflow-wrap: anywhere; }
 .saved-pool-pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--text-muted); }
 .saved-pool-pagination span { margin-right: auto; }
+.active-pool-items { overflow-anchor: none; }
+.active-pool-items > .active-pool-spacer { border: 0; }
+.active-pool-items > .active-pool-row {
+  box-sizing: border-box;
+  height: var(--active-pool-row-height);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+}
+.active-pool-items .candidate-detail-trigger { box-sizing: border-box; height: 100%; gap: 2px; justify-content: center; padding: 3px 4px; }
+.active-pool-items .candidate-detail-trigger:focus-visible { outline-offset: -2px; }
+.active-pool-items .candidate-detail-trigger strong { line-height: 15px; }
+.active-pool-items .candidate-detail-trigger small { font-size: 11px; line-height: 13px; white-space: nowrap; }
+.active-pool-page-size, .active-pool-page-size label { display: inline-flex; align-items: center; gap: 6px; }
+.active-pool-page-size input {
+  box-sizing: border-box;
+  width: 68px;
+  min-height: 32px;
+  padding: 4px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-app);
+  color: var(--text);
+}
+.active-pool-page-size input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.active-pool-page-size-error { margin: 6px 0 0; text-align: right; font-size: 12px; color: var(--danger); }
 .candidate-detail-mask { position: fixed; inset: 0; z-index: 1400; display: grid; place-items: center; padding: 16px; background: rgb(29 29 31 / 40%); }
 .candidate-detail-dialog { display: flex; flex-direction: column; width: min(860px, 100%); max-height: min(90vh, 900px); overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-panel); color: var(--text); box-shadow: var(--shadow-float); }
 .candidate-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 17px 19px 12px; border-bottom: 1px solid var(--border); }

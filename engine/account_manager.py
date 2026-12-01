@@ -32,8 +32,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -53,6 +55,7 @@ ACCOUNT_EDIT_FIELDS = (
     "name",
     "douyin_id",
     "qianchuan_id",
+    "qianchuan_principal_id",
     "category",
     "phone",
     "remark",
@@ -68,6 +71,7 @@ def account_add(
     name: str,
     douyin_id: Optional[str],
     qianchuan_id: Optional[str],
+    qianchuan_principal_id: Optional[int],
     category: Optional[str],
     phone: Optional[str],
     remark: Optional[str],
@@ -80,15 +84,33 @@ def account_add(
     if existing:
         return {"ok": True, "created": False, "account": dict(existing)}
 
+    advertiser_id = str(qianchuan_id or "").strip()
+    if advertiser_id and not re.fullmatch(r"\d{8,20}", advertiser_id):
+        return {"ok": False, "error": "千川广告主 ID 需为 8–20 位数字"}
+    principal_id = int(qianchuan_principal_id or 0) or None
+    if principal_id is not None and not connection.execute(
+        "SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone():
+        return {"ok": False, "error": f"主体千川账号不存在：{principal_id}"}
+    try:
+        profile_id = _resolve_advertiser_profile(connection, advertiser_id, name) if advertiser_id else None
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
+
     cursor = connection.execute(
         "INSERT INTO accounts "
-        "(name, douyin_id, qianchuan_id, category, phone, status, remark, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (name, douyin_id, qianchuan_id, category, phone, status, remark, now_text()),
+        "(name, douyin_id, qianchuan_id, qianchuan_principal_id, category, phone, status, remark, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (name, douyin_id, advertiser_id or None, principal_id, category, phone, status, remark, now_text()),
     )
     row = connection.execute(
         "SELECT * FROM accounts WHERE id = ?", (cursor.lastrowid,)
     ).fetchone()
+    if profile_id is not None:
+        connection.execute(
+            "INSERT INTO account_qianchuan(account_row_id,qianchuan_row_id,created_at) VALUES(?,?,?)",
+            (cursor.lastrowid, profile_id, now_text()),
+        )
     return {"ok": True, "created": True, "account": dict(row)}
 
 
@@ -100,18 +122,47 @@ def account_update(
     if row is None:
         return {"ok": False, "error": f"账号不存在：id={aid}"}
 
-    if "status" in kw and kw["status"] not in ACCOUNT_STATUSES:
+    if kw.get("status") is not None and kw["status"] not in ACCOUNT_STATUSES:
         return {"ok": False, "error": f"状态必须是 {'/'.join(ACCOUNT_STATUSES)}"}
+
+    target_name = str(kw.get("name") or row["name"])
+    advertiser_id = str(kw.get("qianchuan_id", row["qianchuan_id"]) or "").strip()
+    principal_id = row["qianchuan_principal_id"]
+    if kw.get("qianchuan_principal_id") is not None:
+        principal_id = int(kw.get("qianchuan_principal_id") or 0) or None
+    if advertiser_id and not re.fullmatch(r"\d{8,20}", advertiser_id):
+        return {"ok": False, "error": "千川广告主 ID 需为 8–20 位数字"}
+    if principal_id is not None and not connection.execute(
+        "SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone():
+        return {"ok": False, "error": f"主体千川账号不存在：{principal_id}"}
+    binding_changed = (kw.get("qianchuan_id") is not None or kw.get("qianchuan_principal_id") is not None)
+    try:
+        profile_id = _resolve_advertiser_profile(connection, advertiser_id, target_name) if advertiser_id and binding_changed else None
+    except ValueError as error:
+        return {"ok": False, "error": str(error)}
 
     sets, vals = [], []
     for field in ACCOUNT_EDIT_FIELDS:
         value = kw.get(field)
         if value is not None:
+            if field == "qianchuan_principal_id" and int(value or 0) == 0:
+                sets.append("qianchuan_principal_id = NULL")
+                continue
             sets.append(f"{field} = ?")
             vals.append(value)
     if sets:
         vals.append(aid)
         connection.execute(f"UPDATE accounts SET {', '.join(sets)} WHERE id = ?", vals)
+
+    if binding_changed:
+        _archive_account_qianchuan_links(connection, aid)
+        connection.execute("DELETE FROM account_qianchuan WHERE account_row_id=?", (aid,))
+        if profile_id is not None:
+            connection.execute(
+                "INSERT INTO account_qianchuan(account_row_id,qianchuan_row_id,created_at) VALUES(?,?,?)",
+                (aid, profile_id, now_text()),
+            )
 
     updated = connection.execute(
         "SELECT * FROM accounts WHERE id = ?", (aid,)
@@ -231,11 +282,14 @@ def account_list(
     rows = connection.execute(
         f"""
         SELECT a.*,
+               p.name AS qianchuan_principal_name,
                (SELECT COUNT(*) FROM videos v WHERE v.account_row_id = a.id) AS material_count,
                (SELECT COUNT(*) FROM videos v
                  WHERE v.account_row_id = a.id AND v.published = 0 AND v.status = 'done') AS pending_publish,
                (SELECT COUNT(*) FROM account_qianchuan q WHERE q.account_row_id = a.id) AS qc_bind_count
+               ,(SELECT COUNT(*) FROM account_qianchuan_legacy l WHERE l.account_row_id = a.id) AS legacy_qc_bind_count
         FROM accounts a
+        LEFT JOIN qianchuan_principal_accounts p ON p.id = a.qianchuan_principal_id
         {where}
         ORDER BY a.id
         """,
@@ -270,22 +324,88 @@ def account_list(
         except sqlite3.Error:
             success_count_available = False
 
+    today = date.fromisoformat(now_text()[:10])
+    day_start = today.isoformat() + "T00:00:00"
+    day_end = (today + timedelta(days=1)).isoformat() + "T00:00:00"
+    today_douyin: Optional[Dict[int, int]] = None
+    today_qianchuan: Optional[Dict[int, int]] = None
+    if _table_exists(connection, "publish_queue"):
+        try:
+            today_douyin = {
+                int(row["account_id"]): int(row["total"])
+                for row in connection.execute(
+                    """SELECT account_id, COUNT(*) AS total
+                       FROM publish_queue
+                       WHERE platform_status='published' AND published_at>=? AND published_at<?
+                       GROUP BY account_id""",
+                    (day_start, day_end),
+                )
+            }
+        except sqlite3.OperationalError:
+            # 旧数据库可能只有早期队列表结构，还没有平台回执列。
+            pass
+    if _table_exists(connection, "qianchuan_plan_jobs") and _table_exists(connection, "qianchuan_plan_events"):
+        try:
+            today_qianchuan = {
+                int(row["account_id"]): int(row["total"])
+                for row in connection.execute(
+                    """SELECT account_id, COUNT(*) AS total FROM (
+                           SELECT p.account_id, e.remote_plan_id
+                           FROM qianchuan_plan_events e
+                           JOIN qianchuan_plan_jobs p ON p.id=e.plan_job_id
+                           WHERE e.event_type='PLAN_PUBLISHED' AND e.stage='result'
+                             AND e.status='published' AND p.status='published'
+                             AND e.remote_plan_id=p.remote_plan_id
+                             AND LENGTH(e.remote_plan_id) BETWEEN 8 AND 20
+                             AND e.remote_plan_id NOT GLOB '*[^0-9]*'
+                           GROUP BY p.account_id, e.remote_plan_id
+                           HAVING MIN(e.created_at)>=? AND MIN(e.created_at)<?
+                       ) GROUP BY account_id""",
+                    (day_start, day_end),
+                )
+            }
+        except sqlite3.OperationalError:
+            pass
+
     accounts = []
     for row in rows:
         item = dict(row)
+        advertiser_id = str(item.get("qianchuan_id") or "").strip()
+        profile_count = 0
+        if re.fullmatch(r"\d{8,20}", advertiser_id):
+            profile_count = int(connection.execute(
+                "SELECT COUNT(*) FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=?",
+                (advertiser_id,),
+            ).fetchone()[0])
+        if (int(item.get("legacy_qc_bind_count") or 0) > 1 and
+                int(item.get("qc_bind_count") or 0) != 1):
+            binding_state = "legacy_ambiguous"
+        elif not re.fullmatch(r"\d{8,20}", advertiser_id):
+            binding_state = "advertiser_missing"
+        elif profile_count > 1:
+            binding_state = "advertiser_ambiguous"
+        elif int(item.get("qc_bind_count") or 0) != 1 or profile_count != 1:
+            binding_state = "advertiser_unresolved"
+        elif not item.get("qianchuan_principal_id") or not item.get("qianchuan_principal_name"):
+            binding_state = "principal_required"
+        else:
+            binding_state = "ready"
+        item["qianchuan_binding_state"] = binding_state
         item["groups"] = groups.get(row["id"], [])
         item["selection_category"] = _selection_category_label(
             int(row["id"]), settings_by_scope, category_paths
         )
         # 成功数按成功加车事件按账号+商品去重；旧数据没有事件记录时显示不可用。
         item["success_count"] = success_counts.get(int(row["id"]), 0) if success_count_available else None
+        item["today_douyin_published"] = today_douyin.get(row["id"], 0) if today_douyin is not None else None
+        item["today_qianchuan_published"] = today_qianchuan.get(row["id"], 0) if today_qianchuan is not None else None
         # 发布率 / 卡优率 / 广告数依赖真实发布及千川统计，未接入前返回空值，避免伪装为 0。
         item["publish_rate"] = None
         item["karl_rate"] = None
         item["ad_count"] = None
         accounts.append(item)
 
-    return {"ok": True, "count": len(accounts), "accounts": accounts}
+    return {"ok": True, "count": len(accounts), "accounts": accounts, "stats_date": today.isoformat()}
 
 
 # ============================================================ 分组
@@ -432,6 +552,118 @@ def qianchuan_add(
     return {"ok": True, "qianchuan": dict(row)}
 
 
+def _resolve_advertiser_profile(
+    connection: sqlite3.Connection, advertiser_id: str, account_name: str,
+) -> int:
+    profiles = connection.execute(
+        "SELECT id FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=? ORDER BY id",
+        (advertiser_id,),
+    ).fetchall()
+    if len(profiles) > 1:
+        raise ValueError(f"广告主 ID {advertiser_id} 对应多个旧档案，请先在广告主档案中核对")
+    if profiles:
+        return int(profiles[0]["id"])
+    cursor = connection.execute(
+        "INSERT INTO qianchuan_accounts(qc_name,qc_id,created_at) VALUES(?,?,?)",
+        (account_name, advertiser_id, now_text()),
+    )
+    return int(cursor.lastrowid)
+
+
+def _archive_account_qianchuan_links(connection: sqlite3.Connection, account_id: int) -> None:
+    connection.execute(
+        """INSERT INTO account_qianchuan_legacy
+           (account_row_id,qianchuan_row_id,created_at,archived_at)
+           SELECT account_row_id,qianchuan_row_id,created_at,?
+           FROM account_qianchuan WHERE account_row_id=?""",
+        (now_text(), account_id),
+    )
+
+
+def qianchuan_principal_add(
+    connection: sqlite3.Connection, name: str, subject: Optional[str], remark: Optional[str],
+) -> Dict[str, Any]:
+    name = str(name or "").strip()
+    if not name:
+        return {"ok": False, "error": "主体千川账号名称不能为空"}
+    timestamp = now_text()
+    cursor = connection.execute(
+        "INSERT INTO qianchuan_principal_accounts(name,subject,remark,created_at,updated_at) VALUES(?,?,?,?,?)",
+        (name, subject, remark, timestamp, timestamp),
+    )
+    row = connection.execute(
+        "SELECT * FROM qianchuan_principal_accounts WHERE id=?", (cursor.lastrowid,)
+    ).fetchone()
+    return {"ok": True, "principal": dict(row)}
+
+
+def qianchuan_principal_update(
+    connection: sqlite3.Connection, principal_id: int, **values: Optional[str],
+) -> Dict[str, Any]:
+    row = connection.execute(
+        "SELECT * FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"主体千川账号不存在：{principal_id}"}
+    fields = ("name", "subject", "remark")
+    sets, args = [], []
+    for field in fields:
+        if field in values and values[field] is not None:
+            value = str(values[field]).strip()
+            if field == "name" and not value:
+                return {"ok": False, "error": "主体千川账号名称不能为空"}
+            sets.append(f"{field}=?")
+            args.append(value)
+    if sets:
+        sets.append("updated_at=?")
+        args.extend((now_text(), principal_id))
+        connection.execute(
+            f"UPDATE qianchuan_principal_accounts SET {','.join(sets)} WHERE id=?", args
+        )
+    updated = connection.execute(
+        "SELECT * FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone()
+    return {"ok": True, "principal": dict(updated)}
+
+
+def qianchuan_principal_delete(connection: sqlite3.Connection, principal_id: int) -> Dict[str, Any]:
+    row = connection.execute(
+        "SELECT * FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone()
+    if row is None:
+        return {"ok": False, "error": f"主体千川账号不存在：{principal_id}"}
+    account = connection.execute(
+        "SELECT name FROM accounts WHERE qianchuan_principal_id=? ORDER BY id LIMIT 1",
+        (principal_id,),
+    ).fetchone()
+    if account:
+        return {"ok": False, "error": f"主体仍绑定百应账号「{account['name']}」，请先调整绑定"}
+    for table in ("qianchuan_upload_jobs", "qianchuan_plan_jobs", "post_publish_material_runs", "qianchuan_violation_batches"):
+        if _table_exists(connection, table):
+            columns = {str(item["name"]) for item in connection.execute(f"PRAGMA table_info({table})")}
+            if "principal_account_id" in columns and connection.execute(
+                f"SELECT 1 FROM {table} WHERE principal_account_id=? LIMIT 1", (principal_id,)
+            ).fetchone():
+                return {"ok": False, "error": "该主体仍被历史千川任务引用，保留档案以保护任务记录"}
+    connection.execute("DELETE FROM qianchuan_principal_accounts WHERE id=?", (principal_id,))
+    return {"ok": True, "deleted_principal": dict(row)}
+
+
+def qianchuan_principal_list(connection: sqlite3.Connection) -> Dict[str, Any]:
+    rows = connection.execute(
+        """SELECT p.*,
+           (SELECT COUNT(*) FROM accounts a WHERE a.qianchuan_principal_id=p.id) AS bind_count,
+           (SELECT GROUP_CONCAT(a.id) FROM accounts a WHERE a.qianchuan_principal_id=p.id) AS bound_account_ids
+           FROM qianchuan_principal_accounts p ORDER BY p.id"""
+    ).fetchall()
+    result = []
+    for row in rows:
+        item = dict(row)
+        item["bound_account_ids"] = [int(value) for value in (item.get("bound_account_ids") or "").split(",") if value]
+        result.append(item)
+    return {"ok": True, "count": len(result), "principals": result}
+
+
 def qianchuan_update(
     connection: sqlite3.Connection,
     qid: int,
@@ -497,7 +729,7 @@ def qianchuan_bind(
     aid: int,
     unbind: bool = False,
 ) -> Dict[str, Any]:
-    """账号-千川绑定/解绑（一个千川账户可关联多个抖音号）。"""
+    """旧 CLI 兼容入口：把单一广告主 ID 写回账号字段，不再创建多对多绑定。"""
     qc = connection.execute(
         "SELECT * FROM qianchuan_accounts WHERE id = ?", (qid,)
     ).fetchone()
@@ -510,14 +742,31 @@ def qianchuan_bind(
         return {"ok": False, "error": f"账号不存在：id={aid}"}
 
     if unbind:
+        _archive_account_qianchuan_links(connection, aid)
         connection.execute(
-            "DELETE FROM account_qianchuan WHERE account_row_id = ? AND qianchuan_row_id = ?",
-            (aid, qid),
+            "DELETE FROM account_qianchuan WHERE account_row_id = ?",
+            (aid,),
         )
+        if str(account["qianchuan_id"] or "").strip() == str(qc["qc_id"] or "").strip():
+            connection.execute("UPDATE accounts SET qianchuan_id=NULL WHERE id=?", (aid,))
         action = "unbound"
     else:
+        advertiser_id = str(qc["qc_id"] or "").strip()
+        if not re.fullmatch(r"\d{8,20}", advertiser_id):
+            return {"ok": False, "error": "广告主档案缺少有效的 8–20 位广告主 ID"}
+        duplicate_count = int(connection.execute(
+            "SELECT COUNT(*) FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=?",
+            (advertiser_id,),
+        ).fetchone()[0])
+        if duplicate_count != 1:
+            return {"ok": False, "error": f"广告主 ID {advertiser_id} 对应多个旧档案，请先处理重复记录"}
+        _archive_account_qianchuan_links(connection, aid)
         connection.execute(
-            "INSERT OR IGNORE INTO account_qianchuan (account_row_id, qianchuan_row_id, created_at) VALUES (?, ?, ?)",
+            "DELETE FROM account_qianchuan WHERE account_row_id = ?", (aid,),
+        )
+        connection.execute("UPDATE accounts SET qianchuan_id=? WHERE id=?", (advertiser_id, aid))
+        connection.execute(
+            "INSERT INTO account_qianchuan (account_row_id, qianchuan_row_id, created_at) VALUES (?, ?, ?)",
             (aid, qid, now_text()),
         )
         action = "bound"
@@ -551,7 +800,7 @@ def info_update(
 
 
 def stats(connection: sqlite3.Connection) -> Dict[str, Any]:
-    """全局统计卡：账号数 / 已分组 / 素材数 / 待发布 / 千川账户数。"""
+    """全局统计卡：账号数 / 已分组 / 素材数 / 待发布 / 主体千川账号数。"""
     def scalar(sql: str) -> int:
         return int(connection.execute(sql).fetchone()[0] or 0)
 
@@ -565,7 +814,7 @@ def stats(connection: sqlite3.Connection) -> Dict[str, Any]:
         "pending_publish": scalar(
             "SELECT COUNT(*) FROM videos WHERE published = 0 AND status = 'done'"
         ),
-        "qianchuan_count": scalar("SELECT COUNT(*) FROM qianchuan_accounts"),
+        "qianchuan_count": scalar("SELECT COUNT(*) FROM qianchuan_principal_accounts"),
     }
 
 
@@ -589,7 +838,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = subparsers.add_parser("account-add", help="新增抖音账号")
     p.add_argument("--name", required=True, help="账号名（也是目录名）")
     p.add_argument("--douyin-id", help="抖音号")
-    p.add_argument("--qianchuan-id", help="千川ID（快捷绑定）")
+    p.add_argument("--qianchuan-id", help="千川广告主 ID")
+    p.add_argument("--qianchuan-principal-id", type=int, help="主体千川登录账号 ID")
     p.add_argument("--category", help="运营分类")
     p.add_argument("--phone", help="绑定手机号")
     p.add_argument("--remark", help="备注")
@@ -599,7 +849,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--id", type=int, required=True)
     p.add_argument("--name", help="账号名")
     p.add_argument("--douyin-id", help="抖音号")
-    p.add_argument("--qianchuan-id", help="千川ID")
+    p.add_argument("--qianchuan-id", help="千川广告主 ID")
+    p.add_argument("--qianchuan-principal-id", type=int, help="主体千川登录账号 ID；传 0 解绑")
     p.add_argument("--category", help="运营分类")
     p.add_argument("--phone", help="绑定手机号")
     p.add_argument("--remark", help="备注")
@@ -661,6 +912,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers.add_parser("qianchuan-list", help="列出千川账户（含绑定账号数）")
 
+    p = subparsers.add_parser("qianchuan-principal-add", help="新增主体千川登录账号")
+    p.add_argument("--name", required=True)
+    p.add_argument("--subject")
+    p.add_argument("--remark")
+
+    p = subparsers.add_parser("qianchuan-principal-update", help="更新主体千川登录账号")
+    p.add_argument("--id", type=int, required=True)
+    p.add_argument("--name")
+    p.add_argument("--subject")
+    p.add_argument("--remark")
+
+    p = subparsers.add_parser("qianchuan-principal-delete", help="删除未绑定主体账号")
+    p.add_argument("--id", type=int, required=True)
+
+    subparsers.add_parser("qianchuan-principal-list", help="列出主体千川登录账号")
+
     p = subparsers.add_parser("qianchuan-bind", help="绑定 / 解绑账号-千川")
     p.add_argument("--qianchuan-id", type=int, required=True)
     p.add_argument("--account-id", type=int, required=True)
@@ -691,7 +958,7 @@ def main() -> int:
             return emit(
                 account_add(
                     connection, args.name, args.douyin_id, args.qianchuan_id,
-                    args.category, args.phone, args.remark, args.status,
+                    args.qianchuan_principal_id, args.category, args.phone, args.remark, args.status,
                 )
             )
 
@@ -748,6 +1015,18 @@ def main() -> int:
 
         if command == "qianchuan-list":
             return emit(qianchuan_list(connection))
+
+        if command == "qianchuan-principal-add":
+            return emit(qianchuan_principal_add(connection, args.name, args.subject, args.remark))
+
+        if command == "qianchuan-principal-update":
+            return emit(qianchuan_principal_update(connection, args.id, **vars(args)))
+
+        if command == "qianchuan-principal-delete":
+            return emit(qianchuan_principal_delete(connection, args.id))
+
+        if command == "qianchuan-principal-list":
+            return emit(qianchuan_principal_list(connection))
 
         if command == "qianchuan-bind":
             return emit(qianchuan_bind(connection, args.qianchuan_id, args.account_id, args.unbind))

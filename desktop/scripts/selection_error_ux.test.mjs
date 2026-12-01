@@ -118,7 +118,8 @@ test('账号级验证失败写入 failed 后交给串行调度器，候选预览
   assert.match(failureHandling, /accountFailure = null/)
   assert.match(failureHandling, /continueBatch: true/)
   assert.match(failureHandling, /await window.api.browser.closeAccount\(/)
-  assert.match(settingsView, /account.state === 'failed' && !requiresManualAccountRecovery\(account\)/)
+  assert.match(settingsView, /account\.stage === 'video_pending' && error\.startsWith\('CREATOR_FRESH_SUBMISSION_UNCERTAIN：'\)/)
+  assert.match(settingsView, /account\.state === 'failed' && !savedSubmissionReview && !requiresManualAccountRecovery\(account\)/)
   assert.match(settingsView, /!isAutomaticRecovery \|\| !requiresManualAccountRecovery\(account\)/)
 
   const candidateFailover = settingsView.slice(

@@ -155,7 +155,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="pane">
     <!-- ---------- 工具栏 ---------- -->
-    <div class="toolbar">
+    <div class="toolbar" data-workspace-section="connection-browser">
       <label class="label" for="browser-login-target">登录账号</label>
 
       <select id="browser-login-target" v-model="targetId" class="select" :disabled="busy">

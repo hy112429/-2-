@@ -182,7 +182,7 @@ onMounted(() => { void load() })
       <div><h1>千川发布日志</h1><p>按计划查看素材准备、预算确认、千川提交、平台回执和人工核查记录。此页面只读，不会重复发布。</p></div>
       <button class="btn" type="button" :disabled="loading" @click="load">刷新</button>
     </header>
-    <section class="filters-card">
+    <section class="filters-card" data-workspace-section="qc-log-filter">
       <label>账号<select v-model="filters.accountId" :disabled="loading"><option value="">全部账号</option><option v-for="account in accountOptions" :key="account.accountId" :value="String(account.accountId)">{{ account.accountName || '账号' }}（ID {{ account.accountId }}）</option></select></label>
       <label>计划状态<select v-model="filters.status" :disabled="loading"><option value="">全部状态</option><option value="ready">待发布</option><option value="submitting">发布中</option><option value="published">已发布</option><option value="needs_review">待核查</option><option value="blocked">发布前停止</option></select></label>
       <label>开始日期<input v-model="filters.startDate" type="date" :disabled="loading"></label>
@@ -191,7 +191,7 @@ onMounted(() => { void load() })
     </section>
     <p v-if="error" class="error-banner">{{ error }}</p>
     <div class="logs-layout">
-      <section class="plan-panel">
+      <section class="plan-panel" data-workspace-section="qc-log-list">
         <div class="panel-title"><strong>历史计划</strong><span>{{ total }} 条</span></div>
         <div v-if="loading" class="panel-message">正在读取千川发布日志…</div>
         <div v-else-if="!items.length" class="panel-message">还没有千川计划发布记录。生成待发布计划后，这里会自动记录。</div>
@@ -204,7 +204,7 @@ onMounted(() => { void load() })
         </button>
         <div v-if="total > pageSize" class="pagination"><button class="btn" :disabled="loading || page <= 1" @click="move(page - 1)">上一页</button><span>第 {{ page }} / {{ pageCount }} 页</span><button class="btn" :disabled="loading || page >= pageCount" @click="move(page + 1)">下一页</button></div>
       </section>
-      <section class="detail-panel">
+      <section class="detail-panel" data-workspace-section="qc-log-detail">
         <div v-if="detailLoading" class="panel-message">正在读取计划详情…</div>
         <p v-else-if="detailError" class="error-banner">{{ detailError }}</p>
         <div v-else-if="selectedJob" class="plan-detail">

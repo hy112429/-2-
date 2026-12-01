@@ -30,6 +30,8 @@ export interface SelectionScheduleSnapshot {
 
 let timer: NodeJS.Timeout | null = null
 let schedulerActive = false
+const selectionSessionStartedAt = Date.now()
+let sessionDue: SelectionScheduleDue | null = null
 let store: StoredSelectionSchedule = { enabled: false, time: '09:00', pendingDue: null }
 
 function storePath(): string {
@@ -88,12 +90,12 @@ function localDateKey(date: Date): string {
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
-function localTimeKey(date: Date): string {
-  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-}
-
 function canLaunchAtLogin(): boolean {
   return process.platform === 'win32' && app.isPackaged
+}
+
+function currentSessionDue(): SelectionScheduleDue | null {
+  return store.enabled && store.pendingDue === sessionDue ? sessionDue : null
 }
 
 function snapshot(): SelectionScheduleSnapshot {
@@ -110,7 +112,7 @@ function snapshot(): SelectionScheduleSnapshot {
     time: store.time,
     launchAtLogin,
     canLaunchAtLogin: canLaunchAtLogin(),
-    pendingDue: store.enabled ? store.pendingDue ?? null : null
+    pendingDue: currentSessionDue()
   }
 }
 
@@ -133,18 +135,21 @@ function tick(): void {
     changed = true
   }
 
-  // 未完成的计划跨日保留并继续续跑；只有成功完成或明确需要重新登录才结束当天的运行。
-  if (store.enabled && !store.pendingDue &&
+  // 保留旧批次检查点。只触发客户端运行期间新到期的每日计划。
+  const scheduledAt = new Date(`${today}T${store.time}:00`).getTime()
+  if (store.enabled && !currentSessionDue() &&
       store.lastSuccessfulDate !== today && store.lastLoginBlockedDate !== today &&
-      localTimeKey(now) >= store.time) {
+      scheduledAt > selectionSessionStartedAt && scheduledAt <= now.getTime()) {
     const due = { date: today, time: store.time, triggeredAt: now.getTime() }
+    sessionDue = due
     store.pendingDue = due
     changed = true
     writeDiagnostic('due_created', { date: due.date, time: due.time, triggeredAt: due.triggeredAt })
   }
 
   if (changed) persistStore()
-  if (store.pendingDue) broadcastDue(store.pendingDue)
+  const due = currentSessionDue()
+  if (due) broadcastDue(due)
 }
 
 export function registerSelectionScheduleIpc(): void {
@@ -178,7 +183,8 @@ export function registerSelectionScheduleIpc(): void {
     return { ok: true, schedule: snapshot() }
   })
   ipcMain.handle('selection-schedule:ack', (_event, date: unknown, outcome: unknown) => {
-    if (typeof date !== 'string' || store.pendingDue?.date !== date) {
+    const due = currentSessionDue()
+    if (typeof date !== 'string' || due?.date !== date) {
       writeDiagnostic('due_ack_ignored', {
         date: typeof date === 'string' ? date : null,
         outcome: typeof outcome === 'string' ? outcome : 'unknown',
@@ -191,7 +197,7 @@ export function registerSelectionScheduleIpc(): void {
     if (!allowedOutcomes.has(result)) {
       writeDiagnostic('due_ack_deferred', {
         date,
-        time: store.pendingDue.time,
+        time: due.time,
         outcome: result,
         reason: 'non_terminal_outcome_keeps_retry_active'
       })
@@ -200,7 +206,7 @@ export function registerSelectionScheduleIpc(): void {
     const resolvedDate = localDateKey(new Date())
     if (result === 'completed') store.lastSuccessfulDate = resolvedDate
     if (result === 'login-blocked') store.lastLoginBlockedDate = resolvedDate
-    writeDiagnostic('due_acknowledged', { date, time: store.pendingDue.time, outcome: result })
+    writeDiagnostic('due_acknowledged', { date, time: due.time, outcome: result })
     store.pendingDue = null
     persistStore()
     tick()
@@ -236,4 +242,5 @@ export function disposeSelectionScheduleScheduler(): void {
   if (timer) clearInterval(timer)
   timer = null
   schedulerActive = false
+  sessionDue = null
 }

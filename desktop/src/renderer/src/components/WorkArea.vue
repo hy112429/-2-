@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import BrowserPane from './BrowserPane.vue'
 import LinkToolView from './LinkToolView.vue'
 import ProductQueryView from './ProductQueryView.vue'
@@ -16,6 +16,8 @@ import ProductListView from './ProductListView.vue'
 const props = defineProps<{
   top: string
   nav: string
+  section: string
+  sectionRequestId: number
 }>()
 
 const emit = defineEmits<{ (event: 'navigate', value: string): void }>()
@@ -63,9 +65,42 @@ function toggleFocusedSection(): void {
   focusedSection.value = !focusedSection.value
 }
 
+async function focusWorkspaceSection(): Promise<void> {
+  const section = props.section
+  if (props.top !== '百应工作台' || !section) return
+
+  await nextTick()
+  // 有些目标在现有标签或折叠面板里，逐步切到对应标签并展开后再定位。
+  for (let stage = 0; stage <= 2; stage += 1) {
+    const controls = document.querySelectorAll<HTMLElement>(
+      `[data-workspace-section-trigger~="${section}"][data-workspace-section-stage="${stage}"]`
+    )
+    controls.forEach((control) => {
+      if (control instanceof HTMLDetailsElement) {
+        control.open = true
+        return
+      }
+      const alreadyActive = control.classList.contains('active') ||
+        control.getAttribute('aria-pressed') === 'true' ||
+        control.getAttribute('aria-current') !== null
+      if (!alreadyActive) control.click()
+    })
+    if (controls.length) await nextTick()
+  }
+
+  await nextTick()
+  const target = document.querySelector<HTMLElement>(`[data-workspace-section="${section}"]`)
+  if (target instanceof HTMLDetailsElement) target.open = true
+  target?.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'nearest' })
+}
+
 watch(() => props.nav, (nav) => {
   if (nav === '选品设置') selectionSettingsOpened.value = true
 }, { immediate: true })
+
+watch(() => props.sectionRequestId, () => {
+  void focusWorkspaceSection()
+}, { flush: 'post' })
 
 onMounted(async () => {
   stopSelectionScheduleDue = window.api.selectionSchedule.onDue(receiveScheduledStart)
@@ -165,7 +200,7 @@ watch(
       </div>
     </template>
 
-    <!-- 账号连接与单条链接解析工具 -->
+    <!-- 账号连接与链接批量解析工具 -->
     <template v-else-if="props.nav !== '选品设置'">
       <div class="content">
         <!-- 登录面板：系统浏览器打开入口 + 客户端缓存态检查 -->
@@ -173,7 +208,7 @@ watch(
           <BrowserPane />
         </div>
 
-        <!-- 链接解析下载工具（T-11 真实任务接入）：单条解析 + 下载 -->
+        <!-- 链接解析下载工具（T-11 真实任务接入）：批量解析 + 下载 -->
         <div class="panel console">
           <LinkToolView />
         </div>

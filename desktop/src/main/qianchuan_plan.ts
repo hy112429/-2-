@@ -3,16 +3,18 @@ import { mkdirSync } from 'fs'
 import { join } from 'path'
 import { getClientPaths } from './app-dirs'
 import { runEngineCommand } from './engine'
-import { prepareSharedQianchuanWorkbench } from './qianchuan_browser_session'
+import { prepareQianchuanWorkbench } from './qianchuan_browser_session'
 import { reserveQianchuanAccount, releaseQianchuanAccount } from './qianchuan_account_lock'
-import { runOneUpload } from './qianchuan_upload'
-import { prepareScheduledQianchuanMaterial } from './post_publish_qianchuan_material'
+import { isQianchuanUploadActiveInSession, runOneUpload } from './qianchuan_upload'
+import { prepareScheduledQianchuanMaterial, wasPublishedInCurrentSession } from './post_publish_qianchuan_material'
 
 type Json = Record<string, unknown>
 let timer: ReturnType<typeof setInterval> | null = null
 let running = false
 let tickRunning = false
 let preparingScheduled = false
+const qianchuanSessionStartedAt = Date.now()
+const sessionConfirmedSchedules = new Map<number, string>()
 
 function object(value: unknown): Json { return value && typeof value === 'object' ? value as Json : {} }
 function validId(value: unknown): number {
@@ -46,6 +48,9 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
   }
   if (job['schedule_state'] === 'confirm_required') return { ok: false, error: '定时授权已暂停，请重新确认定时' }
   const scheduledAt = job['schedule_state'] === 'scheduled' ? value(job['scheduled_at']) : ''
+  const principalId = validId(job['principal_account_id'])
+  const advertiserId = value(job['advertiser_id'])
+  if (!/^\d{8,20}$/.test(advertiserId)) return { ok: false, error: '计划任务缺少已保存的广告主 ID，需人工核对' }
   const reviews = await command('jobs', ['--qianchuan-account-id', value(job['qianchuan_account_id']), '--status', 'needs_review', '--limit', '1'])
   if (Array.isArray(reviews['rows']) && reviews['rows'].length > 0) {
     const reason = '同一千川账户存在计划提交结果待核查，请先核对远端结果'
@@ -59,12 +64,12 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
     return { ok: false, status: 'waiting', error: reason }
   }
   const qcId = validId(job['qianchuan_account_id'])
-  if (!reserveQianchuanAccount(qcId)) return { ok: false, error: '该千川账户正在上传或读取素材' }
+  if (!reserveQianchuanAccount(principalId)) return { ok: false, error: '该主体千川账号正在执行其他任务' }
   let claimed = false
   try {
-    const prepared = await prepareSharedQianchuanWorkbench(qcId, value(job['advertiser_id']))
+    const prepared = await prepareQianchuanWorkbench(qcId, principalId, advertiserId)
     if (!prepared.connection) {
-      const reason = prepared.reason || '等待共享千川工作台就绪'
+      const reason = prepared.reason || '等待对应主体千川工作台就绪'
       await command('defer', ['--id', String(jobId), '--reason', reason])
       return { ok: false, status: 'waiting', error: reason }
     }
@@ -74,6 +79,7 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
       ...(scheduledAt ? ['--expected-scheduled-at', scheduledAt] : []),
       ...(expectedDailyBudgetYuan == null ? [] : ['--expected-daily-budget-yuan', String(expectedDailyBudgetYuan)])
     ])
+    if (claim['blocked'] === true) return { ok: false, status: 'blocked', error: value(object(claim['job'])['reason']) }
     claimed = true
     const diagnosticsDir = join(getClientPaths().dataDir, 'diagnostics', 'qianchuan-plan')
     mkdirSync(diagnosticsDir, { recursive: true })
@@ -111,7 +117,7 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
     }
     return { ok: false, error: String(error) }
   } finally {
-    releaseQianchuanAccount(qcId)
+    releaseQianchuanAccount(principalId)
   }
 }
 
@@ -128,11 +134,14 @@ async function runSupplementCore(id: number): Promise<Json> {
     .find((row) => Number(row['id']) === id)
   if (!job || job['status'] !== 'scheduled') return { ok: false, error: '追加任务状态已改变' }
   const qcId = validId(job['qianchuan_account_id'])
-  if (!reserveQianchuanAccount(qcId)) return { ok: false, error: '该千川账户正在执行其他任务' }
+  const principalId = validId(job['principal_account_id'])
+  const advertiserId = value(job['advertiser_id'])
+  if (!/^\d{8,20}$/.test(advertiserId)) return { ok: false, error: '追加任务缺少已保存的广告主 ID，需人工核对' }
+  if (!reserveQianchuanAccount(principalId)) return { ok: false, error: '该主体千川账号正在执行其他任务' }
   let claimed = false
   try {
-    const prepared = await prepareSharedQianchuanWorkbench(qcId, value(job['advertiser_id']))
-    if (!prepared.connection) return { ok: false, error: prepared.reason || '等待共享千川工作台就绪' }
+    const prepared = await prepareQianchuanWorkbench(qcId, principalId, advertiserId)
+    if (!prepared.connection) return { ok: false, error: prepared.reason || '等待对应主体千川工作台就绪' }
     const connection = prepared.connection
     await command('claim-supplement', ['--id', String(id)])
     claimed = true
@@ -162,7 +171,7 @@ async function runSupplementCore(id: number): Promise<Json> {
     }
     return { ok: false, error: String(error) }
   } finally {
-    releaseQianchuanAccount(qcId)
+    releaseQianchuanAccount(principalId)
   }
 }
 
@@ -178,7 +187,8 @@ async function prepareScheduledJob(job: Json): Promise<void> {
   await command('sync-schedules')
   const freshPlan = await command('jobs', ['--id', String(id)])
   const active = object((freshPlan['rows'] as Json[] | undefined)?.[0])
-  if (active['schedule_state'] !== 'scheduled' || active['status'] !== 'ready') return
+  if (active['schedule_state'] !== 'scheduled' || active['status'] !== 'ready' ||
+      active['scheduled_at'] !== job['scheduled_at']) return
   job = active
   const snapshot = object(JSON.parse(value(job['schedule_snapshot_json']) || '{}'))
   if (snapshot['video_source'] === 'my_video') return
@@ -210,7 +220,7 @@ async function prepareScheduledJob(job: Json): Promise<void> {
   }
 }
 
-async function runAutomaticReadyPlans(pausedAccounts: Set<number>, attemptedJobs: Set<number>): Promise<void> {
+async function runAutomaticReadyPlans(pausedPrincipals: Set<number>, attemptedJobs: Set<number>): Promise<void> {
   // 始终从队首重新找一条本轮未尝试的任务；已完成任务会离开 ready 集合，
   // 因而不会在分页偏移变化时漏掉 200 条之后的商品，也不会被无登录态任务卡住。
   while (true) {
@@ -220,19 +230,21 @@ async function runAutomaticReadyPlans(pausedAccounts: Set<number>, attemptedJobs
       const page = Array.isArray(jobs['rows']) ? jobs['rows'] as Json[] : []
       next = page.find((job) => {
         const id = Number(job['id'])
-        const qcId = Number(job['qianchuan_account_id'])
+        const principalId = Number(job['principal_account_id'])
         return value(job['creation_source'] ?? 'auto') === 'auto' &&
+          !['scheduled', 'confirm_required'].includes(value(job['schedule_state'])) &&
+          wasPublishedInCurrentSession(Number(job['publish_queue_id'])) &&
           Number.isSafeInteger(id) && !attemptedJobs.has(id) &&
-          Number.isSafeInteger(qcId)
+          Number.isSafeInteger(principalId) && principalId > 0
       })
       if (next || page.length < 200) break
     }
     if (!next) break
     const id = validId(next['id'])
-    const qcId = validId(next['qianchuan_account_id'])
+    const principalId = validId(next['principal_account_id'])
     attemptedJobs.add(id)
-    if (pausedAccounts.has(qcId)) {
-      const reason = '同一千川广告主有计划提交结果待核查；核实前暂停后续自动发布。'
+    if (pausedPrincipals.has(principalId)) {
+      const reason = '同一主体千川账号有计划提交结果待核查；核实前暂停后续自动发布。'
       await command('defer', ['--id', String(id), '--reason', reason])
       continue
     }
@@ -243,7 +255,7 @@ async function runAutomaticReadyPlans(pausedAccounts: Set<number>, attemptedJobs
     const latest = await command('jobs', ['--id', String(id)])
     const latestJob = (Array.isArray(latest['rows']) ? latest['rows'] as Json[] : [])
       .find((job) => Number(job['id']) === id)
-    if (latestJob?.['status'] === 'needs_review') pausedAccounts.add(qcId)
+    if (latestJob?.['status'] === 'needs_review') pausedPrincipals.add(principalId)
   }
 }
 
@@ -254,12 +266,15 @@ async function tick(): Promise<void> {
     await command('sync-schedules')
     await command('sync')
     await command('sync-supplements')
-    const pausedAccounts = new Set<number>()
+    const pausedPrincipals = new Set<number>()
     const attemptedJobs = new Set<number>()
     for (let offset = 0; ; offset += 200) {
       const reviews = await command('jobs', ['--status', 'needs_review', '--offset', String(offset)])
       const page = Array.isArray(reviews['rows']) ? reviews['rows'] as Json[] : []
-      for (const review of page) pausedAccounts.add(validId(review['qianchuan_account_id']))
+      for (const review of page) {
+        const principalId = Number(review['principal_account_id'])
+        if (Number.isSafeInteger(principalId) && principalId > 0) pausedPrincipals.add(principalId)
+      }
       if (page.length < 200) break
     }
 
@@ -275,24 +290,30 @@ async function tick(): Promise<void> {
     for (const job of scheduled) {
       if (running) break
       const id = validId(job['id'])
-      if (pausedAccounts.has(validId(job['qianchuan_account_id']))) {
-        await command('defer', ['--id', String(id), '--reason', '同一千川账户有计划提交结果待核查'])
+      const scheduledAt = value(job['scheduled_at'])
+      const dueAt = Date.parse(scheduledAt)
+      if (!(dueAt > qianchuanSessionStartedAt) ||
+          (dueAt > Date.now() && sessionConfirmedSchedules.get(id) !== scheduledAt)) continue
+      const principalId = Number(job['principal_account_id'])
+      if (pausedPrincipals.has(principalId)) {
+        await command('defer', ['--id', String(id), '--reason', '同一主体千川账号有计划提交结果待核查'])
         continue
       }
       try {
-        const timeReached = Date.parse(value(job['scheduled_at'])) <= Date.now()
+        const timeReached = dueAt <= Date.now()
         const preflight = timeReached ? await command('schedule-preflight', ['--id', String(id)]) : null
         if (preflight?.['ready'] !== true) {
           preparingScheduled = true
           try { await prepareScheduledJob(job) }
           finally { preparingScheduled = false }
         }
-        if (Date.parse(value(job['scheduled_at'])) <= Date.now()) {
-          await runOne(id, Number(job['daily_budget_yuan']), value(job['scheduled_at']))
+        if (dueAt <= Date.now()) {
+          await runOne(id, Number(job['daily_budget_yuan']), scheduledAt)
           const latest = await command('jobs', ['--id', String(id)])
           const latestJob = object((latest['rows'] as Json[] | undefined)?.[0])
           if (latestJob['status'] === 'needs_review') {
-            pausedAccounts.add(validId(job['qianchuan_account_id']))
+            const reviewPrincipalId = Number(latestJob['principal_account_id'])
+            if (Number.isSafeInteger(reviewPrincipalId) && reviewPrincipalId > 0) pausedPrincipals.add(reviewPrincipalId)
           }
         }
       } catch (error) {
@@ -300,14 +321,16 @@ async function tick(): Promise<void> {
       }
     }
 
-    await runAutomaticReadyPlans(pausedAccounts, attemptedJobs)
+    await runAutomaticReadyPlans(pausedPrincipals, attemptedJobs)
 
     const automaticMaterials = await command('automatic-material-jobs')
     const jobsToPrepare = Array.isArray(automaticMaterials['rows']) ? automaticMaterials['rows'] as Json[] : []
     let materialReady = false
     for (const job of jobsToPrepare) {
+      if (!isQianchuanUploadActiveInSession(Number(job['id']))) continue
       const qcId = validId(job['qianchuan_account_id'])
-      if (pausedAccounts.has(qcId)) continue
+      const principalId = Number(job['principal_account_id'])
+      if (pausedPrincipals.has(principalId)) continue
       try {
         const outcome = await runOneUpload(job['id'])
         if (outcome['loginRequired'] === true) break
@@ -321,7 +344,7 @@ async function tick(): Promise<void> {
     }
     if (materialReady) {
       await command('sync')
-      await runAutomaticReadyPlans(pausedAccounts, attemptedJobs)
+      await runAutomaticReadyPlans(pausedPrincipals, attemptedJobs)
     }
 
     const attemptedSupplements = new Set<number>()
@@ -334,9 +357,10 @@ async function tick(): Promise<void> {
         const page = Array.isArray(supplements['rows']) ? supplements['rows'] as Json[] : []
         next = page.find((job) => {
           const id = Number(job['id'])
-          const qcId = Number(job['qianchuan_account_id'])
+          const principalId = Number(job['principal_account_id'])
           return Number.isSafeInteger(id) && !attemptedSupplements.has(id) &&
-            Number.isSafeInteger(qcId) && !pausedAccounts.has(qcId)
+            Date.parse(value(job['scheduled_at'])) > qianchuanSessionStartedAt &&
+            Number.isSafeInteger(principalId) && principalId > 0 && !pausedPrincipals.has(principalId)
         })
         if (next || page.length < 200) break
       }
@@ -351,7 +375,8 @@ async function tick(): Promise<void> {
       const supplement = (Array.isArray(refreshed['rows']) ? refreshed['rows'] as Json[] : [])
         .find((job) => Number(job['id']) === id)
       if (supplement?.['status'] === 'needs_review') {
-        pausedAccounts.add(validId(supplement['qianchuan_account_id']))
+        const principalId = Number(supplement['principal_account_id'])
+        if (Number.isSafeInteger(principalId) && principalId > 0) pausedPrincipals.add(principalId)
       }
     }
   } catch (error) {
@@ -376,11 +401,17 @@ export function registerQianchuanPlanIpc(): void {
     const result = await command('save-schedule', ['--publish-queue-id', String(validId(params['publishQueueId'])),
       '--qianchuan-account-id', String(validId(params['qianchuanAccountId'])),
       '--scheduled-at', value(params['scheduledAt']), '--confirmation-json', value(params['confirmationJson'])])
+    const job = object(result['job'])
+    sessionConfirmedSchedules.set(validId(job['id']), value(job['scheduled_at']))
     void tick()
     return result
   }))
-  ipcMain.handle('qianchuan:plan:cancelSchedule', (_event, id: unknown) => reply(() =>
-    command('cancel-schedule', ['--id', String(validId(id))])))
+  ipcMain.handle('qianchuan:plan:cancelSchedule', (_event, rawId: unknown) => reply(async () => {
+    const id = validId(rawId)
+    const result = await command('cancel-schedule', ['--id', String(id)])
+    sessionConfirmedSchedules.delete(id)
+    return result
+  }))
   ipcMain.handle('qianchuan:plan:settings', (_event, id: unknown) => reply(() =>
     command('settings', ['--qianchuan-account-id', String(validId(id))])))
   ipcMain.handle('qianchuan:plan:saveSettings', (_event, raw: unknown) => reply(() => {
@@ -473,4 +504,5 @@ export function startQianchuanPlanScheduler(): void {
 export function disposeQianchuanPlanScheduler(): void {
   if (timer) clearInterval(timer)
   timer = null
+  sessionConfirmedSchedules.clear()
 }

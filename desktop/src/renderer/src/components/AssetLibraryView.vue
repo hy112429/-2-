@@ -371,7 +371,7 @@ onBeforeUnmount(() => {
 <template>
   <section class="lib">
     <!-- ---------- 工具栏 ---------- -->
-    <div class="toolbar">
+    <div class="toolbar" data-workspace-section="asset-filters">
       <label class="fld">
         <span class="lbl">账号</span>
         <select v-model="filter.account" class="input account-input" @change="applyFilter">
@@ -433,7 +433,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ---------- 素材网格 ---------- -->
-    <div ref="gridWrap" class="grid-wrap">
+    <div ref="gridWrap" class="grid-wrap" data-workspace-section="asset-list">
       <div v-if="assets.length === 0" class="empty">
         <p>当前筛选条件下没有素材。清除筛选后可重新查看，或点「重新扫描目录」登记下载目录里的成品素材。</p>
         <p class="sub">约定目录：{下载目录}/{账号}/{日期}/{商品ID}/{文件}.mp4</p>

@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
 
 /**
- * 单条链接解析下载工具（T-11 真实任务接入 UI）
+ * 通用链接批量解析下载工具（T-11 真实任务接入 UI）
  * ─────────────────────────────────────────────
- * 打通「粘贴一条链接 → 解析 → 下载 → 打开文件」闭环：
- *   · 解析：engine.run link_parser.py（统一入口，抖音/头条/小红书自动识别；
+ * 打通「粘贴多条链接 → 逐条解析 → 批量下载 → 打开文件」闭环：
+ *   · 解析：engine.run link_batch.py（统一入口，抖音/头条/小红书自动识别；
  *           小红书登录 cookie 走 stdin，不经过进程命令行）
  *   · 下载：复用 download_queue.py（并发/退避重试/断点续传/SQLite 记账）
  *           落盘 {下载目录}\抖音素材\{日期}\{vid}.mp4
@@ -33,10 +33,11 @@ async function testPing(): Promise<void> {
   }
 }
 
-// ---- 单条链接解析 ----
+// ---- 批量链接解析 ----
 interface ParseOutcome {
   ok?: boolean
   platform?: string
+  tid?: string
   input?: string
   title?: string | null
   author?: string | null
@@ -50,11 +51,26 @@ interface ParseOutcome {
   error?: string | null
 }
 
+type DownloadStatus = 'pending' | 'running' | 'retrying' | 'success' | 'failed' | 'skipped'
+interface LinkItem extends ParseOutcome {
+  tid: string
+  parseStatus: 'pending' | 'success' | 'failed'
+  parseMessage: string
+  downloadTaskId?: string
+  downloadStatus?: DownloadStatus
+  downloadPercent: number
+  downloadAttempts: number
+  downloadMessage: string
+  file_path?: string
+}
+
 const linkText = ref('')
 const parsing = ref(false)
 const parseEngineId = ref('')
-const parseOutcome = ref<ParseOutcome | null>(null)
+const linkItems = ref<LinkItem[]>([])
+const parseSummary = ref('')
 const parseErr = ref('')
+let parseStartedAt = 0
 
 watch(parseErr, (message) => {
   if (message) notifyGlobal(message, 'error')
@@ -66,21 +82,59 @@ const PLATFORM_TEXT: Record<string, string> = {
   toutiao: '头条/西瓜'
 }
 
-function formatDuration(ms?: number | null): string {
-  if (!ms) return '—'
-  return `${(ms / 1000).toFixed(1)} 秒`
+const inputCount = computed(() => linkText.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean).length)
+const parseSuccessCount = computed(() => linkItems.value.filter((item) => item.parseStatus === 'success' && item.no_watermark_url).length)
+
+function parseVideoId(item: LinkItem): string {
+  return item.video_id ?? item.note_id ?? item.aweme_id ?? item.tid
 }
 
-function parseVideoId(): string {
-  const o = parseOutcome.value
-  return o?.video_id ?? o?.note_id ?? o?.aweme_id ?? 'video'
+function contentKey(item: LinkItem): string {
+  const videoId = item.video_id ?? item.note_id ?? item.aweme_id
+  return videoId ? `${item.platform ?? 'video'}:${videoId}` : `${item.platform ?? 'video'}:${item.no_watermark_url ?? item.input ?? item.tid}`
+}
+
+const downloadableItems = computed(() => {
+  const seen = new Set<string>()
+  return linkItems.value.filter((item) => {
+    if (item.parseStatus !== 'success' || !item.no_watermark_url) return false
+    const key = contentKey(item)
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+})
+const duplicateDownloadCount = computed(() => Math.max(0, parseSuccessCount.value - downloadableItems.value.length))
+const queueItems = computed(() => linkItems.value.filter((item) => item.downloadTaskId))
+const queueFinishedCount = computed(() => queueItems.value.filter((item) => ['success', 'failed', 'skipped'].includes(item.downloadStatus ?? '')).length)
+const queuePercent = computed(() => {
+  if (!queueItems.value.length) return 0
+  const total = queueItems.value.reduce((sum, item) => {
+    return sum + (['success', 'failed', 'skipped'].includes(item.downloadStatus ?? '') ? 100 : item.downloadPercent)
+  }, 0)
+  return Math.round(total / queueItems.value.length)
+})
+
+function safeFileName(value: string): string {
+  return value.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').replace(/[. ]+$/g, '').slice(0, 100) || 'video'
 }
 
 async function parseLink(): Promise<void> {
-  const link = linkText.value.trim()
-  if (!link || parsing.value) return
-  parseOutcome.value = null
+  const links = linkText.value.split(/\r?\n/).map((value) => value.trim()).filter(Boolean)
+  if (!links.length || parsing.value || queueRunning.value) return
+  linkItems.value = links.map((input, index) => ({
+    tid: `lk-${index + 1}`,
+    input,
+    parseStatus: 'pending',
+    parseMessage: '等待解析',
+    downloadPercent: 0,
+    downloadAttempts: 0,
+    downloadMessage: ''
+  }))
+  parseSummary.value = ''
   parseErr.value = ''
+  parseStartedAt = performance.now()
+  parsing.value = true
   // 小红书需登录态：导出小红书 cookie（未登录则为空，小红书条目会提示登录）
   let cookie = ''
   try {
@@ -89,57 +143,52 @@ async function parseLink(): Promise<void> {
   } catch {
     cookie = ''
   }
-  const args = ['--input', link, '--timeout', '15', '--max-attempts', '8']
-  parsing.value = true
-  const reply = await window.api.engine.run({
-    script: 'link_parser.py',
-    args,
-    stdinJson: { cookie } // 登录态走 stdin，不落盘、不过命令行
-  })
-  if (!reply.taskId) {
+  try {
+    const reply = await window.api.engine.run({
+      script: 'link_batch.py',
+      stdinJson: { links, cookie, timeout: 15 } // 登录态走 stdin，不落盘、不过命令行
+    })
+    if (!reply.taskId) {
+      parsing.value = false
+      parseErr.value = reply.error ?? '解析启动失败'
+      return
+    }
+    parseEngineId.value = reply.taskId
+  } catch (error) {
     parsing.value = false
-    parseErr.value = reply.error ?? '解析启动失败'
-    return
+    parseErr.value = `解析启动失败：${String(error)}`
   }
-  parseEngineId.value = reply.taskId
 }
 
 const copied = ref(false)
-async function copyUrl(): Promise<void> {
-  const url = parseOutcome.value?.no_watermark_url
+const copiedTid = ref('')
+async function copyUrl(item: LinkItem): Promise<void> {
+  const url = item.no_watermark_url
   if (!url) return
   try {
     await navigator.clipboard.writeText(url)
     copied.value = true
+    copiedTid.value = item.tid
     window.setTimeout(() => {
       copied.value = false
+      copiedTid.value = ''
     }, 1500)
   } catch {
     /* 剪贴板不可用时静默 */
   }
 }
 
-// ---- 下载（单任务，走 download_queue.py） ----
-interface QueueTaskView {
-  id: string
-  status: 'pending' | 'running' | 'retrying' | 'success' | 'failed' | 'skipped'
-  percent: number
-  attempts: number
-  message: string
-  file_path?: string
-}
-
+// ---- 批量下载（走 download_queue.py） ----
 const downloadDir = ref('')
 const queueRunning = ref(false)
 const queueEngineId = ref('')
-const queueTask = ref<QueueTaskView | null>(null)
 const queueSummary = ref('')
 
 watch(queueSummary, (message) => {
   if (message && !queueRunning.value) notifyGlobal(message)
 })
 
-const STATUS_TEXT: Record<QueueTaskView['status'], string> = {
+const STATUS_TEXT: Record<DownloadStatus, string> = {
   pending: '等待',
   running: '下载中',
   retrying: '重试',
@@ -149,36 +198,59 @@ const STATUS_TEXT: Record<QueueTaskView['status'], string> = {
 }
 
 async function downloadParsed(): Promise<void> {
-  const url = parseOutcome.value?.no_watermark_url
-  if (!url || queueRunning.value) return
+  const items = downloadableItems.value
+  if (!items.length || queueRunning.value || parsing.value) return
   const date = new Date().toISOString().slice(0, 10)
-  const vid = parseVideoId()
-  const tasks = [
-    {
-      id: vid,
-      url,
-      dest: `${downloadDir.value}\\抖音素材\\${date}\\${vid}.mp4`
+  const usedNames = new Set<string>()
+  const tasks = items.map((item) => {
+    const videoId = safeFileName(parseVideoId(item))
+    let fileName = videoId
+    let suffix = 2
+    while (usedNames.has(fileName.toLocaleLowerCase())) {
+      fileName = `${videoId}-${suffix}`
+      suffix += 1
     }
-  ]
-  queueTask.value = {
-    id: vid,
-    status: 'pending',
-    percent: 0,
-    attempts: 0,
-    message: '等待中'
-  }
-  queueSummary.value = ''
-  const reply = await window.api.engine.run({
-    script: 'download_queue.py',
-    args: ['--workers', '1', '--max-retries', '3'],
-    stdinJson: tasks
+    usedNames.add(fileName.toLocaleLowerCase())
+    const taskId = `q-${item.tid}`
+    item.downloadTaskId = taskId
+    item.downloadStatus = 'pending'
+    item.downloadPercent = 0
+    item.downloadAttempts = 0
+    item.downloadMessage = '等待中'
+    item.file_path = undefined
+    return {
+      id: taskId,
+      url: item.no_watermark_url as string,
+      dest: `${downloadDir.value}\\抖音素材\\${date}\\${fileName}.mp4`
+    }
   })
-  if (!reply.taskId) {
-    queueSummary.value = `队列启动失败：${reply.error ?? '未知错误'}`
-    return
-  }
-  queueEngineId.value = reply.taskId
+  queueSummary.value = ''
+  queueEngineId.value = ''
   queueRunning.value = true
+  try {
+    const reply = await window.api.engine.run({
+      script: 'download_queue.py',
+      args: ['--workers', '1', '--max-retries', '3'],
+      stdinJson: tasks
+    })
+    if (!reply.taskId) {
+      queueRunning.value = false
+      queueSummary.value = `队列启动失败：${reply.error ?? '未知错误'}`
+      items.forEach((item) => {
+        item.downloadStatus = 'failed'
+        item.downloadMessage = queueSummary.value
+      })
+      return
+    }
+    queueEngineId.value = reply.taskId
+  } catch (error) {
+    queueRunning.value = false
+    queueSummary.value = `队列启动失败：${String(error)}`
+    items.forEach((item) => {
+      item.downloadStatus = 'failed'
+      item.downloadMessage = queueSummary.value
+    })
+  }
 }
 
 async function cancelQueue(): Promise<void> {
@@ -196,43 +268,73 @@ let off: (() => void) | undefined
 
 function onEngineEvent(e: EngineEventPayload): void {
   if (e.taskId === parseEngineId.value) {
-    if (e.type === 'result') {
+    if (e.type === 'task' && e.tid) {
+      const item = linkItems.value.find((row) => row.tid === e.tid)
+      if (item) {
+        item.parseStatus = e.status === 'success' ? 'success' : 'failed'
+        item.parseMessage = e.message ?? (item.parseStatus === 'success' ? '解析成功' : '解析失败')
+      }
+    } else if (e.type === 'result') {
       parsing.value = false
       parseEngineId.value = ''
-      parseOutcome.value = (e.data ?? {}) as ParseOutcome
-      parseErr.value = parseOutcome.value?.ok
-        ? ''
-        : (parseOutcome.value?.error ?? '解析失败')
-      if (parseOutcome.value?.ok) {
-        notifyGlobal(`解析成功：${parseOutcome.value.title || PLATFORM_TEXT[parseOutcome.value.platform ?? ''] || '视频'}`, 'success')
+      const elapsedSeconds = parseStartedAt ? (performance.now() - parseStartedAt) / 1000 : 0
+      parseStartedAt = 0
+      const data = (e.data ?? {}) as { total?: number; ok?: number; failed?: number; items?: ParseOutcome[] }
+      const byTid = new Map<string, ParseOutcome>()
+      for (const item of Array.isArray(data.items) ? data.items : []) {
+        if (item.tid) byTid.set(item.tid, item)
       }
+      linkItems.value = linkItems.value.map((row) => {
+        const parsed = byTid.get(row.tid)
+        if (!parsed) return { ...row, parseStatus: 'failed', parseMessage: '解析结果缺失' }
+        return {
+          ...row,
+          ...parsed,
+          tid: row.tid,
+          parseStatus: parsed.ok ? 'success' : 'failed',
+          parseMessage: parsed.ok ? (parsed.title || '解析成功') : (parsed.error || '解析失败')
+        }
+      })
+      parseSummary.value = `解析完成：成功 ${data.ok ?? 0} / 失败 ${data.failed ?? 0}，耗时 ${elapsedSeconds.toFixed(1)} 秒`
+      if (data.ok) notifyGlobal(parseSummary.value, 'success')
+      if (downloadableItems.value.length) void downloadParsed()
     } else if (e.type === 'error') {
       parsing.value = false
       parseEngineId.value = ''
+      parseStartedAt = 0
       parseErr.value = e.message ?? '解析出错'
+      linkItems.value = linkItems.value.map((row) => row.parseStatus === 'pending'
+        ? { ...row, parseStatus: 'failed', parseMessage: parseErr.value }
+        : row)
     }
     return
   }
   if (e.taskId === queueEngineId.value) {
     if (e.type === 'task' && e.tid) {
-      queueTask.value = {
-        id: e.tid,
-        status: (e.status ?? 'running') as QueueTaskView['status'],
-        percent: e.percent ?? 0,
-        attempts: e.attempts ?? 0,
-        message: e.message ?? '',
-        file_path: e.file_path
+      const item = linkItems.value.find((row) => row.downloadTaskId === e.tid)
+      if (item) {
+        item.downloadStatus = (e.status ?? 'running') as DownloadStatus
+        item.downloadPercent = e.percent ?? (['success', 'failed', 'skipped'].includes(item.downloadStatus) ? 100 : 0)
+        item.downloadAttempts = e.attempts ?? item.downloadAttempts
+        item.downloadMessage = e.message ?? ''
+        item.file_path = e.file_path
       }
     } else if (e.type === 'stage') {
       queueSummary.value = e.stage ?? ''
     } else if (e.type === 'result') {
       queueRunning.value = false
-      const d = e.data as { success?: number; failed?: number; skipped?: number } | undefined
+      const d = e.data as { success?: number; failed?: number; skipped?: number; canceled?: boolean } | undefined
       queueSummary.value =
-        `下载完成：成功 ${d?.success ?? 0} / 失败 ${d?.failed ?? 0} / 跳过 ${d?.skipped ?? 0}`
+        `${d?.canceled ? '批量下载已取消' : '批量下载完成'}：成功 ${d?.success ?? 0} / 失败 ${d?.failed ?? 0} / 跳过 ${d?.skipped ?? 0}${duplicateDownloadCount.value ? ` / 合并重复 ${duplicateDownloadCount.value}` : ''}`
     } else if (e.type === 'error') {
       queueRunning.value = false
       queueSummary.value = e.message ?? '下载出错'
+      linkItems.value.forEach((item) => {
+        if (item.downloadStatus === 'pending' || item.downloadStatus === 'running' || item.downloadStatus === 'retrying') {
+          item.downloadStatus = 'failed'
+          item.downloadMessage = queueSummary.value
+        }
+      })
     }
   }
 }
@@ -248,7 +350,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="link-tool">
+  <section class="link-tool" data-workspace-section="connection-link">
     <header class="head">
       <h3>链接解析下载</h3>
       <button class="btn" :disabled="pingState === 'running'" @click="testPing">
@@ -264,71 +366,79 @@ onBeforeUnmount(() => {
     <textarea
       v-model="linkText"
       class="link-input"
-      rows="2"
-      placeholder="粘贴一条链接：抖音分享链接 / 视频页链接 / 口令文本 / 视频ID / 小红书笔记链接"
-      :disabled="parsing"
+      rows="4"
+      placeholder="每行粘贴一个链接：抖音分享链接 / 视频页链接 / 口令文本 / 视频ID / 小红书笔记链接"
+      :disabled="parsing || queueRunning"
     />
     <div class="row">
-      <button class="btn primary" :disabled="parsing || !linkText.trim()" @click="parseLink">
-        {{ parsing ? '解析中…' : '解析链接' }}
+      <button class="btn primary" :disabled="parsing || queueRunning || !linkText.trim()" @click="parseLink">
+        {{ parsing ? '逐条解析中…' : inputCount > 1 ? `解析 ${inputCount} 条链接` : '解析链接' }}
       </button>
-      <span class="hint">link_parser.py ｜ 抖音/小红书/头条自动识别，小红书需先登录</span>
+      <span class="hint">每行一条，逐条解析；支持抖音/小红书/头条，小红书需先登录</span>
     </div>
     <p v-if="parseErr" class="error-text">{{ parseErr }}</p>
+    <p v-else-if="parseSummary" class="summary">{{ parseSummary }}{{ duplicateDownloadCount ? `；${duplicateDownloadCount} 条重复视频会合并` : '' }}{{ downloadableItems.length ? '；即将自动开始下载' : '' }}</p>
 
-    <!-- 解析结果卡 -->
-    <div v-if="parseOutcome" class="result-card" :class="parseOutcome.ok ? 'ok' : 'bad'">
-      <div class="r-top">
-        <span class="r-platform">{{ PLATFORM_TEXT[parseOutcome.platform ?? ''] ?? parseOutcome.platform ?? '未知平台' }}</span>
-        <span class="r-state" :class="parseOutcome.ok ? 'ok' : 'bad'">
-          {{ parseOutcome.ok ? '解析成功' : '解析失败' }}
-        </span>
-      </div>
-      <div v-if="parseOutcome.title" class="r-row r-title">
-        <span class="r-label">标题</span><span class="r-val">{{ parseOutcome.title }}</span>
-      </div>
-      <div class="r-row">
-        <span class="r-label">作者</span><span class="r-val">{{ parseOutcome.author || '—' }}</span>
-        <span class="r-label r-sep">时长</span><span class="r-val">{{ formatDuration(parseOutcome.duration_ms) }}</span>
-      </div>
-      <div v-if="parseOutcome.no_watermark_url" class="r-row r-url">
-        <span class="r-label">无水印地址</span>
-        <span class="r-val mono" :title="parseOutcome.no_watermark_url">{{ parseOutcome.no_watermark_url }}</span>
-        <button class="btn tiny" :disabled="copied" @click="copyUrl">
-          {{ copied ? '已复制' : '复制' }}
-        </button>
-      </div>
-      <div v-if="!parseOutcome.ok && parseOutcome.error" class="r-error">{{ parseOutcome.error }}</div>
+    <!-- 每条链接单独显示解析结果与下载状态 -->
+    <div v-if="linkItems.length" class="batch-results">
+      <div class="batch-results-head"><strong>链接结果（{{ linkItems.length }}）</strong><span>解析成功 {{ parseSuccessCount }} 条</span></div>
+      <article v-for="item in linkItems" :key="item.tid" class="result-card" :class="item.parseStatus === 'failed' ? 'bad' : 'ok'">
+        <div class="r-top">
+          <span class="r-platform">{{ PLATFORM_TEXT[item.platform ?? ''] ?? item.platform ?? '链接' }}</span>
+          <span class="r-state" :class="item.parseStatus === 'success' ? 'ok' : item.parseStatus === 'failed' ? 'bad' : ''">
+            {{ item.parseStatus === 'pending' ? '解析中' : item.parseStatus === 'success' ? '解析成功' : '解析失败' }}
+          </span>
+        </div>
+        <div v-if="item.title" class="r-row r-title">
+          <span class="r-label">标题</span><span class="r-val">{{ item.title }}</span>
+        </div>
+        <div class="r-row">
+          <span class="r-label">输入</span><span class="r-val mono" :title="item.input">{{ item.input }}</span>
+        </div>
+        <div v-if="item.video_id" class="r-row"><span class="r-label">视频 ID</span><span class="r-val mono">{{ item.video_id }}</span></div>
+        <div v-if="item.no_watermark_url" class="r-row r-url">
+          <span class="r-label">无水印地址</span>
+          <span class="r-val mono" :title="item.no_watermark_url">{{ item.no_watermark_url }}</span>
+          <button class="btn tiny" :disabled="copied && copiedTid === item.tid" @click="copyUrl(item)">
+            {{ copied && copiedTid === item.tid ? '已复制' : '复制' }}
+          </button>
+        </div>
+        <div v-if="item.parseStatus === 'failed'" class="r-error">{{ item.error || item.parseMessage }}</div>
+        <div v-if="item.downloadTaskId" class="item-download">
+          <div class="item-download-head">
+            <strong>{{ STATUS_TEXT[item.downloadStatus ?? 'pending'] }} {{ item.downloadPercent }}%{{ item.downloadAttempts ? `（重试 ${item.downloadAttempts} 次）` : '' }}</strong>
+            <span>{{ item.downloadMessage }}</span>
+          </div>
+          <div class="bar item-bar"><div class="bar-fill" :style="{ width: item.downloadPercent + '%' }" /></div>
+          <div v-if="item.file_path" class="path-row">
+            <button class="btn tiny" title="打开所在文件夹" @click="openQueueFolder(item.file_path!)">📁</button>
+            <span class="path mono" :title="item.file_path">{{ item.file_path }}</span>
+          </div>
+        </div>
+        <p v-else-if="item.parseStatus === 'success' && item.no_watermark_url && !downloadableItems.some((row) => row.tid === item.tid)" class="duplicate-note">
+          与前面的链接指向同一视频，批量下载时会合并处理。
+        </p>
+        <p v-else-if="item.parseStatus === 'success' && !item.downloadTaskId" class="item-pending">等待加入下载队列</p>
+      </article>
     </div>
 
     <!-- 下载 -->
     <div class="row">
       <button
         class="btn primary"
-        :disabled="!parseOutcome?.ok || !parseOutcome?.no_watermark_url || queueRunning"
+        :disabled="!parseSummary || !downloadableItems.length || parsing || queueRunning"
         @click="downloadParsed"
       >
-        {{ queueRunning ? '下载中…' : '下载该视频' }}
+        {{ queueRunning ? `批量下载中 ${queueFinishedCount}/${queueItems.length}` : `下载已解析视频（${downloadableItems.length}）` }}
       </button>
       <button class="btn danger" :disabled="!queueRunning" @click="cancelQueue">取消</button>
       <span v-if="queueSummary" class="summary">{{ queueSummary }}</span>
     </div>
 
-    <div v-if="queueTask" class="bar">
-      <div class="bar-fill" :style="{ width: queueTask.percent + '%' }" />
-      <span class="bar-text">
-        {{ STATUS_TEXT[queueTask.status] }} {{ queueTask.percent }}%
-        {{ queueTask.attempts > 0 ? `（重试 ${queueTask.attempts} 次）` : '' }}
-      </span>
+    <div v-if="queueItems.length" class="bar batch-bar">
+      <div class="bar-fill" :style="{ width: queuePercent + '%' }" />
+      <span class="bar-text">批量进度 {{ queueFinishedCount }}/{{ queueItems.length }} · {{ queuePercent }}%</span>
     </div>
-    <p v-if="queueTask?.message" class="q-msg">{{ queueTask.message }}</p>
-
-    <template v-if="queueTask?.file_path">
-      <div class="path-row">
-        <button class="btn tiny" title="打开所在文件夹" @click="openQueueFolder(queueTask!.file_path!)">📁</button>
-        <span class="path mono" :title="queueTask.file_path">{{ queueTask.file_path }}</span>
-      </div>
-    </template>
   </section>
 </template>
 
@@ -599,6 +709,55 @@ onBeforeUnmount(() => {
   color: var(--text-muted);
   word-break: break-all;
 }
+
+.batch-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.batch-results-head,
+.item-download-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.batch-results-head span,
+.item-download-head span {
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.item-download {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.item-bar {
+  height: 6px;
+}
+
+.duplicate-note,
+.item-pending {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.batch-bar {
+  height: 20px;
+}
+
 .link-tool { gap: 12px; padding: 14px; background: transparent; }
 .head h3 { font-size: 18px; letter-spacing: -.02em; }
 .btn { min-height: 32px; border-radius: var(--radius-control); }

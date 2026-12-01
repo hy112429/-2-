@@ -550,7 +550,10 @@ declare global {
         apiAccounts(): Promise<{ accounts: Array<{ id: string; name: string; source: string }>; identities: Array<{ id: string; type: string; name: string }>; warnings: string[]; requiresQianchuanAuthorization: boolean }>
         apiAwemes(advertiserId: string): Promise<Array<{ id: string; name: string }>>
         apiVerifyVideo(path: string): Promise<{ ok: boolean; path: string; bytes?: number; reason?: string }>
-        openLogin(qcId: number): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }>
+        openLogin(accountId: number, workflow?: { advertiserId: string; principalAccountId: number; tabId?: string }): Promise<{
+          ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number
+          workflowTabId?: string; loginRequired?: boolean; error?: string
+        }>
         checkLogin(qcId: number): Promise<AccountLoginState>
         exportForEngine(qcId: number): Promise<AccountEngineSession>
         clearLogin(qcId: number): Promise<{ ok: boolean }>
@@ -561,6 +564,7 @@ declare global {
         refreshMaterialStatus(jobId: number): Promise<Record<string, unknown>>
         enqueueUpload(params: { accountId: number; assetIds: number[]; qianchuanAccountId: number }): Promise<Record<string, unknown>>
         runUpload(jobId: number): Promise<Record<string, unknown>>
+        runUploadBatch(jobIds: number[]): Promise<Record<string, unknown>>
         retrySafeUpload(jobId: number): Promise<Record<string, unknown>>
         reviewUploadAbsent(params: { id: number; note: string }): Promise<Record<string, unknown>>
         reviewUploadPresent(params: { id: number; remoteMaterialId: string }): Promise<Record<string, unknown>>
@@ -571,7 +575,12 @@ declare global {
         postPublishSettings(): Promise<Record<string, unknown>>
         setPostPublishEnabled(enabled: boolean): Promise<Record<string, unknown>>
         postPublishRuns(): Promise<Record<string, unknown>>
-        retryPostPublishRun(queueId: number): Promise<Record<string, unknown>>
+        checkPostPublishTargets(
+          queueIds: number[], target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
+        ): Promise<Record<string, unknown>>
+        retryPostPublishRun(
+          queueId: number, target?: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
+        ): Promise<Record<string, unknown>>
         planSettings(qcId: number): Promise<Record<string, unknown>>
         savePlanSettings(params: { qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean }): Promise<Record<string, unknown>>
         planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>>
@@ -585,8 +594,8 @@ declare global {
         runPlan(jobId: number, expectedDailyBudgetYuan?: number): Promise<Record<string, unknown>>
         retryBlockedPlan(jobId: number): Promise<Record<string, unknown>>
         resolvePlan(params: { id: number; present: boolean; note: string; remotePlanId?: string }): Promise<Record<string, unknown>>
-        scanViolations(qcId: number): Promise<Record<string, unknown>>
-        prepareViolationDeletion(params: { qianchuanAccountId: number; ids: string[] }): Promise<Record<string, unknown>>
+        scanViolations(target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }): Promise<Record<string, unknown>>
+        prepareViolationDeletion(params: { target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }; ids: string[] }): Promise<Record<string, unknown>>
         violationBatch(batchId: number): Promise<Record<string, unknown>>
         violationHistory(qcId: number): Promise<Record<string, unknown>>
         exportViolationManifest(batchId: number): Promise<Record<string, unknown>>

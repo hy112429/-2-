@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS qianchuan_upload_jobs (
     asset_id INTEGER NOT NULL,
     account_id INTEGER NOT NULL REFERENCES accounts(id),
     qianchuan_account_id INTEGER NOT NULL REFERENCES qianchuan_accounts(id),
+    principal_account_id INTEGER,
+    advertiser_id TEXT NOT NULL DEFAULT '',
     quota_group_id INTEGER NOT NULL REFERENCES qianchuan_quota_groups(id),
     product_id TEXT NOT NULL,
     file_path TEXT NOT NULL,
@@ -148,6 +150,8 @@ def ensure_schema(connection: sqlite3.Connection) -> None:
             connection.execute(f"ALTER TABLE qianchuan_quota_settings ADD COLUMN {column} {ddl}")
     job_columns = {str(row["name"]) for row in connection.execute("PRAGMA table_info(qianchuan_upload_jobs)")}
     for column, ddl in (
+        ("principal_account_id", "INTEGER"),
+        ("advertiser_id", "TEXT NOT NULL DEFAULT ''"),
         ("auto_retry_count", "INTEGER NOT NULL DEFAULT 0"),
         ("next_retry_at", "TEXT"),
         ("review_status", "TEXT NOT NULL DEFAULT ''"),
@@ -347,15 +351,43 @@ def _group_for_account(connection: sqlite3.Connection, account_id: int) -> int:
 
 def list_targets(connection: sqlite3.Connection) -> Dict[str, Any]:
     rows = connection.execute(
-        "SELECT a.id AS account_id, a.name AS account_name, a.douyin_id AS douyin_id, a.status AS account_status, "
-        "q.id AS qianchuan_account_id, q.qc_name, q.qc_id, q.login_state, "
-        "m.group_id AS quota_group_id "
-        "FROM accounts a LEFT JOIN account_qianchuan aq ON aq.account_row_id = a.id "
-        "LEFT JOIN qianchuan_accounts q ON q.id = aq.qianchuan_row_id "
-        "LEFT JOIN qianchuan_quota_group_members m ON m.account_id = a.id "
-        "ORDER BY a.id, q.id"
+        """SELECT a.id AS account_id, a.name AS account_name, a.douyin_id,
+                  a.status AS account_status, a.qianchuan_id AS advertiser_id,
+                  a.qianchuan_principal_id AS principal_account_id, p.name AS principal_name,
+                  q.id AS qianchuan_account_id, q.qc_name, q.qc_id, q.login_state,
+                  (SELECT COUNT(*) FROM qianchuan_accounts x
+                   WHERE trim(coalesce(x.qc_id,''))=trim(coalesce(a.qianchuan_id,''))) AS advertiser_profile_count,
+                  (SELECT COUNT(*) FROM account_qianchuan aq WHERE aq.account_row_id=a.id) AS active_legacy_binding_count,
+                  m.group_id AS quota_group_id
+           FROM accounts a
+           LEFT JOIN qianchuan_principal_accounts p ON p.id=a.qianchuan_principal_id
+           LEFT JOIN qianchuan_accounts q ON q.id=(SELECT MIN(x.id) FROM qianchuan_accounts x
+               WHERE trim(coalesce(x.qc_id,''))=trim(coalesce(a.qianchuan_id,'')))
+           LEFT JOIN qianchuan_quota_group_members m ON m.account_id=a.id
+           ORDER BY a.id"""
     ).fetchall()
-    return {"ok": True, "rows": [dict(row) for row in rows], "quotaScope": "local_sqlite"}
+    result = []
+    for raw in rows:
+        row = dict(raw)
+        advertiser_id = str(row.get("advertiser_id") or "").strip()
+        if int(row["active_legacy_binding_count"] or 0) > 1:
+            reason = "旧广告主关联存在多绑，需要人工核对"
+        elif not re.fullmatch(r"\d{8,20}", advertiser_id):
+            reason = "请填写 8–20 位千川广告主 ID"
+        elif int(row["advertiser_profile_count"] or 0) != 1:
+            reason = "广告主 ID 对应的本机档案不唯一"
+        elif not row.get("qianchuan_account_id") or int(row["active_legacy_binding_count"] or 0) != 1:
+            reason = "广告主档案尚未唯一绑定到百应账号"
+        elif not row.get("principal_account_id") or not row.get("principal_name"):
+            reason = "请为百应账号绑定主体千川登录账号"
+        elif str(row.get("qc_id") or "").strip() != advertiser_id:
+            reason = "广告主档案与百应账号保存的 ID 不一致"
+        else:
+            reason = ""
+        row["target_error"] = reason
+        row["target_ready"] = not reason and row["account_status"] == "active"
+        result.append(row)
+    return {"ok": True, "rows": result, "quotaScope": "local_sqlite"}
 
 
 def product_quota_remaining(
@@ -556,25 +588,64 @@ def _validated_asset(connection: sqlite3.Connection, asset_id: int, account_id: 
 
 def _target(connection: sqlite3.Connection, account_id: int, qianchuan_account_id: Optional[int]) -> int:
     account = connection.execute(
-        "SELECT id, status FROM accounts WHERE id = ?", (account_id,)
+        "SELECT id, status, qianchuan_id, qianchuan_principal_id FROM accounts WHERE id = ?", (account_id,)
     ).fetchone()
     if not account or account["status"] != "active":
         raise ValueError(f"账号不存在或未启用：{account_id}")
+    advertiser_id = str(account["qianchuan_id"] or "").strip()
+    if not re.fullmatch(r"\d{8,20}", advertiser_id):
+        raise ValueError(f"百应账号 {account_id} 缺少有效的千川广告主 ID")
+    principal_id = int(account["qianchuan_principal_id"] or 0)
+    if principal_id < 1 or not connection.execute(
+        "SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone():
+        raise ValueError(f"百应账号 {account_id} 尚未绑定主体千川登录账号")
+    profiles = connection.execute(
+        "SELECT id FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=? ORDER BY id",
+        (advertiser_id,),
+    ).fetchall()
+    if len(profiles) != 1:
+        raise ValueError(f"广告主 ID {advertiser_id} 对应本机档案 {len(profiles)} 个，必须唯一")
+    target_id = int(profiles[0]["id"])
     bindings = connection.execute(
-        "SELECT q.id FROM account_qianchuan aq JOIN qianchuan_accounts q "
-        "ON q.id = aq.qianchuan_row_id WHERE aq.account_row_id = ? ORDER BY q.id",
+        "SELECT qianchuan_row_id FROM account_qianchuan WHERE account_row_id=? ORDER BY id",
         (account_id,),
     ).fetchall()
-    ids = [int(row["id"]) for row in bindings]
-    if not ids:
-        raise ValueError(f"账号 {account_id} 未绑定千川账户")
-    if qianchuan_account_id is None:
-        if len(ids) != 1:
-            raise ValueError(f"账号 {account_id} 绑定多个千川账户，请明确选择目标")
-        return ids[0]
-    if qianchuan_account_id not in ids:
-        raise ValueError(f"千川账户 {qianchuan_account_id} 未绑定账号 {account_id}")
-    return qianchuan_account_id
+    if len(bindings) != 1 or int(bindings[0]["qianchuan_row_id"]) != target_id:
+        raise ValueError(f"百应账号 {account_id} 的广告主档案关联尚未唯一确认")
+    if qianchuan_account_id is not None and int(qianchuan_account_id) != target_id:
+        raise ValueError(f"所选广告主档案已不属于百应账号 {account_id} 当前绑定")
+    return target_id
+
+
+def _validate_job_target_snapshot(connection: sqlite3.Connection, row: sqlite3.Row) -> tuple[int, str, int]:
+    profile_id = int(row["qianchuan_account_id"])
+    advertiser_id = str(row["advertiser_id"] or "").strip()
+    principal_id = int(row["principal_account_id"] or 0)
+    if not re.fullmatch(r"\d{8,20}", advertiser_id) or principal_id < 1:
+        raise ValueError("历史上传任务缺少主体或广告主快照，已阻止自动执行；请人工确认原目标")
+    profile = connection.execute(
+        "SELECT qc_id FROM qianchuan_accounts WHERE id=?", (profile_id,)
+    ).fetchone()
+    principal = connection.execute(
+        "SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+    ).fetchone()
+    if not profile or str(profile["qc_id"] or "").strip() != advertiser_id or not principal:
+        raise ValueError("上传任务保存的主体或广告主档案已不存在或发生变化，需人工核查")
+    return profile_id, advertiser_id, principal_id
+
+
+def _block_missing_target_snapshot(connection: sqlite3.Connection, rows: Iterable[sqlite3.Row], reason: str) -> None:
+    timestamp = now_text()
+    for row in rows:
+        job_id = int(row["id"])
+        connection.execute(
+            "UPDATE qianchuan_upload_jobs SET status='needs_review', error_code='TARGET_SNAPSHOT_MISSING', "
+            "error_message=?, failure_stage='target_snapshot', updated_at=? WHERE id=? AND status='queued'",
+            (reason, timestamp, job_id),
+        )
+        _event(connection, job_id, "target_snapshot", "needs_review", reason,
+               details={"remoteWriteAttempted": False, "automaticRetry": False})
 
 
 def _quota_usage(
@@ -657,6 +728,7 @@ def _reserve_date(
 def enqueue(
     connection: sqlite3.Connection, account_id: int, asset_ids: Iterable[int],
     qianchuan_account_id: Optional[int] = None, today: Optional[date] = None,
+    principal_account_id: Optional[int] = None, advertiser_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     ids = list(dict.fromkeys(int(value) for value in asset_ids))
     if not ids:
@@ -675,7 +747,38 @@ def enqueue(
                 _check_quality(connection, asset_id, path)
     connection.execute("BEGIN IMMEDIATE")
     try:
-        target_id = _target(connection, account_id, qianchuan_account_id)
+        if principal_account_id is None and advertiser_id is None:
+            target_id = _target(connection, account_id, qianchuan_account_id)
+            account_target = connection.execute(
+                "SELECT qianchuan_id, qianchuan_principal_id FROM accounts WHERE id=?",
+                (account_id,),
+            ).fetchone()
+            advertiser_snapshot = str(account_target["qianchuan_id"] or "").strip()
+            principal_id = int(account_target["qianchuan_principal_id"] or 0)
+        else:
+            advertiser_snapshot = str(advertiser_id or "").strip()
+            principal_id = int(principal_account_id or 0)
+            if (qianchuan_account_id is None or principal_id < 1 or
+                    not re.fullmatch(r"\d{8,20}", advertiser_snapshot)):
+                raise ValueError("固定千川任务目标必须同时包含广告主档案、主体账号和有效广告主 ID")
+            account_state = connection.execute(
+                "SELECT status FROM accounts WHERE id=?", (account_id,)
+            ).fetchone()
+            principal_exists = connection.execute(
+                "SELECT 1 FROM qianchuan_principal_accounts WHERE id=?", (principal_id,)
+            ).fetchone()
+            profile = connection.execute(
+                "SELECT qc_id FROM qianchuan_accounts WHERE id=?", (qianchuan_account_id,)
+            ).fetchone()
+            duplicate_profiles = connection.execute(
+                "SELECT COUNT(*) FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=?",
+                (advertiser_snapshot,),
+            ).fetchone()[0]
+            if (not account_state or account_state["status"] != "active" or not principal_exists or
+                    not profile or str(profile["qc_id"] or "").strip() != advertiser_snapshot or
+                    int(duplicate_profiles) != 1):
+                raise ValueError("已固定的千川主体或广告主档案不存在或不唯一，未创建上传任务")
+            target_id = int(qianchuan_account_id)
         group_id = _group_for_account(connection, account_id)
         jobs: List[Dict[str, Any]] = []
         rejected: List[Dict[str, Any]] = []
@@ -700,10 +803,10 @@ def enqueue(
             timestamp = now_text()
             cursor = connection.execute(
                 "INSERT INTO qianchuan_upload_jobs "
-                "(asset_id, account_id, qianchuan_account_id, quota_group_id, product_id, "
+                "(asset_id, account_id, qianchuan_account_id, principal_account_id, advertiser_id, quota_group_id, product_id, "
                 "file_path, material_name, scheduled_date, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (asset_id, account_id, target_id, group_id, product_id,
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (asset_id, account_id, target_id, principal_id, advertiser_snapshot, group_id, product_id,
                  str(asset["file_path"]), str(asset["file_name"]), scheduled.isoformat(),
                  timestamp, timestamp),
             )
@@ -738,6 +841,8 @@ def _job_payload(row: sqlite3.Row) -> Dict[str, Any]:
         "id": int(row["id"]), "assetId": int(row["asset_id"]),
         "accountId": int(row["account_id"]),
         "qianchuanAccountId": int(row["qianchuan_account_id"]),
+        "principalAccountId": int(row["principal_account_id"] or 0),
+        "advertiserId": str(row["advertiser_id"] or ""),
         "quotaGroupId": int(row["quota_group_id"]),
         "productId": row["product_id"], "filePath": row["file_path"],
         "materialName": row["material_name"], "status": row["status"],
@@ -776,13 +881,20 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
             raise ValueError(f"该素材配额已顺延至 {row['scheduled_date']}")
         if row["next_retry_at"] and row["next_retry_at"] > now.isoformat(timespec="seconds"):
             raise ValueError(f"任务等待自动重试，预计 {row['next_retry_at']}")
+        try:
+            _validate_job_target_snapshot(connection, row)
+        except ValueError as error:
+            reason = str(error)
+            _block_missing_target_snapshot(connection, [row], reason)
+            connection.commit()
+            return {"ok": False, "blocked": True, "error": reason,
+                    "job": _job_payload(_job(connection, job_id))}
         running = int(connection.execute(
             "SELECT COUNT(*) FROM qianchuan_upload_jobs WHERE status = 'uploading'"
         ).fetchone()[0])
         concurrency = _limits(connection, int(row["account_id"]))["maxConcurrentUploads"]
         if running >= concurrency:
             raise ValueError(f"当前上传并发已达 {concurrency}，稍后重试领取")
-        _target(connection, int(row["account_id"]), int(row["qianchuan_account_id"]))
         asset = _validated_asset(connection, int(row["asset_id"]), int(row["account_id"]))
         if str(asset["file_path"]) != str(row["file_path"]):
             raise ValueError("任务素材路径与素材库不一致，停止上传")
@@ -838,7 +950,7 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
 
 
 def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
-                today: Optional[date] = None, now: Optional[datetime] = None) -> Dict[str, Any]:
+                today: Optional[date] = None, now: Optional[datetime] = None, *, track_handoff: bool = False) -> Dict[str, Any]:
     """同一账号、商品和千川账户的多条任务共用一次浏览器提交。"""
     if not 2 <= len(job_ids) <= 10 or len(set(job_ids)) != len(job_ids) or any(i <= 0 for i in job_ids):
         raise ValueError("批量上传须提供 2–10 个不重复的任务 ID")
@@ -860,8 +972,16 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
         account_id = int(first["account_id"])
         qc_id = int(first["qianchuan_account_id"])
         product_id = str(first["product_id"])
-        if any((int(row["account_id"]), int(row["qianchuan_account_id"]), str(row["product_id"]))
-               != (account_id, qc_id, product_id) for row in rows):
+        try:
+            snapshots = [_validate_job_target_snapshot(connection, row) for row in rows]
+        except ValueError as error:
+            reason = str(error)
+            _block_missing_target_snapshot(connection, rows, reason)
+            connection.commit()
+            return {"ok": False, "blocked": True, "error": reason,
+                    "jobs": [_job_payload(_job(connection, int(row["id"]))) for row in rows]}
+        if any((int(row["account_id"]), int(row["qianchuan_account_id"]), str(row["product_id"]), snapshots[index])
+               != (account_id, qc_id, product_id, snapshots[0]) for index, row in enumerate(rows)):
             raise ValueError("批量任务必须属于同一抖音账号、商品和千川账户")
         today_text = today.isoformat()
         if any(row["status"] != "queued" or
@@ -873,7 +993,24 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
         # 重排到今天，再按整批检查配额；不足时回滚，交给安全的单条路径
         # 逐条重排，避免一半任务被批量锁住。
         overdue_ids = [int(row["id"]) for row in rows if row["scheduled_date"] < today_text]
-        if overdue_ids:
+        if overdue_ids and track_handoff:
+            for row in rows:
+                if row["scheduled_date"] >= today_text:
+                    continue
+                scheduled = _reserve_date(connection, account_id, int(row["quota_group_id"]), product_id, today)
+                connection.execute(
+                    "UPDATE qianchuan_upload_jobs SET scheduled_date=?, updated_at=? WHERE id=?",
+                    (scheduled.isoformat(), now_text(), int(row["id"])),
+                )
+                if scheduled > today:
+                    _event(connection, int(row["id"]), "quota_reservation", "deferred", "跨日重排后当日额度不足",
+                           details={"scheduledDate": scheduled.isoformat()})
+            rows = [_job(connection, job_id) for job_id in job_ids]
+            rows = [row for row in rows if row["scheduled_date"] <= today_text]
+            if not rows:
+                connection.commit()
+                return {"ok": False, "deferred": True, "error": "跨日素材已按配额顺延"}
+        elif overdue_ids:
             placeholders = ",".join("?" for _ in overdue_ids)
             connection.execute(
                 f"UPDATE qianchuan_upload_jobs SET scheduled_date = ?, updated_at = ? "
@@ -901,9 +1038,10 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
         ).fetchone()[0])
         if running >= _limits(connection, account_id)["maxConcurrentUploads"]:
             raise ValueError("当前上传并发已满，稍后重试批量领取")
-        _target(connection, account_id, qc_id)
         paths: set[str] = set()
         names: set[str] = set()
+        ready_ids: List[int] = []
+        rejected: List[Dict[str, Any]] = []
         for row in rows:
             asset = _validated_asset(connection, int(row["asset_id"]), account_id)
             path = Path(str(row["file_path"]))
@@ -926,23 +1064,55 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
                 )
                 _event(connection, int(row["id"]), "local_quality", "rejected_quality", poor_reason,
                        details={"remoteWriteAttempted": False, "quotaHeld": False})
-                connection.commit()
-                return {"ok": False, "rejected": True, "error": poor_reason,
-                        "job": _job_payload(_job(connection, int(row["id"])))}
-        for row in rows:
-            job_id = int(row["id"])
+                rejected_job = _job_payload(_job(connection, int(row["id"])))
+                if not track_handoff:
+                    connection.commit()
+                    return {"ok": False, "rejected": True, "error": poor_reason, "job": rejected_job}
+                rejected.append(rejected_job)
+                continue
+            ready_ids.append(int(row["id"]))
+        for job_id in ready_ids:
             connection.execute(
                 "UPDATE qianchuan_upload_jobs SET status = 'uploading', next_retry_at = NULL, "
                 "started_at = ?, updated_at = ? WHERE id = ? AND status = 'queued'",
                 (now_text(), now_text(), job_id),
             )
-            _event(connection, job_id, "upload_claim", "started", details={"batchJobIds": job_ids})
+            if track_handoff:
+                connection.execute(
+                    "UPDATE qianchuan_upload_jobs SET verification_name=?, verification_checked_at='', "
+                    "submit_attempted=0 WHERE id=?",
+                    ("TG-" + uuid4().hex[:24], job_id),
+                )
+            _event(connection, job_id, "upload_claim", "started", details={"batchJobIds": ready_ids})
+        jobs = [_job_payload(_job(connection, job_id)) for job_id in ready_ids]
         connection.commit()
-        return {"ok": True, "jobs": [_job_payload(_job(connection, job_id)) for job_id in job_ids],
-                "quotaScope": "local_sqlite"}
+        if not jobs:
+            return {"ok": False, "rejected": True, "error": "本批到期素材未通过本地质量检查",
+                    "rejectedJobs": rejected}
+        return {"ok": True, "jobs": jobs, "rejectedJobs": rejected, "quotaScope": "local_sqlite"}
     except Exception:
         connection.rollback()
         raise
+
+
+def _mark_upload_handoff(
+    connection: sqlite3.Connection, job_id: int, verification_name: str,
+    account_id: int, qc_id: int, product_id: str, file_path: Path, advertiser_id: str,
+) -> None:
+    job = _job(connection, job_id)
+    if not verification_name or Path(job["file_path"]).resolve() != file_path.resolve():
+        raise ValueError("上传任务文件不匹配，未交接视频")
+    updated = connection.execute(
+        "UPDATE qianchuan_upload_jobs SET submit_attempted=1 "
+        "WHERE id=? AND status='uploading' AND verification_name=? AND account_id=? "
+        "AND qianchuan_account_id=? AND product_id=? AND file_path=? AND submit_attempted=0 "
+        "AND EXISTS (SELECT 1 FROM account_qianchuan aq JOIN qianchuan_accounts q ON q.id=aq.qianchuan_row_id "
+        "WHERE aq.account_row_id=? AND q.id=? AND q.qc_id=?)",
+        (job_id, verification_name, account_id, qc_id, product_id, job["file_path"], account_id, qc_id, advertiser_id),
+    )
+    if updated.rowcount != 1:
+        raise ValueError("上传任务、文件或素材核验标识已变化，未交接视频")
+    _event(connection, job_id, "file_handoff", "started", details={"verificationName": verification_name})
 
 
 def mark_upload_handoff(
@@ -951,20 +1121,19 @@ def mark_upload_handoff(
 ) -> None:
     """Durably record the write boundary immediately before handing the file to Chrome."""
     with connection:
-        job = _job(connection, job_id)
-        if not verification_name or Path(job["file_path"]).resolve() != file_path.resolve():
-            raise ValueError("上传任务文件不匹配，未交接视频")
-        updated = connection.execute(
-            "UPDATE qianchuan_upload_jobs SET submit_attempted=1 "
-            "WHERE id=? AND status='uploading' AND verification_name=? AND account_id=? "
-            "AND qianchuan_account_id=? AND product_id=? AND file_path=? AND submit_attempted=0 "
-            "AND EXISTS (SELECT 1 FROM account_qianchuan aq JOIN qianchuan_accounts q ON q.id=aq.qianchuan_row_id "
-            "WHERE aq.account_row_id=? AND q.id=? AND q.qc_id=?)",
-            (job_id, verification_name, account_id, qc_id, product_id, job["file_path"], account_id, qc_id, advertiser_id),
-        )
-        if updated.rowcount != 1:
-            raise ValueError("上传任务、文件或素材核验标识已变化，未交接视频")
-        _event(connection, job_id, "file_handoff", "started", details={"verificationName": verification_name})
+        _mark_upload_handoff(connection, job_id, verification_name, account_id, qc_id,
+                             product_id, file_path, advertiser_id)
+
+
+def mark_batch_upload_handoff(
+    connection: sqlite3.Connection, files: List[tuple[int, str, Path]],
+    account_id: int, qc_id: int, product_id: str, advertiser_id: str,
+) -> None:
+    """把文件选择前的整批检查点写在同一个事务里。"""
+    with connection:
+        for job_id, verification_name, file_path in files:
+            _mark_upload_handoff(connection, job_id, verification_name, account_id, qc_id,
+                                 product_id, file_path, advertiser_id)
 
 
 def signal_replacement_candidates(connection: sqlite3.Connection) -> Dict[str, Any]:
@@ -1226,7 +1395,7 @@ def retry_safe(
         if row["status"] != "failed" or int(row["submit_attempted"]):
             raise ValueError("仅明确未开始平台写入的失败任务可重排；待核查须先人工核实远端")
         account_id = int(row["account_id"])
-        _target(connection, account_id, int(row["qianchuan_account_id"]))
+        _validate_job_target_snapshot(connection, row)
         _validated_asset(connection, int(row["asset_id"]), account_id)
         scheduled = _reserve_date(connection, account_id, int(row["quota_group_id"]),
                                   str(row["product_id"]), today)
@@ -1262,7 +1431,7 @@ def resolve_review_absent(
         if row["status"] != "needs_review":
             raise ValueError("仅待核查任务可按人工确认未上传重新排队")
         account_id = int(row["account_id"])
-        _target(connection, account_id, int(row["qianchuan_account_id"]))
+        _validate_job_target_snapshot(connection, row)
         _validated_asset(connection, int(row["asset_id"]), account_id)
         # 原任务仍占用当日额度；本事务中先释放，再对新日期重新预占。
         connection.execute("UPDATE qianchuan_upload_jobs SET status = 'failed' WHERE id = ?", (job_id,))
@@ -1383,11 +1552,14 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--account-id", type=int, required=True)
     add.add_argument("--asset-ids", required=True, help="逗号分隔的素材 ID")
     add.add_argument("--qianchuan-account-id", type=int)
+    add.add_argument("--principal-account-id", type=int)
+    add.add_argument("--advertiser-id")
     lock = commands.add_parser("claim", help="原子锁定单条到期任务；禁止重复上传")
     lock.add_argument("--id", type=int, required=True)
     lock.add_argument("--track-handoff", action="store_true")
     batch_lock = commands.add_parser("claim-batch", help="原子锁定同账号同商品 2–10 条到期任务")
     batch_lock.add_argument("--ids", required=True, help="逗号分隔的任务 ID")
+    batch_lock.add_argument("--track-handoff", action="store_true")
     one = commands.add_parser("job", help="只读查询单条任务，供浏览器前置检查")
     one.add_argument("--id", type=int, required=True)
     done = commands.add_parser("complete", help="远端 ID 回读后标记成功")
@@ -1463,11 +1635,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 result = signal_replacement_candidates(connection)
             elif args.command == "enqueue":
                 ids = [int(value.strip()) for value in args.asset_ids.split(",") if value.strip()]
-                result = enqueue(connection, args.account_id, ids, args.qianchuan_account_id)
+                result = enqueue(connection, args.account_id, ids, args.qianchuan_account_id,
+                                 principal_account_id=args.principal_account_id, advertiser_id=args.advertiser_id)
             elif args.command == "claim":
                 result = claim(connection, args.id, track_handoff=args.track_handoff)
             elif args.command == "claim-batch":
-                result = claim_batch(connection, [int(part.strip()) for part in args.ids.split(",")])
+                result = claim_batch(connection, [int(part.strip()) for part in args.ids.split(",")],
+                                     track_handoff=args.track_handoff)
             elif args.command == "job":
                 result = {"ok": True, "job": _job_payload(_job(connection, args.id))}
             elif args.command == "complete":

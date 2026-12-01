@@ -64,13 +64,14 @@ except ImportError:
 # ============================================================ 常量
 
 # 表结构版本号。以后改表结构时 +1，便于写迁移逻辑。
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # 增量迁移（Step 11）：已有库补列，不破坏历史数据。
 # SQLite 的 CREATE TABLE IF NOT EXISTS 不会给已有表加列，必须显式 ALTER。
 ACCOUNT_MIGRATE_COLUMNS: Dict[str, str] = {
     "douyin_id": "TEXT",
     "qianchuan_id": "TEXT",
+    "qianchuan_principal_id": "INTEGER",
     "category": "TEXT",
     "phone": "TEXT",
     "status": "TEXT NOT NULL DEFAULT 'active'",
@@ -91,6 +92,7 @@ def _ensure_column(connection: sqlite3.Connection, table: str, column: str, ddl:
 
 def migrate_schema(connection: sqlite3.Connection) -> None:
     """幂等迁移：为已有库补上缺失列。新建库无需改动（CREATE 已含新列）。"""
+    previous_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
     for column, ddl in ACCOUNT_MIGRATE_COLUMNS.items():
         _ensure_column(connection, "accounts", column, ddl)
     for column, ddl in VIDEO_MIGRATE_COLUMNS.items():
@@ -102,6 +104,64 @@ def migrate_schema(connection: sqlite3.Connection) -> None:
         "tasks",
         "video_row_id",
         "INTEGER REFERENCES videos(id) ON DELETE CASCADE",
+    )
+    if previous_version < 3:
+        _migrate_qianchuan_account_bindings(connection)
+
+
+def _migrate_qianchuan_account_bindings(connection: sqlite3.Connection) -> None:
+    """保留旧多绑记录；仅把唯一可确认的广告主 ID 转为百应账号字段。"""
+    connection.execute(
+        """INSERT INTO account_qianchuan_legacy
+           (source_id, account_row_id, qianchuan_row_id, created_at, archived_at)
+           SELECT aq.id, aq.account_row_id, aq.qianchuan_row_id, aq.created_at, ?
+           FROM account_qianchuan aq
+           WHERE NOT EXISTS (SELECT 1 FROM account_qianchuan_legacy l WHERE l.source_id=aq.id)""",
+        (datetime.now().isoformat(timespec="seconds"),),
+    )
+    safe_bindings: list[tuple[int, int, str]] = []
+    accounts = connection.execute("SELECT id, name, qianchuan_id FROM accounts ORDER BY id").fetchall()
+    for account in accounts:
+        legacy_rows = connection.execute(
+            """SELECT q.qc_id FROM account_qianchuan aq
+               JOIN qianchuan_accounts q ON q.id=aq.qianchuan_row_id
+               WHERE aq.account_row_id=? ORDER BY aq.id""",
+            (account["id"],),
+        ).fetchall()
+        # 任意多绑都交给用户复核，即便多个档案碰巧填了相同广告主 ID。
+        if len(legacy_rows) > 1:
+            continue
+        linked_id = str(legacy_rows[0]["qc_id"] or "").strip() if legacy_rows else ""
+        advertiser_id = str(account["qianchuan_id"] or "").strip()
+        if advertiser_id and linked_id and advertiser_id != linked_id:
+            continue
+        if not advertiser_id:
+            advertiser_id = linked_id
+        if not advertiser_id or not advertiser_id.isdigit() or not 8 <= len(advertiser_id) <= 20:
+            continue
+        profiles = connection.execute(
+            "SELECT id FROM qianchuan_accounts WHERE trim(coalesce(qc_id,''))=? ORDER BY id",
+            (advertiser_id,),
+        ).fetchall()
+        if len(profiles) > 1:
+            continue
+        if not profiles:
+            cursor = connection.execute(
+                "INSERT INTO qianchuan_accounts(qc_name,qc_id,created_at) VALUES(?,?,?)",
+                (str(account["name"]), advertiser_id, datetime.now().isoformat(timespec="seconds")),
+            )
+            profile_id = int(cursor.lastrowid)
+        else:
+            profile_id = int(profiles[0]["id"])
+        if not str(account["qianchuan_id"] or "").strip():
+            connection.execute("UPDATE accounts SET qianchuan_id=? WHERE id=?", (advertiser_id, account["id"]))
+        safe_bindings.append((int(account["id"]), profile_id, datetime.now().isoformat(timespec="seconds")))
+
+    # 活动关系只留下单一、可唯一确定的广告主；主体登录账号必须由用户手工绑定。
+    connection.execute("DELETE FROM account_qianchuan")
+    connection.executemany(
+        "INSERT INTO account_qianchuan(account_row_id,qianchuan_row_id,created_at) VALUES(?,?,?)",
+        safe_bindings,
     )
 
 # 视频状态取值（约定，不是数据库强制约束，避免改状态时还要改表）
@@ -116,6 +176,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     platform       TEXT    NOT NULL DEFAULT 'douyin',
     douyin_id      TEXT,                          -- 抖音号
     qianchuan_id   TEXT,                          -- 千川ID（快捷绑定，完整关联见 account_qianchuan）
+    qianchuan_principal_id INTEGER,                -- 主体千川登录账号（网页登录 profile）
     category       TEXT,                          -- 运营分类
     phone          TEXT,                          -- 绑定手机号
     status         TEXT    NOT NULL DEFAULT 'active', -- 账号状态：active=启用 / disabled=停用
@@ -213,6 +274,26 @@ CREATE TABLE IF NOT EXISTS account_qianchuan (
     created_at       TEXT    NOT NULL,
     UNIQUE (account_row_id, qianchuan_row_id)
 );
+
+-- 主体千川登录身份；一个主体可被多个百应账号复用，每个主体各有独立 Chrome profile。
+CREATE TABLE IF NOT EXISTS qianchuan_principal_accounts (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    name        TEXT NOT NULL,
+    subject     TEXT,
+    remark      TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+-- 旧广告主关系备份，保留原多绑记录以供核对，不参与新任务目标解析。
+CREATE TABLE IF NOT EXISTS account_qianchuan_legacy (
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id        INTEGER,
+    account_row_id   INTEGER NOT NULL,
+    qianchuan_row_id INTEGER NOT NULL,
+    created_at       TEXT NOT NULL,
+    archived_at      TEXT NOT NULL
+);
 """
 
 # 索引统一放这里，与表定义分离。原因：SQLite 的 CREATE TABLE IF NOT EXISTS 不会
@@ -230,6 +311,8 @@ CREATE INDEX IF NOT EXISTS idx_group_members_account ON account_group_members(ac
 CREATE INDEX IF NOT EXISTS idx_group_members_group  ON account_group_members(group_row_id);
 CREATE INDEX IF NOT EXISTS idx_account_qc_account   ON account_qianchuan(account_row_id);
 CREATE INDEX IF NOT EXISTS idx_account_qc_qc        ON account_qianchuan(qianchuan_row_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_account_qc_single_account ON account_qianchuan(account_row_id);
+CREATE INDEX IF NOT EXISTS idx_qianchuan_principal_name ON qianchuan_principal_accounts(name);
 """
 
 
