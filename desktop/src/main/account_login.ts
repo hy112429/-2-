@@ -565,6 +565,30 @@ export function registerAccountLoginIpc(): void {
     }
   })
 
+  ipcMain.handle('qianchuan:openPrincipalLogin', async (_e, principalId: number) => {
+    if (!Number.isSafeInteger(principalId) || principalId < 1) {
+      return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '请选择有效的主体千川账号' }
+    }
+    let reservedPrincipalId = 0
+    try {
+      const listed = await runEngineCommand('account_manager.py', ['qianchuan-principal-list'])
+      const principals = (listed.result as { principals?: Array<{ id: number }> } | undefined)?.principals
+      if (!listed.ok || !principals) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: listed.error ?? '读取主体千川账号失败' }
+      }
+      if (!principals.some((row) => row.id === principalId)) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: `主体千川账号不存在：${principalId}` }
+      }
+      if (!reserveQianchuanAccount(principalId)) {
+        return { ok: false, external: true, url: QIANCHUAN_LOGIN_URL, error: '该主体千川浏览器正在执行任务，请稍后再打开' }
+      }
+      reservedPrincipalId = principalId
+      return await openExternalLogin(QIANCHUAN_LOGIN_URL, qianchuanPrincipalProfileKey(principalId))
+    } finally {
+      if (reservedPrincipalId) releaseQianchuanAccount(reservedPrincipalId)
+    }
+  })
+
   ipcMain.handle('account:closeBrowser', () => closeBrowser())
 
   // 拉取信息：返回 { nickname, followerCount, awemeCount } 或 null

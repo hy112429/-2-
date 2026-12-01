@@ -6467,8 +6467,8 @@ def wait_for_baiying_login_interface(page: Page, timeout_ms: int = 15_000) -> bo
 
 def _check_baiying_login(page: Page) -> Dict[str, str]:
     try:
-        response = _navigate_to_baiying_selection_library(
-            page, wait_until="commit", timeout_ms=45_000
+        _navigate_to_baiying_selection_library(
+            page, wait_until="commit", timeout_ms=45_000, keep_current_page=True
         )
     except Exception as error:
         state = _login_page_state(page, "baiying")
@@ -6478,14 +6478,6 @@ def _check_baiying_login(page: Page) -> Dict[str, str]:
             "state": "unknown",
             "message": f"百应工作台未能通过官方导航进入选品广场，登录状态无法确认（{type(error).__name__}: {_safe_diagnostic_text(error, 180)}）。",
         }
-    status = getattr(response, "status", None) if response is not None else None
-    if callable(status):
-        status = status()
-    if isinstance(status, int) and status in {401, 403}:
-        state = _login_page_state(page, "baiying")
-        if state["state"] in {"login_required", "verification_required"}:
-            return state
-        return {"state": "unknown", "message": f"百应工作台返回 HTTP {status}，无法确认登录或选品权限。"}
     state = _login_page_state(page, "baiying")
     if state["state"] in {"login_required", "verification_required"}:
         return state
@@ -6612,16 +6604,38 @@ def check_account_login_states(
     }
 
 
+def _is_baiying_selection_square(url: str) -> bool:
+    expected = urlparse(BAIYING_SELECTION_LIBRARY_URL)
+    try:
+        current = urlparse(url)
+        return (
+            current.scheme == expected.scheme and current.hostname == expected.hostname
+            and current.username is None and current.password is None and current.port in {None, 443}
+            and current.path.rstrip("/") == expected.path
+        )
+    except ValueError:
+        return False
+
+
+def _baiying_navigation_location(page: Page) -> str:
+    try:
+        current = urlparse(page.url)
+        if current.hostname:
+            return f"{current.hostname}{current.path[:100]}"
+        if page.is_closed():
+            return "标签已关闭"
+        return "空白页" if current.scheme in {"", "about"} else "其他页面"
+    except ValueError:
+        return "地址无法解析"
+
+
 def _require_baiying_collector_landing(page: Page, response: Any = None) -> None:
     current = urlparse(page.url)
-    expected = urlparse(BAIYING_SELECTION_LIBRARY_URL)
     if response is not None and response.status == 401:
         raise BaiyingCollectorPageBlocked("百应页面需要登录（HTTP 401），请在采集账号浏览器登录。")
     if response is not None and response.status == 403:
         raise BaiyingCollectorPageBlocked("百应页面拒绝访问（HTTP 403），请确认采集账号的选品权限。")
-    if current.scheme == expected.scheme and current.hostname == expected.hostname and (
-        current.path.rstrip("/") == expected.path
-    ):
+    if _is_baiying_selection_square(page.url):
         return
     if current.hostname == "www.douyinec.com" and current.path in {"", "/"}:
         raise BaiyingCollectorPageBlocked("百应选品广场跳到了抖音电商首页，请确认采集账号能打开百应选品广场。")
@@ -6645,7 +6659,8 @@ def _navigate_to_baiying_selection_library(
     *,
     wait_until: str = "domcontentloaded",
     timeout_ms: int = 45_000,
-) -> Any:
+    keep_current_page: bool = False,
+) -> Page:
     """从百应工作台沿平台导航进入选品广场，保留平台生成的页面参数。"""
     response = page.goto(BAIYING_WORKBENCH_URL, wait_until=wait_until, timeout=timeout_ms)
     status = getattr(response, "status", None) if response is not None else None
@@ -6654,6 +6669,8 @@ def _navigate_to_baiying_selection_library(
     if status in {401, 403}:
         _require_baiying_collector_access(page)
         raise BaiyingCollectorPageBlocked(f"百应工作台返回 HTTP {status}，当前登录或访问权限不可用。")
+    if _is_baiying_selection_square(page.url):
+        return page
 
     def visible_exact_text(text: str) -> list[Any]:
         locator = page.get_by_text(text, exact=True)
@@ -6679,7 +6696,9 @@ def _navigate_to_baiying_selection_library(
     # 用实际可见的“选品”入口进入业务页，再以选品控件确认权限，不用首页文字数判登录。
     if not wait_for_visible("选品", wait_ms=min(15_000, timeout_ms)):
         _require_baiying_collector_access(page)
-        raise BaiyingCollectorPageBlocked("百应工作台未显示「选品」导航，未继续进入选品广场。")
+        raise BaiyingCollectorPageBlocked(
+            f"百应工作台未显示「选品」导航。当前页面：{_baiying_navigation_location(page)}。"
+        )
 
     def click_unique_navigation_item(text: str) -> None:
         for role in ("link", "button", "menuitem", "tab"):
@@ -6700,25 +6719,34 @@ def _navigate_to_baiying_selection_library(
         matches = visible_exact_text(text)
         if len(matches) != 1:
             raise BaiyingCollectorPageBlocked(
-                f"百应工作台导航项「{text}」可见数量为 {len(matches)}，无法安全进入选品广场。"
+                f"百应工作台导航项「{text}」可见数量为 {len(matches)}。当前页面：{_baiying_navigation_location(page)}。"
             )
         matches[0].click(timeout=10_000, no_wait_after=True)
 
-    click_unique_navigation_item("选品")
+    try:
+        click_unique_navigation_item("选品")
+    except PlaywrightError as error:
+        _require_baiying_collector_access(page)
+        raise BaiyingCollectorPageBlocked(
+            f"点击百应「选品」导航失败（{type(error).__name__}）。当前页面：{_baiying_navigation_location(page)}。"
+        ) from error
 
+    if _is_baiying_selection_square(page.url):
+        return page
     square_items = wait_for_visible("选品广场")
     if not square_items:
         center_items = wait_for_visible("选品中心", wait_ms=2_000)
         if len(center_items) == 1:
             center_items[0].click(timeout=10_000, no_wait_after=True)
             square_items = wait_for_visible("选品广场")
-    expected = urlparse(BAIYING_SELECTION_LIBRARY_URL)
-    def is_selection_square(value: str) -> bool:
-        current = urlparse(value)
-        return current.hostname == expected.hostname and current.path.rstrip("/") == expected.path
+    if _is_baiying_selection_square(page.url):
+        return page
 
     if not square_items:
-        raise BaiyingCollectorPageBlocked("百应选品导航未显示「选品广场」，未执行直达跳转。")
+        _require_baiying_collector_access(page)
+        raise BaiyingCollectorPageBlocked(
+            f"百应选品导航未显示「选品广场」。当前页面：{_baiying_navigation_location(page)}。"
+        )
     navigation_items = []
     for role in ("link", "button", "menuitem", "tab"):
         locator = page.get_by_role(role, name="选品广场", exact=True)
@@ -6731,14 +6759,81 @@ def _navigate_to_baiying_selection_library(
                 continue
         if navigation_items:
             break
+    attempts: list[str] = []
     for item in navigation_items or square_items:
+        popups: list[Page] = []
+
+        def on_popup(popup: Page) -> None:
+            popups.append(popup)
+
+        selected_page: Optional[Page] = None
+        click_failure = ""
+        page.on("popup", on_popup)
         try:
-            item.click(timeout=10_000, no_wait_after=True)
-            page.wait_for_url(is_selection_square, timeout=min(15_000, timeout_ms))
-            return response
-        except Exception:
-            continue
-    raise BaiyingCollectorPageBlocked("通过百应导航点击「选品广场」后未进入对应页面，未回退到直达 URL。")
+            try:
+                item.click(timeout=10_000, no_wait_after=True)
+            except PlaywrightError as error:
+                click_failure = _safe_diagnostic_text(str(error).partition("\n")[0] or type(error).__name__, 100)
+            deadline = time.monotonic() + min(15_000, timeout_ms) / 1000
+            while True:
+                live_pages = [candidate for candidate in (page, *popups) if not candidate.is_closed()]
+                landed = next((candidate for candidate in live_pages if _is_baiying_selection_square(candidate.url)), None)
+                if landed is not None:
+                    if keep_current_page and landed is not page:
+                        # 登录预检和搜索恢复的监听仍在原页，只使用这次官方跳转生成的地址。
+                        generated_url = landed.url
+                        if not _is_baiying_selection_square(generated_url):
+                            continue
+                        landing_response = page.goto(generated_url, wait_until="commit", timeout=timeout_ms)
+                        _require_baiying_collector_landing(page, landing_response)
+                        landed = page
+                    selected_page = landed
+                    return selected_page
+                remaining_ms = int((deadline - time.monotonic()) * 1000)
+                if remaining_ms <= 0 or not live_pages or (click_failure and not popups):
+                    break
+                try:
+                    live_pages[0].wait_for_timeout(min(200, remaining_ms))
+                except PlaywrightError:
+                    if not live_pages[0].is_closed():
+                        raise
+            for candidate in (page, *popups):
+                if not candidate.is_closed():
+                    _require_baiying_collector_access(candidate)
+        except PlaywrightError as error:
+            click_failure = _safe_diagnostic_text(str(error).partition("\n")[0] or type(error).__name__, 100)
+        finally:
+            try:
+                page.remove_listener("popup", on_popup)
+            except PlaywrightError:
+                pass
+            if selected_page is None:
+                locations = "、".join(dict.fromkeys(_baiying_navigation_location(candidate) for candidate in popups))
+                step = f"点击或等待跳转失败（{click_failure}）" if click_failure else "点击后未确认目标页面"
+                attempts.append(f"{step}；原标签：{_baiying_navigation_location(page)}；新标签：{locations or '无'}")
+            for popup in popups:
+                try:
+                    if popup is not selected_page and not popup.is_closed() and _is_baiying_selection_square(popup.url):
+                        popup.close()
+                except PlaywrightError:
+                    pass
+        if page.is_closed():
+            break
+    raise BaiyingCollectorPageBlocked(f"百应「选品广场」导航失败。{'；'.join(attempts[-2:])}。")
+
+
+def _adopt_baiying_selection_popup(original: Page, landed: Page, attached: Optional[set[int]]) -> None:
+    if landed is original:
+        return
+    setattr(landed, "_touguang_managed_selection_page", True)
+    setattr(landed, "_touguang_background_selection_page", True)
+    if attached is not None:
+        attach_page(landed, attached)
+    try:
+        if not original.is_closed():
+            original.close()
+    except PlaywrightError:
+        pass
 
 
 def find_selection_page(
@@ -6785,15 +6880,18 @@ def find_selection_page(
         except Exception:
             continue
     candidates = background_candidates
-    for index, page in enumerate(candidates, start=1):
+    for index, original in enumerate(candidates, start=1):
+        page = original
         try:
             current_query = parse_qs(urlparse(page.url).query)
             if not (current_query.get("btm_show_id") and current_query.get("universal_page_params_id")):
-                response = _navigate_to_baiying_selection_library(
+                page = _navigate_to_baiying_selection_library(
                     page, wait_until="domcontentloaded", timeout_ms=45_000
                 )
+                candidates[index - 1] = page
+                _adopt_baiying_selection_popup(original, page, attached)
                 if collector_preflight:
-                    _require_baiying_collector_landing(page, response)
+                    _require_baiying_collector_landing(page)
             # 百应页面异步加载较慢时继续等当前标签，不要重新导航打断页面初始化。
             if wait_for_selection_page_ready(
                 page,
@@ -6803,6 +6901,8 @@ def find_selection_page(
                 progress_context=f"检查已打开的托管页面 {index}/{len(candidates)}",
                 collector_preflight=collector_preflight,
             ):
+                if page is not original:
+                    page.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
                 for duplicate in candidates:
                     if duplicate is page:
                         continue
@@ -6879,13 +6979,15 @@ def find_selection_page(
             "打开百应选品广场",
             message="正在打开客户端托管的百应选品页；不会接管手动页面",
         )
-        response = _navigate_to_baiying_selection_library(
+        original = target
+        target = _navigate_to_baiying_selection_library(
             target,
             wait_until="commit" if collector_preflight else "domcontentloaded",
             timeout_ms=45_000,
         )
+        _adopt_baiying_selection_popup(original, target, attached)
         if collector_preflight:
-            _require_baiying_collector_landing(target, response)
+            _require_baiying_collector_landing(target)
         else:
             target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
         if not wait_for_selection_page_ready(
@@ -6895,6 +6997,10 @@ def find_selection_page(
             progress_context="等待商品类目及带货/商品信息筛选项",
             collector_preflight=collector_preflight,
         ):
+            if collector_preflight:
+                raise BaiyingCollectorPageBlocked(
+                    f"已进入百应选品广场，但筛选控件等待超时。当前页面：{_baiying_navigation_location(target)}。"
+                )
             return None
         # 页面可能经历重定向或脚本重载，确认就绪后重新打自动化标记。
         target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
@@ -9187,7 +9293,7 @@ def _search_keyword_input(
         _raise_if_search_recovery_hit_rate_limit(page, collector, collector_mark)
         try:
             _navigate_to_baiying_selection_library(
-                page, wait_until="domcontentloaded", timeout_ms=30_000
+                page, wait_until="domcontentloaded", timeout_ms=30_000, keep_current_page=True
             )
             try:
                 page.evaluate("""() => {

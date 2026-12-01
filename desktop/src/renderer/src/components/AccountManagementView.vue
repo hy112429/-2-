@@ -115,6 +115,7 @@ const expandedAccountId = ref<number | null>(null)
 const compactLayout = ref(window.innerWidth <= 2400)
 function updateCompactLayout(): void { compactLayout.value = window.innerWidth <= 2400 }
 const busy = ref(false)
+const statusSavingAccountId = ref<number | null>(null)
 const notice = ref('')
 const errorMsg = ref('')
 
@@ -491,11 +492,22 @@ async function deleteAccount(row: AccountRow): Promise<void> {
 }
 
 async function toggleStatus(row: AccountRow): Promise<void> {
+  if (busy.value) return
   const next = row.status === 'active' ? 'disabled' : 'active'
-  await withBusy(async () => {
-    await runCli(['--db', DB_PATH, 'account-set-status', '--id', String(row.id), '--status', next])
-    await loadAccounts()
-  })
+  statusSavingAccountId.value = row.id
+  try {
+    await withBusy(async () => {
+      const result = await runCli(['--db', DB_PATH, 'account-set-status', '--id', String(row.id), '--status', next])
+      const saved = result.account as Pick<AccountRow, 'id' | 'status'> | undefined
+      if (result.ok !== true || saved?.id !== row.id || saved.status !== next) {
+        throw new Error(String(result.error ?? '未收到账号状态保存结果，请刷新列表核对。'))
+      }
+      const current = accounts.value.find((account) => account.id === row.id)
+      if (current) current.status = next
+    })
+  } finally {
+    statusSavingAccountId.value = null
+  }
 }
 
 // ---------------------------------------------------------------- 批量控制（FR-G6-01）
@@ -805,6 +817,14 @@ async function openAccountQcLogin(row: AccountRow): Promise<void> {
   })
 }
 
+async function openPrincipalLogin(row: PrincipalRow): Promise<void> {
+  await withBusy(async () => {
+    const result = await window.api.qianchuan.openPrincipalLogin(row.id)
+    if (!result.ok) throw new Error(result.error ?? '打开主体千川登录页失败')
+    setNotice(`已打开「${row.name}」的专属千川登录资料。首次使用请在窗口完成登录；登录后该资料可继续复用。`)
+  })
+}
+
 async function checkQcLogin(row: QcRow): Promise<void> {
   await withBusy(async () => {
     const state = await window.api.qianchuan.checkLogin(row.id)
@@ -967,6 +987,18 @@ function qianchuanBindingLabel(row: AccountRow): string {
   return labels[row.qianchuan_binding_state] ?? '绑定待核对'
 }
 
+function qianchuanBindingShortLabel(row: AccountRow): string {
+  const labels: Record<string, string> = {
+    ready: '已绑',
+    principal_required: '缺主体',
+    advertiser_missing: '缺 ID',
+    advertiser_ambiguous: '档案重',
+    advertiser_unresolved: '未匹配',
+    legacy_ambiguous: '旧冲突'
+  }
+  return labels[row.qianchuan_binding_state] ?? '待核对'
+}
+
 // 旧库的 login_state 默认是 offline，新增档案并不会检查专属 Chrome。
 // 只有带最近校验时间的记录才能显示上次结果，不能把默认值当作当前离线。
 function qcLoginLabel(row: QcRow): string {
@@ -1074,16 +1106,27 @@ function toggleSelectBind(id: number): void {
       <div ref="accountListViewport" class="account-list-viewport" role="region" aria-label="账号列表，可滚动查看更多" tabindex="0" @scroll="onScroll">
         <div class="table-wrap account-table-wrap">
           <table class="grid account-grid">
+            <colgroup>
+              <col class="account-col-select" />
+              <col class="account-col-identity" />
+              <col class="account-col-qianchuan" />
+              <col class="account-col-status" />
+              <col class="account-col-material" />
+              <col class="account-col-pending" />
+              <col class="account-col-douyin" />
+              <col class="account-col-plan" />
+              <col class="account-col-actions" />
+            </colgroup>
             <thead>
               <tr>
                 <th scope="col"><input type="checkbox" aria-label="选择当前页账号" :checked="visibleAccountsSelected" :disabled="busy" @change="toggleVisibleAccountSelection" /></th>
-                <th scope="col">账号与分组</th>
-                <th scope="col">千川 ID</th>
-                <th scope="col">账号状态</th>
+                <th scope="col">百应账号与分组</th>
+                <th scope="col" title="千川广告主 ID 与登录主体">广告主 / 主体</th>
+                <th scope="col" title="账号状态">状态</th>
                 <th scope="col" class="account-count">素材</th>
-                <th scope="col" class="account-count">待发布</th>
-                <th scope="col" class="account-count" title="按本机已确认的抖音发布回执统计，审核中不计入">今日抖音发布</th>
-                <th scope="col" class="account-count account-plan-count" title="按今天首次收到的有效千川计划 ID 去重统计。本指标记录计划创建回执。">今日千川计划成功</th>
+                <th scope="col" class="account-count" title="待发布任务">待发</th>
+                <th scope="col" class="account-count" title="今日已确认抖音发布，审核中不计入">今日抖音</th>
+                <th scope="col" class="account-count account-plan-count" title="今日首次收到有效千川计划 ID 的计划数">今日千川</th>
                 <th scope="col">操作</th>
               </tr>
             </thead>
@@ -1099,11 +1142,29 @@ function toggleSelectBind(id: number): void {
                     <div class="cell-sub account-text" :title="[row.nickname, row.douyin_id].filter(Boolean).join(' · ')">{{ [row.nickname, row.douyin_id].filter(Boolean).join(' · ') || '未填写抖音号' }}</div>
                   </td>
                   <td class="account-qc-cell">
-                    <div class="account-text">广告主 ID：{{ row.qianchuan_id || '未填写' }}</div>
-                    <small class="cell-sub account-text">主体：{{ row.qianchuan_principal_name || '未绑定' }}</small>
-                    <small class="cell-sub" :class="row.qianchuan_binding_state === 'ready' ? 'account-positive' : 'account-unbound'">{{ qianchuanBindingLabel(row) }}</small>
+                    <div class="account-qc-meta">
+                      <span class="account-text account-qc-id" :title="`广告主 ID：${row.qianchuan_id || '未填写'}`">{{ row.qianchuan_id || '未填写' }}</span>
+                      <span class="tag account-binding-state" :class="row.qianchuan_binding_state === 'ready' ? 'ok' : 'muted'" :title="qianchuanBindingLabel(row)">{{ qianchuanBindingShortLabel(row) }}</span>
+                    </div>
+                    <small class="cell-sub account-text account-qc-principal" :title="`主体：${row.qianchuan_principal_name || '未绑定'}`">主体 {{ row.qianchuan_principal_name || '未绑定' }}</small>
                   </td>
-                  <td><span class="tag" :class="row.status === 'active' ? 'ok' : 'muted'">{{ statusText(row) }}</span></td>
+                  <td>
+                    <button
+                      type="button"
+                      class="account-status-switch"
+                      role="switch"
+                      :aria-label="`账号 ${row.name} 启用状态`"
+                      :aria-checked="row.status === 'active'"
+                      :aria-busy="statusSavingAccountId === row.id ? 'true' : undefined"
+                      :disabled="busy"
+                      :title="statusSavingAccountId === row.id ? '正在保存' : (row.status === 'active' ? '点击停用账号' : '点击启用账号')"
+                      @click="toggleStatus(row)"
+                    >
+                      <span class="account-status-track" aria-hidden="true"></span>
+                      <span class="account-status-label" aria-hidden="true">{{ statusText(row) }}</span>
+                      <span v-if="statusSavingAccountId === row.id" class="account-status-saving" aria-hidden="true">保存中</span>
+                    </button>
+                  </td>
                   <td class="account-count">{{ row.material_count }}</td>
                   <td class="account-count">{{ row.pending_publish }}</td>
                   <td class="account-count" :class="{ 'account-positive': (row.today_douyin_published ?? 0) > 0 }">{{ metricLabel(row.today_douyin_published) }}</td>
@@ -1209,7 +1270,7 @@ function toggleSelectBind(id: number): void {
       <div class="batch-bar">
         <button type="button" class="btn mini primary" @click="openPrincipalForm()">新增主体千川账号</button>
       </div>
-      <p class="qc-login-guide">每个主体都有独立的 Chrome 登录资料，可供多个百应账号共用。登录并核对广告主时，请从已绑定主体的百应账号点击“按绑定打开千川并核对广告主”。</p>
+      <p class="qc-login-guide">每个主体都有独立的 Chrome 登录资料，可供多个百应账号共用。首次登录或单独检查登录态时，可直接从主体行打开；广告主核对仍从已绑定的百应账号进入。</p>
       <div v-if="!compactLayout" class="table-wrap qc-table-wrap">
         <table class="grid">
           <thead><tr><th>主体账号</th><th>主体说明</th><th>已绑定百应账号</th><th>备注</th><th>操作</th></tr></thead>
@@ -1225,6 +1286,7 @@ function toggleSelectBind(id: number): void {
               </td>
               <td>{{ row.remark || '—' }}</td>
               <td class="ops">
+                <button type="button" class="btn mini primary" :disabled="busy" title="首次使用时在该主体专属浏览器登录；登录后仍可用此按钮重新打开" @click="openPrincipalLogin(row)">首次登录 / 打开</button>
                 <button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button>
                 <button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button>
               </td>
@@ -1238,7 +1300,7 @@ function toggleSelectBind(id: number): void {
           <div class="compact-head"><strong>{{ row.name }}</strong><span class="muted">ID {{ row.id }}</span></div>
           <div class="compact-summary"><span>{{ row.subject || '未填写主体说明' }}</span><span>绑定 {{ row.bind_count }} 个百应账号</span></div>
           <div class="compact-fields"><span v-for="account in principalAccounts(row)" :key="account.id">{{ account.name }} · 广告主 {{ account.qianchuan_id || '未填写' }}</span></div>
-          <div class="compact-actions"><button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button><button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button></div>
+          <div class="compact-actions"><button type="button" class="btn mini primary" :disabled="busy" title="首次使用时在该主体专属浏览器登录；登录后仍可用此按钮重新打开" @click="openPrincipalLogin(row)">首次登录 / 打开</button><button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button><button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button></div>
         </article>
         <p v-if="!principals.length" class="empty">暂无主体千川账号。</p>
       </div>
@@ -1637,22 +1699,77 @@ function toggleSelectBind(id: number): void {
 }
 
 .account-table-wrap {
-  min-width: 850px;
+  width: 100%;
+  min-width: 940px;
   overflow: visible;
 }
 
-.account-grid th, .account-grid td { padding: 7px 9px; }
-.account-identity-cell { width: 24%; max-width: 270px; }
+.account-grid { table-layout: fixed; }
+.account-grid th, .account-grid td { padding: 4px 6px; line-height: 1.2; }
+.account-col-select { width: 3%; }
+.account-col-identity { width: 17%; }
+.account-col-qianchuan { width: 19%; }
+.account-col-status { width: 7%; }
+.account-col-material { width: 5%; }
+.account-col-pending { width: 6%; }
+.account-col-douyin { width: 9%; }
+.account-col-plan { width: 10%; }
+.account-col-actions { width: 24%; }
+.account-identity-cell { max-width: 270px; }
 .account-identity-name { display: flex; align-items: center; gap: 6px; }
 .account-identity-name .tag { font-size: 11px; max-width: 90px; margin-right: 0; }
 .account-text { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.account-qc-cell { font-variant-numeric: tabular-nums; }
+.account-qc-cell { min-width: 0; font-variant-numeric: tabular-nums; }
+.account-qc-meta { display: flex; min-width: 0; align-items: center; gap: 4px; }
+.account-qc-id { flex: 1 1 auto; white-space: nowrap; font-size: 12px; }
+.account-binding-state { flex: 0 0 auto; margin: 0; padding: 1px 5px; font-size: 10px; }
+.account-qc-principal { white-space: nowrap; font-size: 11px; line-height: 1.15; }
 .account-unbound { display: block; }
+.account-status-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 22px;
+  padding: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.account-status-switch[aria-checked='true'] { color: var(--brand); }
+.account-status-track {
+  position: relative;
+  width: 22px;
+  height: 13px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  transition: background-color .16s ease;
+}
+.account-status-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--bg-panel);
+  transition: transform .16s ease;
+}
+.account-status-switch[aria-checked='true'] .account-status-track { background: var(--brand); }
+.account-status-switch[aria-checked='true'] .account-status-track::after { transform: translateX(9px); }
+.account-status-switch[aria-busy='true'] .account-status-track,
+.account-status-switch[aria-busy='true'] .account-status-label { visibility: hidden; }
+.account-status-saving { position: absolute; left: 0; color: var(--text-muted); }
+@media (prefers-reduced-motion: reduce) {
+  .account-status-track, .account-status-track::after { transition: none; }
+}
 .account-grid .account-count { text-align: right; font-variant-numeric: tabular-nums; }
 .account-grid .account-plan-count { background: var(--brand-soft); }
 .account-grid .account-positive { color: var(--success); font-weight: 600; }
-.account-row-actions { display: flex; align-items: center; gap: 3px; flex-wrap: nowrap; white-space: nowrap; }
-.account-row-actions .btn { flex: 0 0 auto; padding: 2px 4px; font-size: 11px; }
+.account-row-actions { display: flex; align-items: center; justify-content: flex-start; gap: 4px; flex-wrap: nowrap; white-space: nowrap; }
+.account-row-actions .btn { flex: 0 0 auto; padding: 2px 5px; font-size: 11px; }
 .account-grid .account-detail-row td { padding: 10px 14px; white-space: normal; background: var(--bg-app); }
 .account-detail-row .compact-fields { grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); margin-top: 0; }
 .account-qc-actions { margin-bottom: 7px; font-size: 12px; }

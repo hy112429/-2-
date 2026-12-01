@@ -439,6 +439,11 @@ const qianchuan = {
   }> =>
     ipcRenderer.invoke('qianchuan:openLogin', accountId, workflow),
 
+  /** 直接打开主体自己的千川登录资料，不要求先绑定百应账号或广告主。 */
+  openPrincipalLogin: (principalId: number): Promise<{
+    ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string
+  }> => ipcRenderer.invoke('qianchuan:openPrincipalLogin', principalId),
+
   checkLogin: (qcId: number): Promise<AccountLoginState> =>
     ipcRenderer.invoke('qianchuan:checkLogin', qcId),
 

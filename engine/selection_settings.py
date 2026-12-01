@@ -262,9 +262,15 @@ def load_settings(connection: sqlite3.Connection, account_id: Optional[int]) -> 
     return {"global": global_settings, "account": account_settings, "inherited": not bool(row)}
 
 
-def _account_publish_target(settings: Dict[str, Any]) -> Optional[int]:
+def _stored_account_publish_target(settings: Dict[str, Any]) -> Any:
+    if not isinstance(settings, dict):
+        raise ValueError("账号选品设置格式无效")
     overrides = settings.get("filterOverrides")
-    target = overrides.get("candidateLimit") if isinstance(overrides, dict) else None
+    return overrides.get("candidateLimit") if isinstance(overrides, dict) else None
+
+
+def _account_publish_target(settings: Dict[str, Any]) -> Optional[int]:
+    target = _stored_account_publish_target(settings)
     # 兼容早期以字符串保存的账号目标。
     if isinstance(target, str) and target.strip().isascii() and target.strip().isdecimal() and len(target.strip()) <= 3:
         target = int(target)
@@ -294,13 +300,24 @@ def _write_settings(connection: sqlite3.Connection, settings_scope: str, value: 
     )
 
 
-def list_account_publish_targets(connection: sqlite3.Connection) -> Dict[str, Any]:
-    rows = connection.execute(
+def list_account_publish_targets(
+    connection: sqlite3.Connection, *, pool_account_ids: Optional[set[int]] = None
+) -> Dict[str, Any]:
+    account_ids = sorted(pool_account_ids) if pool_account_ids is not None else []
+    if pool_account_ids is not None and not account_ids:
+        return {"ok": True, "targets": []}
+    query = (
         "SELECT a.id, s.settings_json FROM accounts a "
-        "LEFT JOIN selection_settings s ON s.scope_key = 'account:' || a.id ORDER BY a.id"
-    ).fetchall()
+        "LEFT JOIN selection_settings s ON s.scope_key = 'account:' || a.id"
+    )
+    if account_ids:
+        placeholders = ", ".join("?" for _ in account_ids)
+        query += f" WHERE a.id IN ({placeholders})"
+    rows = connection.execute(query + " ORDER BY a.id", account_ids)
+    # 候选池校验仍在客户端按原规则换算旧目标，只返回这次参与计算的账号及其原始目标。
+    read_target = _account_publish_target if pool_account_ids is None else _stored_account_publish_target
     return {"ok": True, "targets": [
-        {"accountId": row["id"], "target": _account_publish_target(json.loads(row["settings_json"] or "{}"))}
+        {"accountId": row["id"], "target": read_target(json.loads(row["settings_json"] or "{}"))}
         for row in rows
     ]}
 
@@ -970,7 +987,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     save_parser.add_argument("--account-id", type=int)
     save_parser.add_argument("--preserve-publish-target", action="store_true")
     targets_parser = commands.add_parser("publish-targets")
-    targets_parser.add_argument("action", choices=("list", "save"))
+    targets_parser.add_argument("action", choices=("list", "for-pool", "save"))
     catalog_parser = commands.add_parser("catalog")
     catalog_parser.add_argument("action", choices=("get", "save", "filters-get", "filters-save", "selections-prune"))
     catalog_parser.add_argument("--mode", choices=("merge", "root-snapshot", "children"), default="merge")
@@ -1002,7 +1019,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raw = sys.stdin.readline()
             if not raw:
                 raise ValueError("未收到账号发布目标 JSON")
-            return emit(save_account_publish_targets(connection, json.loads(raw)))
+            payload = json.loads(raw)
+            if args.action == "for-pool":
+                if not isinstance(payload, list) or any(type(item) is not int or item < 1 for item in payload):
+                    raise ValueError("候选池校验的账号 ID 列表无效")
+                pool_account_ids = set(payload)
+                if len(pool_account_ids) != len(payload):
+                    raise ValueError("候选池校验的账号 ID 重复")
+                return emit(list_account_publish_targets(connection, pool_account_ids=pool_account_ids))
+            return emit(save_account_publish_targets(connection, payload))
         if args.command == "catalog" and args.action == "get":
             seed_or_supplement_catalog(connection)
             return emit({"ok": True, "categories": read_effective_category_catalog(connection)})

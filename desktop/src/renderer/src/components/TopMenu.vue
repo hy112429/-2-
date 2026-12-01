@@ -10,7 +10,8 @@ const emit = defineEmits<{
 
 const MENU_ITEMS = [
   { value: '百应工作台', label: '工作台' },
-  { value: '商品查询', label: '按商品 ID 下载' }
+  { value: '商品查询', label: '按商品 ID 下载' },
+  { value: '链接解析下载', label: '链接解析下载' }
 ]
 const appVersion = ref('')
 

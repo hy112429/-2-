@@ -64,8 +64,7 @@ const MORE_ITEMS: NavItem[] = [
     { value: 'account-qc', label: '千川账户' }
   ] },
   { value: '连接与工具', label: '连接与工具', icon: '⌘', sections: [
-    { value: 'connection-browser', label: '浏览器登录' },
-    { value: 'connection-link', label: '链接解析下载' }
+    { value: 'connection-browser', label: '浏览器登录' }
   ] }
 ]
 const moreExpanded = ref(false)

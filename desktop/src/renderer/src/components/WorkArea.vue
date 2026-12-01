@@ -132,7 +132,9 @@ watch(
     <div v-if="focusedSection" class="work-focus-backdrop" @click="focusedSection = false"></div>
     <main class="work" :class="{ 'work--focused': focusedSection }">
       <div class="crumb">
-        <span>{{ props.top === '商品查询' ? '商品查询' : `${props.top} / ${props.nav}` }}</span>
+        <span>{{ props.top === '商品查询' || props.top === '链接解析下载'
+          ? props.top
+          : `${props.top} / ${props.nav}` }}</span>
         <button class="focus-button" type="button" :aria-label="focusedSection ? '还原当前板块' : '在客户端内聚焦当前板块'" title="在当前客户端窗口内放大当前板块" @click="toggleFocusedSection">
           {{ focusedSection ? '还原板块' : '聚焦板块' }}
         </button>
@@ -142,6 +144,14 @@ watch(
     <template v-if="props.top === '商品查询'">
       <div class="query-body">
         <ProductQueryView />
+      </div>
+    </template>
+
+    <template v-else-if="props.top === '链接解析下载'">
+      <div class="query-body link-tool-body">
+        <div class="panel link-tool-panel">
+          <LinkToolView />
+        </div>
       </div>
     </template>
 
@@ -160,7 +170,7 @@ watch(
       </div>
     </template>
 
-    <!-- 默认入口是实际运营看板；浏览器与链接工具保留在其他工作区中。 -->
+    <!-- 默认入口是实际运营看板。 -->
     <template v-else-if="props.nav === '投放看板'">
       <div class="query-body dashboard-body">
         <DashboardView @navigate="emit('navigate', $event)" />
@@ -200,17 +210,12 @@ watch(
       </div>
     </template>
 
-    <!-- 账号连接与链接批量解析工具 -->
+    <!-- 账号连接工具 -->
     <template v-else-if="props.nav !== '选品设置'">
       <div class="content">
         <!-- 登录面板：系统浏览器打开入口 + 客户端缓存态检查 -->
         <div class="panel browser">
           <BrowserPane />
-        </div>
-
-        <!-- 链接解析下载工具（T-11 真实任务接入）：批量解析 + 下载 -->
-        <div class="panel console">
-          <LinkToolView />
         </div>
       </div>
     </template>
@@ -309,7 +314,11 @@ watch(
   flex: 1.6;
 }
 
-.panel.console {
+.link-tool-panel {
+  flex: 1;
+}
+
+.link-tool-body :deep(.link-tool) {
   flex: 1;
 }
 
@@ -328,12 +337,12 @@ watch(
 @media (max-width: 1120px) {
   .work { padding: 10px 12px 12px; }
   .content { flex-direction: column; overflow: auto; }
-  .panel.browser, .panel.console { flex: 0 0 auto; min-height: 280px; }
+  .panel.browser { flex: 0 0 auto; min-height: 280px; }
 }
 
 @media (max-height: 700px) {
   .work { padding-top: 8px; padding-bottom: 8px; }
   .crumb { margin-bottom: 6px; }
-  .panel.browser, .panel.console { min-height: 220px; }
+  .panel.browser { min-height: 220px; }
 }
 </style>

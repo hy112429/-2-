@@ -554,6 +554,9 @@ declare global {
           ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number
           workflowTabId?: string; loginRequired?: boolean; error?: string
         }>
+        openPrincipalLogin(principalId: number): Promise<{
+          ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string
+        }>
         checkLogin(qcId: number): Promise<AccountLoginState>
         exportForEngine(qcId: number): Promise<AccountEngineSession>
         clearLogin(qcId: number): Promise<{ ok: boolean }>

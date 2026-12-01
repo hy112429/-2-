@@ -190,7 +190,7 @@ onBeforeUnmount(() => {
     <TopMenu v-model:active="activeTop" :refreshing="refreshing" :refresh-disabled="!startupReady" @refresh="refreshApp" />
 
     <div class="body">
-      <SideNav :active="activeTop === '商品查询' ? '' : activeNav" :active-section="activeSection" @update:active="activateNav" @select-section="activateSection" />
+      <SideNav :active="activeTop === '商品查询' || activeTop === '链接解析下载' ? '' : activeNav" :active-section="activeSection" @update:active="activateNav" @select-section="activateSection" />
       <div v-if="startupError" class="startup-state error">本地数据初始化失败：{{ startupError }}</div>
       <div v-else-if="!startupReady" class="startup-state">正在准备本机数据目录…</div>
       <WorkArea v-else :top="activeTop" :nav="activeNav" :section="activeSection" :section-request-id="sectionRequestId" @navigate="activateNav" />

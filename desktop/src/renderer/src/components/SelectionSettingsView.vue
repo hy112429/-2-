@@ -1706,8 +1706,7 @@ async function useSavedLocalPool(pool: SavedLocalCandidatePool): Promise<void> {
     global.candidateCollectorAccountIds = [enabled[0].id]
     bannedWordsText.value = global.bannedWords.join('\n')
     commissionRuleMigrationRequired.value = false
-    await saveGlobal()
-    if (error.value) return
+    if (!(await saveGlobal())) return
     if (batchCandidatePoolFingerprint(global as unknown as Record<string, unknown>) !== result.filterFingerprint) {
       throw new Error('保存后的筛选条件与历史候选池不一致，已停止启动；请检查设置后重新选择候选池。')
     }
@@ -3398,25 +3397,33 @@ async function activeConsumerDemand(settings: Record<string, unknown>): Promise<
   const enabled = accounts.value.filter((account) =>
     account.status === 'active' && isSelectionAccountInScope(account.id)
   )
+  if (!enabled.length) return { total: 0, detail: '' }
+
+  const result = await runEngine('selection_settings.py', ['--db', DB_PATH, 'publish-targets', 'for-pool'],
+    enabled.map((account) => account.id))
+  if (result.ok !== true || !Array.isArray(result.targets)) {
+    throw new Error(String(result.error ?? '读取候选池校验所需的账号发布目标失败。'))
+  }
+  const targets = new Map((result.targets as Array<{ accountId: number; target: unknown }>)
+    .map(({ accountId, target }) => [accountId, target]))
+  if (targets.size !== enabled.length || enabled.some((account) => !targets.has(account.id))) {
+    throw new Error('未读到全部启用账号的发布目标，请刷新账号后重试。')
+  }
+
   let total = 0
   const detail: string[] = []
   for (const account of enabled) {
-    const result = await runEngine('selection_settings.py', [
-      '--db', DB_PATH, 'get', '--account-id', String(account.id)
-    ])
-    const saved = (result.settings ?? {}) as { account?: Record<string, unknown> }
-    const accountSettings = saved.account ?? {}
-    const overrides = accountSettings.filterOverrides && typeof accountSettings.filterOverrides === 'object'
-      ? accountSettings.filterOverrides as Record<string, unknown> : {}
-    const raw = overrides.candidateLimit ?? settings.candidateLimit ?? 5
-    const target = Number.isInteger(Number(raw)) ? Math.max(1, Math.min(10, Number(raw))) : 5
+    const raw = Number(targets.get(account.id) ?? settings.candidateLimit ?? 5)
+    const target = Number.isInteger(raw) ? Math.max(1, Math.min(10, raw)) : 5
     total += target
     detail.push(`${account.name} ${target}`)
   }
   return { total, detail: detail.join('、') }
 }
 
-async function saveGlobal(): Promise<void> {
+async function saveGlobal(): Promise<boolean> {
+  if (busy.value) return false
+  busy.value = true
   error.value = ''
   try {
     global.candidatePoolTarget = validateQuotaRules(global.candidatePoolMode, global.candidatePoolQuotas, global.sources, global.excludedCategorySelection)
@@ -3453,13 +3460,19 @@ async function saveGlobal(): Promise<void> {
     const saved = await runEngine('selection_settings.py', ['--db', DB_PATH, 'save'], JSON.parse(JSON.stringify({
       ...global, categoryTree: categories.value
     })))
-    if (saved.scope !== 'global') throw new Error('通用设置未保存到正确位置，请使用已修正的选品设置程序后重新保存。')
+    if (saved.ok !== true || saved.scope !== 'global') {
+      throw new Error(String(saved.error ?? '未收到通用设置的保存回执，请重新核对。'))
+    }
     selectedLocalPoolBatchId.value = null
     selectedLocalPoolCategoryTree.value = null
     commissionRuleMigrationRequired.value = false
     notice.value = '通用选品设置已保存；账号未单独配置的条件会继承此设置。'
+    return true
   } catch (cause) {
     error.value = String(cause instanceof Error ? cause.message : cause)
+    return false
+  } finally {
+    busy.value = false
   }
 }
 
@@ -3751,10 +3764,7 @@ function closeSelectionSettingsDialog(): void {
 
 async function saveVisibleSelectionSettings(): Promise<boolean> {
   if (selectionSettingsSaveDisabled.value) return false
-  if (activeTab.value === '通用设置') {
-    await saveGlobal()
-    return !error.value
-  }
+  if (activeTab.value === '通用设置') return saveGlobal()
   return editingAccountPublishTargets.value ? saveAccountPublishTargets() : saveAccount()
 }
 
