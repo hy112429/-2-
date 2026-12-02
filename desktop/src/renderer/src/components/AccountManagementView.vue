@@ -1,3 +1,12 @@
+<script lang="ts">
+import { reactive as sessionReactive, ref as sessionRef } from 'vue'
+
+// 账号管理切页会重新挂载，检测结果在当前客户端窗口期间保留。
+const webLoginResults = sessionReactive<Partial<Record<string, WebLoginCheckResult>>>({})
+const webLoginCheckingKey = sessionRef('')
+let discardPendingWebLogin = false
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import SelectionSettingsView from './SelectionSettingsView.vue'
@@ -209,6 +218,19 @@ const loginMap = reactive<Record<number, AccountLoginState>>({})
 const qcLoginMap = reactive<Record<number, AccountLoginState>>({})
 const browserPageStatus = reactive<Record<number, AccountBrowserPageStatus>>({})
 const browserProfilePathCache = new Map<number, string | undefined>()
+const webLoginDetails = ref<{ platform: WebLoginPlatform; id: number; name: string } | null>(null)
+const webLoginDetailsResult = computed(() => {
+  const details = webLoginDetails.value
+  return details ? webLoginResults[webLoginKey(details.platform, details.id)] : undefined
+})
+const webLoginLabels: Record<WebLoginCheckResult['state'] | 'unchecked' | 'checking', string> = {
+  unchecked: '未检测',
+  checking: '检测中',
+  logged_in: '已登录',
+  login_required: '需登录',
+  verification_required: '需验证',
+  unknown: '无法确认'
+}
 let unsubscribers: Array<() => void> = []
 let browserPageScanTimer: number | undefined
 let browserPageScanInFlight = false
@@ -318,9 +340,66 @@ async function getAccountBrowserProfilePath(accountId: number): Promise<string |
   return resolved
 }
 
+function webLoginKey(platform: WebLoginPlatform, id: number): string {
+  return platform + ':' + id
+}
+
+function webLoginState(platform: WebLoginPlatform, id: number): keyof typeof webLoginLabels {
+  const key = webLoginKey(platform, id)
+  return webLoginCheckingKey.value === key ? 'checking' : webLoginResults[key]?.state ?? 'unchecked'
+}
+
+function webLoginTime(platform: WebLoginPlatform, id: number, full = false): string {
+  const date = webLoginResults[webLoginKey(platform, id)]?.checkedAt
+  if (!date) return ''
+  const value = new Date(date)
+  return full ? value.toLocaleString('zh-CN') :
+    value.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+}
+
+function showWebLoginDetails(platform: WebLoginPlatform, id: number, name: string): void {
+  webLoginDetails.value = { platform, id, name }
+}
+
+function showBoundPrincipalLoginDetails(row: AccountRow): void {
+  if (row.qianchuan_principal_id !== null) {
+    showWebLoginDetails('qianchuan', row.qianchuan_principal_id, row.qianchuan_principal_name || '千川主体')
+  }
+}
+
+function clearWebLoginResult(platform: WebLoginPlatform, id: number): void {
+  const key = webLoginKey(platform, id)
+  delete webLoginResults[key]
+  if (webLoginCheckingKey.value === key) discardPendingWebLogin = true
+}
+
+async function checkWebLogin(platform: WebLoginPlatform, id: number): Promise<void> {
+  if (busy.value || webLoginCheckingKey.value) return
+  const key = webLoginKey(platform, id)
+  webLoginCheckingKey.value = key
+  discardPendingWebLogin = false
+  try {
+    const result = await window.api.account.checkWebLogin(platform, id)
+    if (!discardPendingWebLogin) webLoginResults[key] = result
+  } catch {
+    if (!discardPendingWebLogin) {
+      webLoginResults[key] = {
+        state: 'unknown', message: '客户端未收到检测结果，请稍后重试。', checkedAt: new Date().toISOString()
+      }
+    }
+  } finally {
+    webLoginCheckingKey.value = ''
+  }
+}
+
+function checkWebLoginFromDetails(): void {
+  const details = webLoginDetails.value
+  if (details) void checkWebLogin(details.platform, details.id)
+}
+
 /** 只检查托管 Chrome 是否已有目标页面；不可读取时显示中性状态，不报登录错误。 */
 async function refreshOpenBrowserPages(): Promise<void> {
-  if (activeTab.value !== '账号列表' || browserPageScanInFlight) return
+  if (activeTab.value !== '账号列表' || browserPageScanInFlight || webLoginCheckingKey.value) return
   const targets = [...visibleAccounts.value]
   if (targets.length === 0) return
   browserPageScanInFlight = true
@@ -486,7 +565,8 @@ async function saveAccount(): Promise<void> {
 async function deleteAccount(row: AccountRow): Promise<void> {
   if (!window.confirm(`确定删除账号「${row.name}」？其商品/视频/分组关联将一并删除。`)) return
   await withBusy(async () => {
-    await runCli(['--db', DB_PATH, 'account-delete', '--id', String(row.id)])
+    const result = await runCli(['--db', DB_PATH, 'account-delete', '--id', String(row.id)])
+    if (result.ok === true) clearWebLoginResult('baiying', row.id)
     await Promise.all([loadAccounts(), loadStats()])
   })
 }
@@ -686,6 +766,7 @@ async function deletePrincipal(row: PrincipalRow): Promise<void> {
   await withBusy(async () => {
     const result = await runCli(['--db', DB_PATH, 'qianchuan-principal-delete', '--id', String(row.id)])
     if (result.ok !== true) throw new Error(String(result.error ?? '删除主体失败'))
+    clearWebLoginResult('qianchuan', row.id)
     await Promise.all([loadPrincipals(), loadStats()])
   })
 }
@@ -890,6 +971,11 @@ async function openCreatorCenter(row: AccountRow): Promise<void> {
 function openSelectionSettings(row: AccountRow): void {
   browserProfilePathCache.delete(row.id)
   selectionSettingsAccountId.value = row.id
+}
+
+function onSelectionSettingsSaved(accountId: number): void {
+  clearWebLoginResult('baiying', accountId)
+  void loadAll()
 }
 
 async function checkAccountLogin(row: AccountRow): Promise<void> {
@@ -1140,6 +1226,15 @@ function toggleSelectBind(id: number): void {
                       <span v-if="row.groups.length" class="tag ok account-text" :title="row.groups.join('、')">{{ row.groups.join('、') }}</span>
                     </div>
                     <div class="cell-sub account-text" :title="[row.nickname, row.douyin_id].filter(Boolean).join(' · ')">{{ [row.nickname, row.douyin_id].filter(Boolean).join(' · ') || '未填写抖音号' }}</div>
+                    <div class="web-login-inline">
+                      <button type="button" class="web-login-badge" :data-state="webLoginState('baiying', row.id)"
+                        title="查看百应网页登录状态" @click="showWebLoginDetails('baiying', row.id, row.name)">
+                        {{ webLoginLabels[webLoginState('baiying', row.id)] }}
+                      </button>
+                      <small v-if="webLoginTime('baiying', row.id)" :title="'最近检测 ' + webLoginTime('baiying', row.id, true)">{{ webLoginTime('baiying', row.id) }}</small>
+                      <button type="button" class="web-login-check" :disabled="busy || !!webLoginCheckingKey"
+                        title="检测百应网页登录" @click="checkWebLogin('baiying', row.id)">检测登录</button>
+                    </div>
                   </td>
                   <td class="account-qc-cell">
                     <div class="account-qc-meta">
@@ -1147,6 +1242,14 @@ function toggleSelectBind(id: number): void {
                       <span class="tag account-binding-state" :class="row.qianchuan_binding_state === 'ready' ? 'ok' : 'muted'" :title="qianchuanBindingLabel(row)">{{ qianchuanBindingShortLabel(row) }}</span>
                     </div>
                     <small class="cell-sub account-text account-qc-principal" :title="`主体：${row.qianchuan_principal_name || '未绑定'}`">主体 {{ row.qianchuan_principal_name || '未绑定' }}</small>
+                    <div v-if="row.qianchuan_principal_id" class="web-login-inline">
+                      <button type="button" class="web-login-badge" :data-state="webLoginState('qianchuan', row.qianchuan_principal_id)"
+                        title="查看绑定主体的千川网页登录状态"
+                        @click="showBoundPrincipalLoginDetails(row)">
+                        {{ webLoginLabels[webLoginState('qianchuan', row.qianchuan_principal_id)] }}
+                      </button>
+                      <small v-if="webLoginTime('qianchuan', row.qianchuan_principal_id)" :title="'最近检测 ' + webLoginTime('qianchuan', row.qianchuan_principal_id, true)">{{ webLoginTime('qianchuan', row.qianchuan_principal_id) }}</small>
+                    </div>
                   </td>
                   <td>
                     <button
@@ -1270,10 +1373,10 @@ function toggleSelectBind(id: number): void {
       <div class="batch-bar">
         <button type="button" class="btn mini primary" @click="openPrincipalForm()">新增主体千川账号</button>
       </div>
-      <p class="qc-login-guide">每个主体都有独立的 Chrome 登录资料，可供多个百应账号共用。首次登录或单独检查登录态时，可直接从主体行打开；广告主核对仍从已绑定的百应账号进入。</p>
+      <p class="qc-login-guide">每个主体使用独立的 Chrome 登录资料。检测结果显示主体的网页登录状态，广告主权限由对应任务另行核对。</p>
       <div v-if="!compactLayout" class="table-wrap qc-table-wrap">
         <table class="grid">
-          <thead><tr><th>主体账号</th><th>主体说明</th><th>已绑定百应账号</th><th>备注</th><th>操作</th></tr></thead>
+          <thead><tr><th>主体账号</th><th>主体说明</th><th>已绑定百应账号</th><th>网页登录</th><th>备注</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="row in principals" :key="row.id">
               <td>{{ row.name }} <small class="cell-sub">ID {{ row.id }}</small></td>
@@ -1284,23 +1387,48 @@ function toggleSelectBind(id: number): void {
                 </span>
                 <span v-if="!row.bind_count" class="muted">暂未绑定百应账号</span>
               </td>
+              <td>
+                <div class="web-login-inline">
+                  <button type="button" class="web-login-badge" :data-state="webLoginState('qianchuan', row.id)"
+                    title="查看千川网页登录状态" @click="showWebLoginDetails('qianchuan', row.id, row.name)">
+                    {{ webLoginLabels[webLoginState('qianchuan', row.id)] }}
+                  </button>
+                  <small v-if="webLoginTime('qianchuan', row.id)" :title="'最近检测 ' + webLoginTime('qianchuan', row.id, true)">{{ webLoginTime('qianchuan', row.id) }}</small>
+                </div>
+              </td>
               <td>{{ row.remark || '—' }}</td>
               <td class="ops">
                 <button type="button" class="btn mini primary" :disabled="busy" title="首次使用时在该主体专属浏览器登录；登录后仍可用此按钮重新打开" @click="openPrincipalLogin(row)">首次登录 / 打开</button>
+                <button type="button" class="btn mini" :disabled="busy || !!webLoginCheckingKey" @click="checkWebLogin('qianchuan', row.id)">检测登录</button>
                 <button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button>
                 <button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button>
               </td>
             </tr>
-            <tr v-if="!principals.length"><td colspan="5" class="empty">暂无主体千川账号，请新增登录身份后在百应账号中绑定。</td></tr>
+            <tr v-if="!principals.length"><td colspan="6" class="empty">暂无主体千川账号，请新增登录身份后在百应账号中绑定。</td></tr>
           </tbody>
         </table>
       </div>
       <div v-else class="compact-list qc-card-list">
         <article v-for="row in principals" :key="row.id" class="compact-card">
-          <div class="compact-head"><strong>{{ row.name }}</strong><span class="muted">ID {{ row.id }}</span></div>
+          <div class="compact-head">
+            <strong>{{ row.name }}</strong>
+            <div class="web-login-inline">
+              <button type="button" class="web-login-badge" :data-state="webLoginState('qianchuan', row.id)"
+                title="查看千川网页登录状态" @click="showWebLoginDetails('qianchuan', row.id, row.name)">
+                {{ webLoginLabels[webLoginState('qianchuan', row.id)] }}
+              </button>
+              <small v-if="webLoginTime('qianchuan', row.id)" :title="'最近检测 ' + webLoginTime('qianchuan', row.id, true)">{{ webLoginTime('qianchuan', row.id) }}</small>
+              <span class="muted">ID {{ row.id }}</span>
+            </div>
+          </div>
           <div class="compact-summary"><span>{{ row.subject || '未填写主体说明' }}</span><span>绑定 {{ row.bind_count }} 个百应账号</span></div>
           <div class="compact-fields"><span v-for="account in principalAccounts(row)" :key="account.id">{{ account.name }} · 广告主 {{ account.qianchuan_id || '未填写' }}</span></div>
-          <div class="compact-actions"><button type="button" class="btn mini primary" :disabled="busy" title="首次使用时在该主体专属浏览器登录；登录后仍可用此按钮重新打开" @click="openPrincipalLogin(row)">首次登录 / 打开</button><button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button><button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button></div>
+          <div class="compact-actions">
+            <button type="button" class="btn mini primary" :disabled="busy" title="首次使用时在该主体专属浏览器登录；登录后仍可用此按钮重新打开" @click="openPrincipalLogin(row)">首次登录 / 打开</button>
+            <button type="button" class="btn mini" :disabled="busy || !!webLoginCheckingKey" @click="checkWebLogin('qianchuan', row.id)">检测登录</button>
+            <button type="button" class="btn mini" @click="openPrincipalForm(row)">编辑</button>
+            <button type="button" class="btn mini danger" :disabled="busy" @click="deletePrincipal(row)">删除</button>
+          </div>
         </article>
         <p v-if="!principals.length" class="empty">暂无主体千川账号。</p>
       </div>
@@ -1370,6 +1498,24 @@ function toggleSelectBind(id: number): void {
         <p v-if="qcs.length === 0" class="empty">暂无千川账户，点「新增千川账户」开始</p>
       </div>
     </template>
+
+    <div v-if="webLoginDetails" class="modal-mask" @click.self="webLoginDetails = null" @keydown.esc.window.stop="webLoginDetails = null">
+      <section class="modal web-login-dialog" role="dialog" aria-modal="true" aria-labelledby="web-login-dialog-title">
+        <h3 id="web-login-dialog-title">{{ webLoginDetails.platform === 'baiying' ? '百应' : '千川主体' }}网页登录 · {{ webLoginDetails.name }}</h3>
+        <p class="web-login-inline" aria-live="polite">
+          <span class="web-login-badge" :data-state="webLoginState(webLoginDetails.platform, webLoginDetails.id)">
+            {{ webLoginLabels[webLoginState(webLoginDetails.platform, webLoginDetails.id)] }}
+          </span>
+          <small v-if="webLoginDetailsResult">最近检测 {{ webLoginTime(webLoginDetails.platform, webLoginDetails.id, true) }}</small>
+        </p>
+        <p v-if="webLoginCheckingKey === webLoginKey(webLoginDetails.platform, webLoginDetails.id)">正在读取该账号专属 Chrome 的网页状态。</p>
+        <p v-else>{{ webLoginDetailsResult?.message || '暂无检测记录。点击「检测登录」读取网页登录状态。' }}</p>
+        <div class="modal-ops">
+          <button type="button" class="btn" @click="webLoginDetails = null">关闭</button>
+          <button type="button" class="btn primary" :disabled="busy || !!webLoginCheckingKey" @click="checkWebLoginFromDetails">检测登录</button>
+        </div>
+      </section>
+    </div>
 
     <!-- ==================== 弹层：账号表单 ==================== -->
     <div v-if="showAccountForm" class="modal-mask" @click.self="showAccountForm = false">
@@ -1485,7 +1631,7 @@ function toggleSelectBind(id: number): void {
       :initial-account-id="selectionSettingsAccountId"
       dialog-only
       @close="selectionSettingsAccountId = null"
-      @saved="() => loadAll()"
+      @saved="onSelectionSettingsSaved"
     />
   </div>
 </template>
@@ -1724,6 +1870,22 @@ function toggleSelectBind(id: number): void {
 .account-qc-id { flex: 1 1 auto; white-space: nowrap; font-size: 12px; }
 .account-binding-state { flex: 0 0 auto; margin: 0; padding: 1px 5px; font-size: 10px; }
 .account-qc-principal { white-space: nowrap; font-size: 11px; line-height: 1.15; }
+.web-login-inline { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 6px; margin-top: 3px; }
+.web-login-inline small { font-size: 10px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.web-login-badge {
+  display: inline-flex; align-items: center; padding: 1px 5px; border: 1px solid var(--border);
+  border-radius: var(--radius-control); background: var(--bg-app); color: var(--text-muted);
+  font: inherit; font-size: 10px; white-space: nowrap;
+}
+button.web-login-badge { cursor: pointer; }
+button.web-login-badge:hover { border-color: currentColor; }
+.web-login-badge[data-state="checking"] { background: var(--brand-soft); color: var(--brand); }
+.web-login-badge[data-state="logged_in"] { background: var(--bg-panel); color: var(--success); }
+.web-login-badge[data-state="login_required"] { background: var(--bg-panel); color: var(--danger); }
+.web-login-badge[data-state="verification_required"] { background: var(--bg-panel); color: var(--warning); }
+.web-login-check { padding: 0; border: 0; background: transparent; color: var(--brand); cursor: pointer; white-space: nowrap; font: inherit; font-size: 10px; }
+.web-login-check:disabled { opacity: .5; cursor: not-allowed; }
+.web-login-dialog > p { margin: 8px 0; line-height: 1.5; }
 .account-unbound { display: block; }
 .account-status-switch {
   position: relative;

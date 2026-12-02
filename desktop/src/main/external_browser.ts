@@ -68,6 +68,11 @@ export interface ManagedBrowserPageStatus {
   creatorCenterOpen: boolean
 }
 
+export interface ManagedWebLoginResult {
+  state: 'logged_in' | 'login_required' | 'verification_required' | 'unknown'
+  message: string
+}
+
 function findChrome(): string {
   const executable = CHROME_CANDIDATES.find((candidate) => existsSync(candidate))
   if (!executable) {
@@ -766,6 +771,44 @@ export async function closeManagedAccountBrowser(options: OpenManagedBrowserOpti
 /** 仅关闭本客户端自动启动的 Chrome；供单次自动化命令做轻量清理。 */
 export async function closeAutomationLaunchedBrowser(options: OpenManagedBrowserOptions): Promise<boolean> {
   return closeManagedBrowserProfile(options, false)
+}
+
+export async function checkManagedWebLogin(
+  platform: 'baiying' | 'qianchuan',
+  options: OpenManagedBrowserOptions
+): Promise<ManagedWebLoginResult> {
+  const browserBusy = (): boolean => creatingSessions.size > 0 ||
+    [...bridgeSessions.values()].some((session) => session.pending.size > 0 || session.stoppingSelection)
+  let temporaryBrowser = false
+  try {
+    const profilePath = resolveProfilePath(options, false)
+    if (!existsSync(join(profilePath, 'Default')) && !existsSync(join(profilePath, 'Local State'))) {
+      return { state: 'unknown', message: '还没有该账号的 Chrome 登录资料，请先从账号管理打开并登录。' }
+    }
+    const port = await readActivePort(profilePath)
+    if (browserBusy()) return { state: 'unknown', message: '账号浏览器正在处理任务，请稍后检测。' }
+    temporaryBrowser = port === null
+    const session = await getSession(profilePath)
+    temporaryBrowser ||= session.port !== port
+    if (browserBusy()) return { state: 'unknown', message: '账号浏览器正在处理任务，请稍后检测。' }
+
+    const result = await sendBridgeCommand(session, 'check-web-login', { platform })
+    const state = result['state']
+    const message = result['message']
+    if (typeof message === 'string' &&
+        (state === 'logged_in' || state === 'login_required' || state === 'verification_required' || state === 'unknown')) {
+      return { state, message }
+    }
+    return { state: 'unknown', message: '未收到有效的网页登录检测结果，请重试。' }
+  } catch (error) {
+    const timedOut = error instanceof Error && /超时/.test(error.message)
+    return {
+      state: 'unknown',
+      message: timedOut ? '网页登录检测超时，请稍后重试。' : '无法使用该账号的 Chrome 登录资料，请检查浏览器或网络。'
+    }
+  } finally {
+    if (temporaryBrowser) await closeAutomationLaunchedBrowser(options).catch(() => false)
+  }
 }
 
 export async function openManagedBrowser(

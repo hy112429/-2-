@@ -562,7 +562,106 @@ def find_commodity_by_product_search(browser, context, product_id: str) -> str:
             pass
 
 
-def discover(profile_path: str, product_id: str, commodity_id: str | None, limit: int) -> dict:
+class PromotionVideoDiagnostics:
+    def __init__(self, product_id: str) -> None:
+        self.product_id = product_id
+        self.started = time.monotonic()
+        self.stage = "query_start"
+        self.click_started = False
+        self.requests = {}
+        self.after_click = set()
+        self.received = set()
+        self.finished = set()
+        self.responses = []
+
+    def event(self, stage: str, **fields) -> None:
+        print(json.dumps({
+            "type": "product_video_diagnostic",
+            "data": {"stage": stage, "elapsedMs": int((time.monotonic() - self.started) * 1000), **fields},
+        }, ensure_ascii=False), flush=True)
+
+    def step(self, stage: str, **fields) -> None:
+        self.stage = stage
+        self.event(stage, **fields)
+
+    def watch(self, page) -> None:
+        page.on("request", self.request)
+        page.on("response", self.response)
+        page.on("requestfinished", self.request_finished)
+        page.on("requestfailed", self.request_failed)
+
+    def request(self, request) -> None:
+        parsed = urlparse(request.url)
+        if (parsed.hostname != "buyin.jinritemai.com"
+                or parsed.path != "/pc/selection/decision/pack_detail" or request.method == "HEAD"):
+            return
+        if self.click_started:
+            self.after_click.add(request)
+        if len(self.requests) >= 24:
+            return
+        index = len(self.requests) + 1
+        self.requests[request] = index
+        self.event("detail_request", requestIndex=index, during=self.stage, afterClickStarted=self.click_started)
+
+    def response(self, response) -> None:
+        request = response.request
+        if request in self.after_click:
+            self.received.add(request)
+        index = self.requests.get(request)
+        if index is not None:
+            self.responses.append((index, response))
+            self.event("detail_response", requestIndex=index, during=self.stage, httpStatus=response.status)
+
+    def request_finished(self, request) -> None:
+        if request in self.requests:
+            self.finished.add(request)
+
+    def request_failed(self, request) -> None:
+        index = self.requests.get(request)
+        if index is not None:
+            self.event("detail_request_failed", requestIndex=index, during=self.stage)
+
+    def response_timeout(self) -> tuple[str, str]:
+        if not self.after_click:
+            return "no_request", "点击「带货内容」后未观察到百应详情接口请求"
+        if not self.received:
+            return "no_response", "已点击「带货内容」，百应详情接口未返回响应"
+        return "no_matching_list", "已点击「带货内容」，百应未返回与目标商品 ID 精确匹配的带货内容响应"
+
+    def summarize_responses(self) -> None:
+        # 只读取已完成的请求，以免诊断改变原有超时。
+        for index, response in self.responses:
+            if response.request not in self.finished:
+                continue
+            try:
+                payload = response.json()
+            except (ValueError, RuntimeError, PlaywrightError):
+                self.event("detail_payload", requestIndex=index, jsonReadable=False)
+                continue
+            data = payload.get("data") if isinstance(payload, dict) else None
+            model = data.get("model") if isinstance(data, dict) else None
+            sale = model.get("sale_content_data") if isinstance(model, dict) else None
+            items = sale.get("content_list") if isinstance(sale, dict) else None
+            code = payload.get("code", payload.get("status_code", payload.get("statusCode"))) if isinstance(payload, dict) else None
+            if isinstance(code, (int, str)) and re.fullmatch(r"-?\d{1,12}", str(code)):
+                code = int(code)
+            else:
+                code = None
+            observed = data.get("product_id") if isinstance(data, dict) else None
+            self.event(
+                "detail_payload", requestIndex=index, jsonReadable=True, businessCode=code,
+                productMatched=observed is not None and str(observed) == self.product_id,
+                hasSaleContent=isinstance(sale, dict), hasContentList=isinstance(items, list),
+                contentCount=len(items) if isinstance(items, list) else None,
+            )
+
+
+def discover(
+    profile_path: str, product_id: str, commodity_id: str | None, limit: int,
+    diagnostics: PromotionVideoDiagnostics | None = None,
+) -> dict:
+    if diagnostics:
+        diagnostics.step("browser_connect")
     profile = Path(profile_path)
     port_file = profile / "DevToolsActivePort"
     if not port_file.is_file():
@@ -592,14 +691,28 @@ def discover(profile_path: str, product_id: str, commodity_id: str | None, limit
                 if re.fullmatch(r"\d{8,20}", page_commodity):
                     commodity_id = page_commodity
             if not commodity_id:
+                if diagnostics:
+                    diagnostics.step("find_promotion_id")
                 commodity_id = find_commodity_by_product_search(browser, context, product_id)
+            if diagnostics:
+                diagnostics.step("open_detail", commodityId=commodity_id)
             page = background_page(browser, context)
             temporary_page = page
+            if diagnostics:
+                diagnostics.watch(page)
             target_url = detail_url(product_id, commodity_id)
-            page.goto(target_url, wait_until="commit", timeout=20_000)
+            detail_response = page.goto(target_url, wait_until="commit", timeout=20_000)
             final_page = urlparse(page.url)
+            if diagnostics:
+                diagnostics.event(
+                    "detail_opened", httpStatus=detail_response.status if detail_response is not None else None,
+                    detailPage=final_page.hostname == "buyin.jinritemai.com" and final_page.path == urlparse(DETAIL_ROUTE).path,
+                    productMatched=parse_qs(final_page.query).get("product_id") == [product_id],
+                )
             if final_page.hostname != "buyin.jinritemai.com" or final_page.path != urlparse(DETAIL_ROUTE).path:
                 raise RuntimeError("该账号百应登录态已失效；请在该账号专属浏览器登录百应后重试")
+            if diagnostics:
+                diagnostics.step("wait_content_tab")
             tab = page.get_by_text("带货内容", exact=True)
             try:
                 tab.wait_for(state="visible", timeout=20_000)
@@ -607,12 +720,32 @@ def discover(profile_path: str, product_id: str, commodity_id: str | None, limit
                 if urlparse(page.url).hostname != "buyin.jinritemai.com":
                     raise RuntimeError("该账号百应登录态已失效；请在该账号专属浏览器登录百应后重试") from error
                 raise RuntimeError("百应商品页没有出现‘带货内容’入口，请检查商品权限或页面变化") from error
+            clicked = False
             try:
                 with page.expect_response(lambda response: is_sale_response(response, product_id), timeout=20_000) as pending:
+                    if diagnostics:
+                        diagnostics.click_started = True
+                        diagnostics.step("click_content_tab")
                     tab.click(timeout=10_000)
+                    clicked = True
+                    if diagnostics:
+                        diagnostics.step("wait_sale_response")
             except PlaywrightTimeoutError as error:
+                if diagnostics:
+                    if clicked:
+                        reason, message = diagnostics.response_timeout()
+                    else:
+                        blocked = "intercepts pointer events" in str(error)
+                        reason = "click_obstructed" if blocked else "click_timeout"
+                        message = "「带货内容」被其他元素遮挡" if blocked else "点击「带货内容」超时"
+                    diagnostics.event("content_timeout", failedStage=diagnostics.stage, reason=reason)
+                    raise RuntimeError(message) from error
                 raise RuntimeError("百应未返回与目标商品 ID 精确匹配的带货内容响应") from error
+            if diagnostics:
+                diagnostics.step("parse_sale_list")
             first_page, available = parse_page(pending.value, product_id)
+            if diagnostics:
+                diagnostics.event("sale_list_confirmed", videoCount=len(first_page), available=available, page=1)
             videos: list[dict] = []
             seen_ids: set[str] = set()
             seen_sources: set[str] = set()
@@ -635,9 +768,13 @@ def discover(profile_path: str, product_id: str, commodity_id: str | None, limit
                 button = page.locator(f"li.aurora-pagination-item-{page_number}")
                 if button.count() == 0:
                     break
+                if diagnostics:
+                    diagnostics.step("read_sale_list_page", page=page_number)
                 with page.expect_response(lambda response: is_sale_response(response, product_id), timeout=20_000) as pending:
                     button.click(timeout=10_000)
                 page_videos, _ = parse_page(pending.value, product_id)
+                if diagnostics:
+                    diagnostics.event("sale_list_confirmed", videoCount=len(page_videos), page=page_number)
                 if not page_videos:
                     break
                 add_unique(page_videos)
@@ -651,14 +788,22 @@ def discover(profile_path: str, product_id: str, commodity_id: str | None, limit
             }
         finally:
             try:
-                if temporary_page is not None and not temporary_page.is_closed():
-                    temporary_page.close()
-            except PlaywrightError:
-                pass
-            try:
-                browser.close()
-            except PlaywrightError:
-                pass
+                if diagnostics and temporary_page is not None and not temporary_page.is_closed():
+                    diagnostics.summarize_responses()
+            finally:
+                _close_discovery_pages(browser, temporary_page)
+
+
+def _close_discovery_pages(browser, temporary_page) -> None:
+    try:
+        if temporary_page is not None and not temporary_page.is_closed():
+            temporary_page.close()
+    except PlaywrightError:
+        pass
+    try:
+        browser.close()
+    except PlaywrightError:
+        pass
 
 
 def main() -> int:
@@ -674,7 +819,9 @@ def main() -> int:
     parser.add_argument("--commodity-id")
     parser.add_argument("--profile-path")
     parser.add_argument("--candidate-limit", type=int)
+    parser.add_argument("--diagnostics", action="store_true")
     args = parser.parse_args()
+    diagnostics = None
     try:
         if args.resolve_account or args.find_open_product:
             if not valid_id(args.product_id):
@@ -704,10 +851,16 @@ def main() -> int:
         candidate_limit = args.candidate_limit if args.candidate_limit is not None else quota
         if not quota <= candidate_limit <= 500:
             raise ValueError("候选读取上限须在账号额度到 500 条之间")
-        return output(discover(args.profile_path, args.product_id, args.commodity_id, candidate_limit))
+        if args.diagnostics:
+            diagnostics = PromotionVideoDiagnostics(args.product_id)
+        return output(discover(args.profile_path, args.product_id, args.commodity_id, candidate_limit, diagnostics))
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        if diagnostics:
+            diagnostics.event("query_failed", failedStage=diagnostics.stage, errorType=type(error).__name__)
         return output({"ok": False, "error": str(error)})
     except PlaywrightError as error:
+        if diagnostics:
+            diagnostics.event("query_failed", failedStage=diagnostics.stage, errorType=type(error).__name__)
         return output({"ok": False, "error": f"百应账号浏览器访问失败（{type(error).__name__}），请检查专属 Chrome 是否仍在运行"})
 
 

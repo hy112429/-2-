@@ -1,5 +1,5 @@
 import { BrowserWindow, WebContentsView, ipcMain, safeStorage, session, shell } from 'electron'
-import { openManagedBrowser } from './external_browser'
+import { checkManagedWebLogin, openManagedBrowser, type ManagedWebLoginResult } from './external_browser'
 import { runEngineCommand } from './engine'
 import { reserveQianchuanAccount, releaseQianchuanAccount } from './qianchuan_account_lock'
 import {
@@ -487,6 +487,53 @@ async function clearLogin(subject: SessionSubject): Promise<{ ok: boolean }> {
 // ---------------------------------------------------------------- IPC 注册
 
 export function registerAccountLoginIpc(): void {
+  let webLoginCheckInFlight = false
+  ipcMain.handle('account:checkWebLogin', async (_event, request: { platform?: unknown; id?: unknown }) => {
+    const resultAt = (result: ManagedWebLoginResult): ManagedWebLoginResult & { checkedAt: string } =>
+      ({ ...result, checkedAt: new Date().toISOString() })
+    const unconfirmed = (message: string): ReturnType<typeof resultAt> => resultAt({ state: 'unknown', message })
+    const platform = request?.platform
+    const id = request?.id
+    if ((platform !== 'baiying' && platform !== 'qianchuan') ||
+        typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1) {
+      return unconfirmed('请选择有效的网页登录账号。')
+    }
+    if (webLoginCheckInFlight) return unconfirmed('正在检测另一个账号的网页登录，请稍后再试。')
+
+    webLoginCheckInFlight = true
+    let reservedPrincipal = false
+    try {
+      if (platform === 'qianchuan') {
+        const listed = await runEngineCommand('account_manager.py', ['qianchuan-principal-list'])
+        const principals = (listed.result as { principals?: Array<{ id: number }> } | undefined)?.principals
+        if (!listed.ok || !Array.isArray(principals)) return unconfirmed('无法读取主体千川账号。')
+        if (!principals.some((row) => row.id === id)) return unconfirmed('主体千川账号已不存在，请刷新账号列表。')
+        reservedPrincipal = reserveQianchuanAccount(id)
+        if (!reservedPrincipal) return unconfirmed('主体千川浏览器正在执行任务，请稍后检测。')
+        return resultAt(await checkManagedWebLogin(platform, { profileKey: qianchuanPrincipalProfileKey(id) }))
+      }
+
+      const listed = await runEngineCommand('account_manager.py', ['account-list'])
+      const accounts = (listed.result as { accounts?: Array<{ id: number }> } | undefined)?.accounts
+      if (!listed.ok || !Array.isArray(accounts)) return unconfirmed('无法读取百应账号。')
+      if (!accounts.some((row) => row.id === id)) return unconfirmed('百应账号已不存在，请刷新账号列表。')
+      const saved = await runEngineCommand('selection_settings.py',
+        ['--db', getClientPaths().databasePath, 'get', '--account-id', String(id)])
+      if (!saved.ok) return unconfirmed('无法读取该百应账号的浏览器资料设置。')
+      const profilePath = (saved.result as {
+        settings?: { account?: { browserProfilePath?: unknown } }
+      } | undefined)?.settings?.account?.browserProfilePath
+      return resultAt(await checkManagedWebLogin(platform, {
+        profileKey: 'account-' + id,
+        profilePath: typeof profilePath === 'string' ? profilePath : undefined
+      }))
+    } catch {
+      return unconfirmed('未能完成网页登录检测，请稍后重试。')
+    } finally {
+      if (reservedPrincipal) releaseQianchuanAccount(id)
+      webLoginCheckInFlight = false
+    }
+  })
   // 抖音登录页在账号专属托管 Chrome profile 打开；与 Electron 缓存分区相互独立。
   ipcMain.handle('account:openBrowser', async (_e, params: { accountId: number; profilePath?: string }) => {
     const douyin = LOGIN_TARGETS.find((t) => t.id === 'douyin')

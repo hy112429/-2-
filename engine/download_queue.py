@@ -5,7 +5,7 @@
   * 并发下载（--workers 可配，默认 2）
   * 失败自动重试，指数退避（base 2s → 4s → 8s…），最多 --max-retries 次
   * 任务间随机间隔限速（--min-delay / --max-delay 秒），避免请求节奏固定被风控识别
-  * 断点续传：目标文件已存在且非空 → 直接跳过（标 skipped）
+  * 续跑：商品 ID 下载先校验已有文件，其他入口跳过非空已有文件
   * 状态持久化到 SQLite（与 db.py 同一个库的 tasks 表），重启后可查可恢复
   * 取消：进程收到 SIGTERM/SIGINT 后停止调度新任务，正在下载的立即中断
 
@@ -41,9 +41,11 @@ from typing import Any, Dict, List, Optional
 
 try:
     from .client_paths import DEFAULT_DB_PATH
+    from .image_to_video import resolve_ffmpeg
     from .asset_library import ensure_schema as ensure_asset_schema, register_asset
 except ImportError:
     from client_paths import DEFAULT_DB_PATH
+    from image_to_video import resolve_ffmpeg
     from asset_library import ensure_schema as ensure_asset_schema, register_asset
 
 TASK_STATUSES = {"pending", "running", "success", "failed", "skipped"}
@@ -55,7 +57,7 @@ cancel_flag = {"value": False}
 
 
 class NoRetryError(RuntimeError):
-    """不可重试错误：重试同一 URL 无意义（如签名已过期的直链），直接失败。"""
+    """重复下载无法解决的问题，例如签名过期或本机视频校验失败。"""
 
 
 @contextmanager
@@ -209,6 +211,19 @@ def probe_codec(dest: Path, stream_sel: str) -> str:
         return ""
 
 
+def _h264_command(source: Path, output: Path, ffmpeg: str, *, strict: bool = False) -> list[str]:
+    command = [ffmpeg, "-y"]
+    if strict:
+        command += ["-nostdin", "-v", "error", "-xerror"]
+    command += ["-i", str(source)]
+    if strict:
+        command += ["-map", "0:V:0", "-map", "0:a:0", "-f", "mp4"]
+    return command + [
+        "-c:v", "libx264", "-crf", "20", "-preset", "medium",
+        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(output),
+    ]
+
+
 def ensure_h264(dest: Path) -> str:
     """
     规格要求 MP4 + H.264 + AAC 128k。小红书等平台源是 HEVC(H.265)，
@@ -222,10 +237,7 @@ def ensure_h264(dest: Path) -> str:
     tmp = dest.with_suffix(".h264.mp4")
     try:
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(dest),
-             "-c:v", "libx264", "-crf", "20", "-preset", "medium",
-             "-c:a", "aac", "-b:a", "128k",
-             "-movflags", "+faststart", str(tmp)],
+            _h264_command(dest, tmp, "ffmpeg"),
             capture_output=True, text=True, timeout=600,
         )
         tmp.replace(dest)
@@ -233,6 +245,104 @@ def ensure_h264(dest: Path) -> str:
     except Exception as exc:
         tmp.unlink(missing_ok=True)
         return f"转码失败：{exc}（已保留原文件）"
+
+
+def _is_product_id_download(task: Dict[str, Any]) -> bool:
+    # 商品查询直下使用“商品ID-视频ID”；确认加车后的任务另有 cart- 前缀。
+    product_id, _, video_id = str(task.get("id") or "").partition("-")
+    return (
+        task.get("verify_video") is True and task.get("visual_dedupe") is True
+        and product_id == task.get("product_id")
+        and product_id.isdigit() and 8 <= len(video_id) <= 25 and video_id.isdigit()
+    )
+
+
+def _run_video_check(command: list[str], tool: str, stage: str, timeout: int) -> str:
+    try:
+        result = subprocess.run(
+            command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            encoding="utf-8", errors="replace", timeout=timeout, check=True,
+        )
+    except FileNotFoundError as exc:
+        raise NoRetryError(f"{stage}失败：找不到 {tool}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise NoRetryError(f"{stage}失败：{tool} 超时（{timeout} 秒）") from exc
+    except subprocess.CalledProcessError as exc:
+        raise NoRetryError(f"{stage}失败：{tool} 退出码 {exc.returncode}") from exc
+    except OSError as exc:
+        raise NoRetryError(f"{stage}失败：无法启动 {tool}（{exc.strerror or type(exc).__name__}）") from exc
+    return result.stdout
+
+
+def _probe_product_video(path: Path) -> tuple[bool, str, str]:
+    output = _run_video_check(
+        [_ffprobe(), "-v", "error", "-show_entries",
+         "stream=codec_name,codec_type:stream_disposition=attached_pic:format=format_name,duration:format_tags=major_brand",
+         "-of", "json", str(path)],
+        "FFprobe", "视频文件读取", 60,
+    )
+    try:
+        metadata = json.loads(output)
+        format_info = metadata.get("format") or {}
+        duration = float(format_info.get("duration") or "nan")
+    except (ValueError, TypeError) as exc:
+        raise NoRetryError("视频文件校验失败：无法读取视频时长") from exc
+    streams = metadata.get("streams") or []
+    video = next((stream.get("codec_name", "") for stream in streams
+                  if stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic")), "")
+    audio = next((stream.get("codec_name", "") for stream in streams if stream.get("codec_type") == "audio"), "")
+    if not video or not audio or not 0 < duration < float("inf"):
+        missing = "有效视频流" if not video else "有效音轨" if not audio else "有效时长"
+        raise NoRetryError(f"视频文件校验失败：缺少{missing}")
+    brand = format_info.get("tags", {}).get("major_brand", "").strip().lower()
+    mp4 = "mp4" in format_info.get("format_name", "").split(",") and brand not in {"", "qt"}
+    return mp4, video, audio
+
+
+def _prepare_product_video(path: Path, *, allow_transcode: bool = True) -> str:
+    source_format = _probe_product_video(path)
+    compatible = (True, "h264", "aac")
+    if source_format != compatible and not allow_transcode:
+        raise NoRetryError("视频文件校验失败：需要 MP4（H.264 视频、AAC 音轨）")
+    try:
+        ffmpeg = resolve_ffmpeg()
+    except FileNotFoundError as exc:
+        raise NoRetryError("视频处理失败：找不到 FFmpeg") from exc
+
+    converted = path.with_suffix(".h264.part")
+    final = path
+    note = ""
+    try:
+        if source_format != compatible:
+            _run_video_check(_h264_command(path, converted, ffmpeg, strict=True), "FFmpeg", "视频转码", 600)
+            if _probe_product_video(converted) != compatible:
+                raise NoRetryError("转码成片校验失败：需要 MP4（H.264 视频、AAC 音轨）")
+            final = converted
+            note = f"已转码 {source_format[1]}→H.264/AAC"
+        _run_video_check(
+            [ffmpeg, "-nostdin", "-v", "error", "-xerror", "-abort_on", "empty_output_stream",
+             "-i", str(final), "-map", "0:V:0", "-map", "0:a:0", "-f", "null", "-"],
+            "FFmpeg", "成片完整解码", 600,
+        )
+        if final == converted:
+            converted.replace(path)
+        return note
+    finally:
+        if allow_transcode:
+            converted.unlink(missing_ok=True)
+
+
+def _existing_download(dest: Path, strict: bool) -> Optional[Dict[str, Any]]:
+    if not dest.exists() or dest.stat().st_size <= 0:
+        return None
+    if strict:
+        try:
+            _prepare_product_video(dest, allow_transcode=False)
+        except NoRetryError as exc:
+            raise NoRetryError(f"已有文件校验未通过，原文件已保留。{exc}") from exc
+    size = dest.stat().st_size
+    return {"status": "skipped", "bytes": size, "message": f"文件已存在（{size} 字节），跳过下载",
+            "file_path": str(dest)}
 
 
 def visual_anchor_paths(con: sqlite3.Connection, task: Dict[str, Any], dest: Path) -> list[Path]:
@@ -287,14 +397,10 @@ def download_one(session: Any, task: Dict[str, Any], dest: Path, timeout: float,
     """执行一次下载。成功返回统计，失败抛异常。"""
     url = task["url"]
 
-    # 断点续传：已存在且非空 → 跳过
-    if dest.exists() and dest.stat().st_size > 0:
-        return {
-            "status": "skipped",
-            "bytes": dest.stat().st_size,
-            "message": f"文件已存在（{dest.stat().st_size} 字节），跳过下载",
-            "file_path": str(dest),
-        }
+    strict = _is_product_id_download(task)
+    existing = _existing_download(dest, strict)
+    if existing is not None:
+        return existing
 
     with session.get(
         url, headers=DOWNLOAD_HEADERS, timeout=timeout, stream=True, allow_redirects=True
@@ -310,9 +416,11 @@ def download_one(session: Any, task: Dict[str, Any], dest: Path, timeout: float,
         total = int(response.headers.get("Content-Length") or 0)
         written = 0
         visual_check = task.get("visual_dedupe") is True
-        # 画面检查先放在账号目录的临时区，候选不提前进入商品成品目录。
-        tmp = (dest.parents[2] / ".download-staging" / f"{uuid.uuid4().hex}.mp4"
-               if visual_check else dest.with_suffix(dest.suffix + ".part"))
+        # 素材库扫描所有 .mp4，商品 ID 下载的临时文件只用 .part 后缀。
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        if visual_check:
+            suffix = ".part" if strict else ".mp4"
+            tmp = dest.parents[2] / ".download-staging" / f"{uuid.uuid4().hex}{suffix}"
         tmp.parent.mkdir(parents=True, exist_ok=True)
         try:
             with open(tmp, "wb") as handle:
@@ -336,10 +444,15 @@ def download_one(session: Any, task: Dict[str, Any], dest: Path, timeout: float,
                             "message": f"下载中 {percent}%",
                         })
             # 千川开放平台地址须确实返回可识别的视频，不能把 200 HTML 错误页当 MP4 登记。
-            if task.get("verify_video") and not probe_codec(tmp, "v:0"):
+            if not strict and task.get("verify_video") and not probe_codec(tmp, "v:0"):
                 raise NoRetryError("接口地址未返回可识别的视频文件（可能是过期直链或 HTML 错误页）")
             if total > 0 and written != total:
                 raise RuntimeError(f"下载不完整：期望 {total} 字节，实际 {written} 字节")
+            transcode_note = ""
+            if strict:
+                emit({"type": "task", "status": "running", "tid": task["id"], "percent": 100,
+                      "attempts": task["attempts"], "message": "正在核验视频成片"})
+                transcode_note = _prepare_product_video(tmp)
             visual_note = ""
             if visual_check:
                 if db_con is None:
@@ -349,18 +462,21 @@ def download_one(session: Any, task: Dict[str, Any], dest: Path, timeout: float,
                     return {"status": "skipped", "bytes": written,
                             "message": f"画面高度相似（重合 {overlap:.0%}，对应 {matched_name}），未保存到正式目录"}
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if dest.exists() and dest.stat().st_size > 0:
-                return {"status": "skipped", "bytes": dest.stat().st_size,
-                        "message": "文件已存在，跳过下载", "file_path": str(dest)}
+            existing = _existing_download(dest, strict)
+            if existing is not None:
+                return existing
+            if strict and cancel_flag["value"]:
+                raise RuntimeError("任务已取消")
             tmp.replace(dest)
         finally:
             tmp.unlink(missing_ok=True)
 
     # 规格转码：非 H.264/AAC 时转码（小红书 HEVC 等），抖音 h264 源不重编码
-    transcode_note = ensure_h264(dest)
+    if not strict:
+        transcode_note = ensure_h264(dest)
 
-    notes = [note for note in (transcode_note, visual_note if task.get("visual_dedupe") else "") if note]
-    return {"status": "success", "bytes": written,
+    notes = [note for note in (transcode_note, visual_note) if note]
+    return {"status": "success", "bytes": dest.stat().st_size if strict else written,
             "message": "下载完成" + (f"，{'；'.join(notes)}" if notes else ""), "file_path": str(dest)}
 
 
@@ -371,8 +487,8 @@ def run_task(session: Any, task: Dict[str, Any], max_retries: int, timeout: floa
     last_error = ""
     dest = Path(task["dest"])
 
-    # 断点续传检查（不进 attempts，不算失败）
-    if dest.exists() and dest.stat().st_size > 0:
+    # 商品 ID 下载在同商品锁内核验已有文件，其他入口直接跳过。
+    if not _is_product_id_download(task) and dest.exists() and dest.stat().st_size > 0:
         upsert_task(db_con, task["id"], task["url"], "skipped", 0, 100, "文件已存在，跳过")
         emit({"type": "task", "status": "skipped", "tid": task["id"], "percent": 100, "attempts": 0, "message": "文件已存在，跳过", "file_path": str(dest)})
         return {"status": "skipped", "id": task["id"]}

@@ -103,7 +103,7 @@ const manualReviewActive = ref(false)
 const autoPublishToggleSaving = ref(false)
 const createFormOpen = ref(false)
 const formCardRef = ref<HTMLElement | null>(null)
-const schedulerDetails = ref<HTMLDetailsElement | null>(null)
+const schedulerSettingsOpen = ref(false)
 const publishProgress = ref<PublishProgressPayload | null>(null)
 const manualRetryNoDraftIds = ref<Record<number, boolean>>({})
 const selectedRetryIds = ref<number[]>([])
@@ -305,7 +305,7 @@ function applyProductDraft(): void {
   }
   createFormOpen.value = true
   emit('product-draft-consumed')
-  requestAnimationFrame(() => formCardRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  requestAnimationFrame(() => formCardRef.value?.focus({ preventScroll: true }))
 }
 
 watch(() => props.productDraft, () => applyProductDraft(), { immediate: true })
@@ -326,14 +326,12 @@ function selectAccount(accountId: number): void {
 }
 
 function openSchedulerSettings(): void {
-  if (!schedulerDetails.value) return
-  schedulerDetails.value.open = true
-  requestAnimationFrame(() => schedulerDetails.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  schedulerSettingsOpen.value = true
 }
 
 function openCreateForm(): void {
   createFormOpen.value = true
-  requestAnimationFrame(() => formCardRef.value?.scrollIntoView({ behavior: 'smooth', block: 'start' }))
+  requestAnimationFrame(() => formCardRef.value?.focus({ preventScroll: true }))
 }
 
 async function toggleManualReview(): Promise<void> {
@@ -1348,7 +1346,6 @@ onUnmounted(() => {
     <header class="page-head">
       <div>
         <h1>发布进度</h1>
-        <p>按账号查看发布排期、任务进度和处理结果。</p>
       </div>
       <div class="head-actions">
         <label class="account-picker">账号
@@ -1358,12 +1355,13 @@ onUnmounted(() => {
         </label>
         <button class="button" :disabled="loading" @click="refresh">{{ loading ? '读取中…' : '刷新队列' }}</button>
         <button class="button primary" :disabled="!activeAccount || activeAccount.status !== 'active'" data-workspace-section-trigger="publish-create" data-workspace-section-stage="0" @click="openCreateForm">新建计划</button>
+        <button class="button" data-workspace-section-trigger="publish-scheduler" data-workspace-section-stage="0" @click="openSchedulerSettings">调度设置</button>
         <details class="header-more">
           <summary>更多操作</summary>
           <div class="header-more-actions">
             <button class="button review-toggle" :class="{ enabled: manualReviewActive }" :disabled="schedulerSettingsSaving" :aria-pressed="manualReviewActive" @click="toggleManualReview">人工复核：{{ manualReviewActive ? '已开' : '已关' }}</button>
-            <button class="button" @click="openSchedulerSettings">调度设置</button>
             <button class="button" @click="exportReceipts">导出回执</button>
+            <p>自动任务按账号依次处理。人工计划需确认排期、关联商品并最终发布。</p>
           </div>
         </details>
       </div>
@@ -1381,7 +1379,6 @@ onUnmounted(() => {
       </dl>
       <div class="account-actions">
         <button class="button" :disabled="activeAccount.status !== 'active' || busyId === -activeAccount.id" @click="openCreatorCenter(activeAccount.id)">{{ busyId === -activeAccount.id ? '正在打开…' : '打开创作者中心' }}</button>
-        <button v-if="createFormOpen" class="button" @click="createFormOpen = false">收起新建计划</button>
       </div>
       <p v-if="activeAccount.status !== 'active'" class="account-state-note">启用此账号后可创建或处理发布任务。</p>
     </section>
@@ -1398,31 +1395,34 @@ onUnmounted(() => {
       </button>
     </div>
 
-    <details ref="schedulerDetails" class="scheduler-settings" data-workspace-section="publish-scheduler">
-      <summary>调度细项 · 随机错峰与逾期补发</summary>
-      <div class="scheduler-settings-body">
-        <label>
-          最短随机错峰（秒）
-          <input v-model.number="schedulerSettings.jitterMinSeconds" type="number" min="0" max="3600" step="1">
-        </label>
-        <label>
-          最长随机错峰（秒）
-          <input v-model.number="schedulerSettings.jitterMaxSeconds" type="number" min="0" max="3600" step="1">
-        </label>
-        <label>
-          逾期计划最长补发期限（小时）
-          <input v-model.number="schedulerSettings.catchupMaxLateHours" type="number" min="0" max="8760" step="1">
-        </label>
-        <button class="button primary" :disabled="schedulerSettingsSaving" @click="saveSchedulerSettings">
-          {{ schedulerSettingsSaving ? '保存中…' : '保存调度设置' }}
-        </button>
-        <small>错峰单位为秒；逾期期限填 0 表示不限。</small>
+    <Teleport to="body">
+      <div v-if="schedulerSettingsOpen" class="receipt-events-mask" @click.self="!schedulerSettingsSaving && (schedulerSettingsOpen = false)" @keydown.esc.window.stop="!schedulerSettingsSaving && (schedulerSettingsOpen = false)">
+        <section class="receipt-events scheduler-settings" role="dialog" aria-modal="true" aria-label="调度设置" data-workspace-section="publish-scheduler">
+          <div class="card-title"><h2>调度设置</h2><button class="button" type="button" :disabled="schedulerSettingsSaving" @click="schedulerSettingsOpen = false">关闭</button></div>
+          <p v-if="notice" class="notice result" :class="{ error: noticeError }" :role="noticeError ? 'alert' : 'status'">{{ notice }}</p>
+          <div class="scheduler-settings-body">
+            <label>
+              最短随机错峰（秒）
+              <input v-model.number="schedulerSettings.jitterMinSeconds" type="number" min="0" max="3600" step="1">
+            </label>
+            <label>
+              最长随机错峰（秒）
+              <input v-model.number="schedulerSettings.jitterMaxSeconds" type="number" min="0" max="3600" step="1">
+            </label>
+            <label>
+              逾期计划最长补发期限（小时）
+              <input v-model.number="schedulerSettings.catchupMaxLateHours" type="number" min="0" max="8760" step="1">
+            </label>
+            <button class="button primary" :disabled="schedulerSettingsSaving" @click="saveSchedulerSettings">
+              {{ schedulerSettingsSaving ? '保存中…' : '保存调度设置' }}
+            </button>
+            <small>错峰单位为秒；逾期期限填 0 表示不限。</small>
+          </div>
+        </section>
       </div>
-    </details>
+    </Teleport>
 
-    <details class="workflow-help"><summary>查看发布流程说明</summary><p>自动任务到期后按账号逐个处理，失败任务隔离；人工计划依次确认排期、上传关联商品，再由你点击最终“发布”。</p></details>
-
-    <div v-if="notice" class="notice result" :class="{ error: noticeError }">{{ notice }}</div>
+    <div v-if="notice && !createFormOpen && !schedulerSettingsOpen" class="notice result" :class="{ error: noticeError }">{{ notice }}</div>
     <section v-if="publishProgress && publishProgress.state !== 'idle'" class="publish-progress-card" :class="publishProgress.state">
       <div class="publish-progress-head">
         <strong>{{ publishProgress.state === 'running' ? '发布处理中' : publishProgress.state === 'succeeded' ? '本次处理完成' : '发布需要检查' }}</strong>
@@ -1440,56 +1440,61 @@ onUnmounted(() => {
     </section>
 
     <section v-if="activeAccount" class="account-workspace">
-      <div v-if="createFormOpen" ref="formCardRef" class="card form-card" data-workspace-section="publish-create">
-        <div class="card-title">
-          <h2>添加 {{ activeAccount.name }} 视频计划</h2>
-          <span>选择本账号商品和 MP4 视频</span>
-        </div>
-        <div class="form-grid">
-        <label>
-          <span>{{ activeAccount.name }}的已加车商品</span>
-          <select v-model="form.productId" :disabled="accountProducts.length === 0" @change="syncDescriptionWithProduct">
-            <option value="">{{ accountProducts.length ? '请选择本账号已加车商品' : '本账号暂无已加车商品记录' }}</option>
-            <option v-for="product in accountProducts" :key="product.product_id" :value="product.product_id">
-              {{ product.product_name }}（{{ product.product_id }}）
-            </option>
-          </select>
-          <small v-if="selectedProduct" class="product-link">商品链接：{{ selectedProduct.product_url }}</small>
-        </label>
-        <label class="wide">
-          <span>本地视频</span>
-          <div class="file-pick">
-            <div class="file-name" :title="form.videoPath">{{ videoName || '尚未选择 MP4 文件' }}</div>
-            <button class="button" type="button" @click="chooseVideo">选择文件</button>
+      <Teleport to="body">
+        <div v-if="createFormOpen" class="receipt-events-mask" @click.self="!saving && (createFormOpen = false)" @keydown.esc.window.stop="!saving && (createFormOpen = false)">
+          <div ref="formCardRef" class="card form-card receipt-events" role="dialog" aria-modal="true" aria-label="新建视频计划" tabindex="-1" data-workspace-section="publish-create">
+            <div class="card-title">
+              <h2>添加 {{ activeAccount.name }} 视频计划</h2>
+              <button class="button" type="button" :disabled="saving" @click="createFormOpen = false">关闭</button>
+            </div>
+            <p v-if="notice" class="notice result" :class="{ error: noticeError }" :role="noticeError ? 'alert' : 'status'">{{ notice }}</p>
+            <div class="form-grid">
+            <label>
+              <span>{{ activeAccount.name }}的已加车商品</span>
+              <select v-model="form.productId" :disabled="accountProducts.length === 0" @change="syncDescriptionWithProduct">
+                <option value="">{{ accountProducts.length ? '请选择本账号已加车商品' : '本账号暂无已加车商品记录' }}</option>
+                <option v-for="product in accountProducts" :key="product.product_id" :value="product.product_id">
+                  {{ product.product_name }}（{{ product.product_id }}）
+                </option>
+              </select>
+              <small v-if="selectedProduct" class="product-link">商品链接：{{ selectedProduct.product_url }}</small>
+            </label>
+            <label class="wide">
+              <span>本地视频</span>
+              <div class="file-pick">
+                <div class="file-name" :title="form.videoPath">{{ videoName || '尚未选择 MP4 文件' }}</div>
+                <button class="button" type="button" @click="chooseVideo">选择文件</button>
+              </div>
+            </label>
+            <label class="wide">
+              <span>视频简介（默认取所选商品名称，可按需修改）</span>
+              <textarea v-model.trim="form.description" rows="3" maxlength="500" placeholder="选择商品后自动填入商品名称" />
+            </label>
+            <label class="wide">
+              <span>本地计划备注（可留空，默认使用文件名）</span>
+              <input v-model.trim="form.title" placeholder="例如：商品主图视频 9:16" />
+            </label>
+            <label>
+              <span>计划时间（本机时间）</span>
+              <input v-model="form.plannedAt" type="datetime-local" />
+            </label>
+            <label>
+              <span>确认方式</span>
+              <select v-model="form.mode">
+                <option value="manual">先保存为待确认（仅本地）</option>
+                <option value="scheduled">保存并确认本地排期（仍未上传）</option>
+              </select>
+            </label>
           </div>
-        </label>
-        <label class="wide">
-          <span>视频简介（默认取所选商品名称，可按需修改）</span>
-          <textarea v-model.trim="form.description" rows="3" maxlength="500" placeholder="选择商品后自动填入商品名称" />
-        </label>
-        <label class="wide">
-          <span>本地计划备注（可留空，默认使用文件名）</span>
-          <input v-model.trim="form.title" placeholder="例如：商品主图视频 9:16" />
-        </label>
-        <label>
-          <span>计划时间（本机时间）</span>
-          <input v-model="form.plannedAt" type="datetime-local" />
-        </label>
-        <label>
-          <span>确认方式</span>
-          <select v-model="form.mode">
-            <option value="manual">先保存为待确认（仅本地）</option>
-            <option value="scheduled">保存并确认本地排期（仍未上传）</option>
-          </select>
-        </label>
-      </div>
-      <div class="form-actions">
-        <span>这里只保存本地计划，不会上传或发布。到队列中先确认排期，再上传视频；最后点击“发布”才会提交到抖音。</span>
-        <button class="button primary" :disabled="saving || loading || activeAccount.status !== 'active'" @click="addTask">
-          {{ saving ? '保存中…' : '保存本地计划' }}
-        </button>
-      </div>
-      </div>
+          <div class="form-actions">
+            <span>这里只保存本地计划，不会上传或发布。到队列中先确认排期，再上传视频；最后点击“发布”才会提交到抖音。</span>
+            <button class="button primary" :disabled="saving || loading || activeAccount.status !== 'active'" @click="addTask">
+              {{ saving ? '保存中…' : '保存本地计划' }}
+            </button>
+          </div>
+          </div>
+        </div>
+      </Teleport>
 
       <div class="card list-card" data-workspace-section="publish-records">
         <div class="card-title">
@@ -1526,7 +1531,7 @@ onUnmounted(() => {
           <button class="button" :disabled="accountPage >= accountPageCount || batchDeleteRunning" @click="setAccountPage(accountPage + 1)">下一页</button>
         </nav>
         <div v-if="!taskCounts[taskFilter]" class="empty">{{ loading ? '正在读取发布任务…' : taskFilter === 'all' ? '暂无发布任务' : '当前状态下暂无任务' }}</div>
-        <div v-else class="table-wrap" role="region" aria-label="发布任务，可横向滚动" tabindex="0">
+        <div v-else :key="[activeAccountId, taskFilter, accountPage].join(':')" class="table-wrap" role="region" aria-label="发布任务，可横向和纵向滚动" tabindex="0">
           <table class="publish-records">
             <thead>
               <tr>
@@ -1657,12 +1662,14 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-.publish-page { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior-y: contain; overflow-anchor: none; scrollbar-gutter: stable; padding: 2px 3px 14px; color: var(--text); }
-.page-head { position: sticky; top: 0; z-index: 12; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 8px; padding: 8px 4px; border-bottom: 1px solid var(--border); background: var(--bg-app); }
+.publish-page { display: flex; flex: 1; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; padding: 2px 3px 8px; color: var(--text); }
+.publish-page > :not(.account-workspace) { flex-shrink: 0; }
+.page-head { position: relative; z-index: 12; display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; padding: 4px; border-bottom: 1px solid var(--border); background: var(--bg-app); }
 .head-actions { display: flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
 .header-more { position: relative; font-size: 12px; }
 .header-more > summary { cursor: pointer; padding: 7px 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
 .header-more-actions { position: absolute; right: 0; top: calc(100% + 5px); z-index: 15; display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 160px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
+.header-more-actions p { width: 190px; margin: 2px 0; color: var(--text-muted); line-height: 1.45; }
 .account-picker { display: flex; flex-direction: row; align-items: center; gap: 5px; white-space: nowrap; }
 .account-picker select { width: auto; min-width: 130px; max-width: 180px; }
 .review-toggle.enabled { border-color: #86efac; background: #f0fdf4; color: #166534; }
@@ -1674,7 +1681,6 @@ onUnmounted(() => {
 .scheduler-settings summary { cursor: pointer; color: var(--text); font-weight: 600; }
 .scheduler-settings-body { display: grid; grid-template-columns: repeat(3, minmax(130px, 1fr)) auto; align-items: end; gap: 10px; margin-top: 10px; }
 .scheduler-settings-body small { grid-column: 1 / -1; color: var(--text-muted); line-height: 1.5; }
-.workflow-help { margin: 0 0 7px; color: var(--text-muted); font-size: 12px; }
 .workflow-help summary { width: fit-content; cursor: pointer; }
 .workflow-help p { margin: 6px 0 0; }
 .receipt-events-mask { position: fixed; inset: 0; z-index: 1000; display: grid; place-items: center; padding: 20px; background: rgb(15 23 42 / 46%); }
@@ -1703,7 +1709,7 @@ onUnmounted(() => {
 .row-publish-progress { display: grid; gap: 4px; min-width: 120px; margin-top: 6px; }
 .row-publish-progress small { color: var(--text-muted); font-size: 10px; line-height: 1.35; overflow-wrap: anywhere; }
 @keyframes publish-progress-slide { from { left: -38%; } to { left: 105%; } }
-.account-workspace { min-width: 0; }
+.account-workspace { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; }
 .account-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-top: 12px; padding: 13px 15px; border: 1px solid var(--border); border-radius: var(--radius); background: linear-gradient(110deg, var(--bg-app), #ffffff); box-shadow: var(--shadow-card); }
 .account-head h2 { margin: 0; font-size: 16px; }
 .account-state-note { width: 100%; margin: 0; color: var(--text-muted); font-size: 12px; }
@@ -1714,7 +1720,7 @@ onUnmounted(() => {
 .summary b { color: var(--brand); font-size: 21px; }
 .summary span { color: var(--text-muted); font-size: 12px; }
 .card { margin-top: 10px; padding: 14px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }
-.form-card { scroll-margin-top: 90px; }
+.form-card:focus { outline: none; }
 .card-title { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
 .card-title h2 { margin: 0; font-size: 16px; }
 .queue-filters { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
@@ -1736,7 +1742,7 @@ textarea { min-height: 66px; padding: 8px 9px; resize: vertical; font: inherit; 
 .button.primary { border-color: var(--brand); background: var(--brand); color: white; }
 .form-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 14px; }
 .empty { padding: 30px 12px; text-align: center; color: var(--text-muted); font-size: 13px; }
-.table-wrap { overflow: auto; }
+.table-wrap { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 table { width: 100%; border-collapse: collapse; font-size: 12px; }
 th, td { padding: 9px 8px; border-top: 1px solid var(--border); text-align: left; vertical-align: middle; }
 th { color: var(--text-muted); font-weight: 500; white-space: nowrap; }
@@ -1771,8 +1777,7 @@ th { color: var(--text-muted); font-weight: 500; white-space: nowrap; }
 tr.cancelled { color: var(--text-muted); }
 @media (max-width: 900px) { .page-head { align-items: flex-start; flex-direction: column; } .account-head { align-items: flex-start; flex-direction: column; } }
 @media (max-width: 700px) { .form-grid { grid-template-columns: 1fr; } label.wide { grid-column: auto; } .form-actions { align-items: flex-start; flex-direction: column; } .scheduler-settings-body { grid-template-columns: 1fr; } }
-.publish-page { padding: 4px 4px 17px; }
-.page-head { margin-bottom: 12px; padding: 8px 4px 12px; }
+.publish-page { padding: 4px; }
 .page-head h1 { font-size: 24px; letter-spacing: -.03em; }
 .head-actions { gap: 7px; }
 .button { min-height: 32px; border-radius: var(--radius-control); }
@@ -1788,7 +1793,9 @@ tr.cancelled { color: var(--text-muted); }
 .account-metrics dt { color: var(--text-muted); font-size: 11px; }
 .account-metrics dd { margin: 0; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .account-metrics .attention-count { color: var(--warning); }
-.list-card { padding: 10px 12px; }
+.list-card { display: flex; flex: 1 1 auto; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; padding: 8px 10px; }
+.list-card > :not(.table-wrap) { flex-shrink: 0; }
+.publish-records thead { position: sticky; top: 0; z-index: 4; }
 .list-card .card-title { flex-wrap: wrap; gap: 5px 8px; margin-bottom: 7px; }
 .queue-list-actions { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto; }
 .queue-list-actions .button { min-height: 27px; padding: 3px 8px; }

@@ -44,6 +44,7 @@ const promotionAvailable = ref(0)
 const queryAccountId = ref<number | null>(null)
 const queryAccountName = ref('')
 const queryAccountSource = ref('')
+const queryDiagnosticId = ref<string>()
 const queryAccountDownloadPath = ref('')
 const queryQuota = ref(10)
 const quotaNotice = ref('')
@@ -192,14 +193,19 @@ async function search(): Promise<void> {
   queryAccountId.value = null
   queryAccountName.value = ''
   queryAccountSource.value = ''
+  queryDiagnosticId.value = undefined
   queryAccountDownloadPath.value = ''
   quotaNotice.value = ''
   previewText.value = ''
+  let diagnosticId: string | undefined
+  let failureTitle = '商品视频搜索失败'
   try {
     const r = await queryCachedProduct(id)
     const product: CachedProduct = r.product ?? { product_id: id, captured_at: new Date().toISOString() }
     foundProduct.value = product
     const result = await window.api.baiying.promotionVideos({ productId: id })
+    diagnosticId = result.diagnosticId
+    queryDiagnosticId.value = diagnosticId
     if (!result.ok) throw new Error(result.error ?? '读取同款带货作品失败')
     if (!Number.isSafeInteger(result.accountId) || !result.accountId || result.accountId < 1) {
       throw new Error('未能确认该商品的选品账号，已停止下载')
@@ -213,12 +219,14 @@ async function search(): Promise<void> {
     promotionVideos.value = result.videos ?? []
     promotionAvailable.value = result.available ?? promotionVideos.value.length
     if (!promotionVideos.value.length) throw new Error('百应带货内容没有可下载的同款视频')
-    const started = await downloadFound()
+    failureTitle = '商品视频下载启动失败'
+    const started = await downloadFound(diagnosticId)
     if (!started) throw new Error(queueSummary.value || '下载队列未启动')
     searchStatus.value = `已按${queryAccountSource.value}匹配「${queryAccountName.value}」。百应找到 ${promotionAvailable.value} 条同款带货作品，按该账号额度选取 ${promotionVideos.value.length} 条，已启动下载队列。${result.cacheWarning ? `推广 ID 缓存待检查：${result.cacheWarning}` : ''}`
   } catch (err) {
     searchStatus.value = ''
-    error.value = `商品视频搜索失败：${err instanceof Error ? err.message : String(err)}`
+    const reason = err instanceof Error ? err.message : String(err)
+    error.value = `${failureTitle}：${reason}${diagnosticId ? `（诊断编号 ${diagnosticId}）` : ''}`
   } finally {
     searchBusy.value = false
   }
@@ -772,9 +780,12 @@ function isVerifiedToutiaoNoWatermarkUrl(rawUrl: string): boolean {
 
 /** 订阅队列引擎事件流（组件卸载时退订） */
 let offQueue: (() => void) | undefined
+let productDownloadQueue: { taskId: string; diagnosticId: string } | undefined
 function bindQueueEvents(): void {
   offQueue = window.api.engine.onEvent((e) => {
     if (e.taskId !== queueEngineId.value) return
+    const diagnosticId = productDownloadQueue?.taskId === e.taskId ? productDownloadQueue?.diagnosticId : ''
+    const diagnostic = diagnosticId ? `（诊断编号 ${diagnosticId}）` : ''
     if (e.type === 'task' && e.tid) {
       const t = queueTasks.value.find((q) => q.id === e.tid)
       if (t) {
@@ -795,11 +806,12 @@ function bindQueueEvents(): void {
       queueSummary.value = d
         ? `队列结束：共 ${d.total ?? 0}，成功 ${d.success ?? 0} / 失败 ${d.failed ?? 0} / 跳过 ${d.skipped ?? 0}${d.canceled ? '（已取消）' : ''}`
         : '队列结束'
+      queueSummary.value += diagnostic
       void loadQueueHistory()
     } else if (e.type === 'error') {
       queueRunning.value = false
       const msg = e.message ?? ''
-      queueSummary.value = msg.includes('取消') ? '队列已取消' : `队列出错：${msg}`
+      queueSummary.value = (msg.includes('取消') ? '队列已取消' : `队列出错：${msg}`) + diagnostic
     }
   })
 }
@@ -1124,7 +1136,7 @@ async function downloadCached(): Promise<void> {
 }
 
 /** 下载当前搜索命中的商品视频（单任务，走同一队列） */
-async function downloadFound(): Promise<boolean> {
+async function downloadFound(diagnosticId?: string): Promise<boolean> {
   const p = foundProduct.value
   if (!p || !foundVideoUrls.value.length || queueRunning.value || queryAccountId.value === null) return false
   if (!downloadDir.value) downloadDir.value = await window.api.dir.getDownloadDir()
@@ -1151,12 +1163,14 @@ async function downloadFound(): Promise<boolean> {
   const reply = await window.api.engine.run({
     script: 'download_queue.py',
     args: ['--workers', String(workers.value), '--max-retries', String(maxRetries.value)],
-    stdinJson: tasks
+    stdinJson: tasks,
+    productDownloadDiagnosticId: diagnosticId
   })
   if (!reply.taskId) {
     queueSummary.value = `队列启动失败：${reply.error ?? '未知错误'}`
     return false
   }
+  productDownloadQueue = diagnosticId ? { taskId: reply.taskId, diagnosticId } : undefined
   queueEngineId.value = reply.taskId
   queueRunning.value = true
   return true
@@ -1492,7 +1506,7 @@ onBeforeUnmount(() => {
     <details class="advanced-panel">
       <summary>重新下载、预览与保存位置</summary>
     <div class="action-bar">
-      <button class="btn primary" :disabled="!foundVideoUrls.length || queueRunning" @click="downloadFound">
+      <button class="btn primary" :disabled="!foundVideoUrls.length || queueRunning" @click="downloadFound(queryDiagnosticId)">
         {{ queueRunning ? '队列运行中…' : `重新下载本次视频（${foundVideoUrls.length}）` }}
       </button>
       <button class="btn" @click="chooseDir">设置下载目录</button>

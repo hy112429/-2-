@@ -2,6 +2,7 @@ import { app, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { delimiter, join, relative, resolve, sep } from 'path'
 import { existsSync, readFileSync } from 'fs'
+import { appendFile, mkdir } from 'node:fs/promises'
 import { createInterface } from 'readline'
 import { getClientPaths } from './app-dirs'
 
@@ -76,12 +77,15 @@ export interface ScriptOutcome {
 
 /** 转发给渲染进程的事件（已带 taskId） */
 export interface EngineEvent {
-  type: 'stage' | 'log' | 'error' | 'result'
+  type: 'stage' | 'log' | 'error' | 'result' | 'task' | 'asset_registration_warning' | 'product_video_diagnostic'
   stage?: string
   percent?: number
   level?: 'info' | 'error'
   message?: string
   data?: unknown
+  tid?: string
+  status?: string
+  attempts?: number
 }
 
 /** engine:run 的入参 */
@@ -90,10 +94,83 @@ export interface EngineRunParams {
   args?: string[]
   /** 给引擎的 JSON（如登录态），走 stdin，不落盘 */
   stdinJson?: unknown
+  productDownloadDiagnosticId?: string
 }
 
 const RUNNING = new Map<string, TaskHandle>()
 let taskSeq = 0
+
+interface ProductDownloadLogContext {
+  diagnosticId: string
+  productId: string
+  accountId?: number
+}
+
+const productDownloadWrites = new Map<string, Promise<void>>()
+const PRODUCT_DOWNLOAD_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+
+export function appendProductDownloadLog(
+  context: ProductDownloadLogContext,
+  record: Record<string, unknown>
+): void {
+  if (!PRODUCT_DOWNLOAD_ID.test(context.diagnosticId)) return
+  const directory = join(getClientPaths().dataDir, 'diagnostics', 'product-video-download')
+  const file = join(directory, context.diagnosticId + '.jsonl')
+  const row = JSON.stringify({ ...record, at: new Date().toISOString(), ...context }) + '\n'
+  const previous = productDownloadWrites.get(file) ?? Promise.resolve()
+  const write = previous.then(async () => {
+    await mkdir(directory, { recursive: true })
+    await appendFile(file, row, 'utf8')
+  }).catch(() => undefined)
+  productDownloadWrites.set(file, write)
+  void write.then(() => {
+    if (productDownloadWrites.get(file) === write) productDownloadWrites.delete(file)
+  })
+}
+
+function getProductDownloadQueueLog(params: EngineRunParams): ProductDownloadLogContext | undefined {
+  const diagnosticId = params.productDownloadDiagnosticId
+  const input = params.stdinJson
+  if (params.script !== 'download_queue.py' || typeof diagnosticId !== 'string' || !PRODUCT_DOWNLOAD_ID.test(diagnosticId)
+      || !Array.isArray(input) || input.length === 0) return undefined
+  const { product_id: productId, account_id: accountId } = input[0] ?? {}
+  if (typeof productId !== 'string' || !/^\d{8,20}$/.test(productId)
+      || !Number.isSafeInteger(accountId) || accountId < 1
+      || !input.every(task => task?.product_id === productId && task?.account_id === accountId)) return undefined
+  return { diagnosticId, productId, accountId }
+}
+
+function logProductDownloadQueueEvent(context: ProductDownloadLogContext, taskId: string, event: EngineEvent): void {
+  const { type, tid = '', status, attempts } = event
+  if (type !== 'task' && type !== 'asset_registration_warning') return
+  const [productId, videoId] = tid.split('-')
+  if (productId !== context.productId || !/^\d{8,25}$/.test(videoId ?? '')) return
+  const message = event.message ?? ''
+  if (type === 'asset_registration_warning') {
+    const reason = /database is locked|database table is locked/i.test(message) ? '素材库数据库被锁定'
+      : /constraint failed|integrityerror/i.test(message) ? '素材库数据约束失败'
+      : /no such table|no such column/i.test(message) ? '素材库表结构不匹配'
+      : /readonly|disk i\/o|disk is full|permission denied/i.test(message) ? '素材库磁盘或权限错误'
+      : '素材来源登记失败'
+    appendProductDownloadLog(context, { stage: 'asset_registration_failed', taskId, videoId, reason })
+    return
+  }
+  if (status !== 'success' && status !== 'failed' && status !== 'skipped' && status !== 'retrying') return
+  const reason = /任务已取消/.test(message) ? '任务取消'
+    : /直链签名已过期/.test(message) ? '直链签名过期'
+    : /画面高度相似/.test(message) ? '画面相似去重'
+    : /文件已存在/.test(message) ? '文件已存在'
+    : /未返回可识别的视频/.test(message) ? '返回内容不是可识别视频'
+    : /下载不完整/.test(message) ? '视频文件下载不完整'
+    : /画面检查|画面去重/.test(message) ? '画面核验失败'
+    : /timeout|timed out|超时/i.test(message) ? '下载超时'
+    : status === 'failed' || status === 'retrying' ? '文件下载失败' : undefined
+  const statusCode = reason === '直链签名过期' ? '403' : message.match(/\bHTTP(?:\s+Error)?\s+([1-5]\d{2})\b/i)?.[1]
+  appendProductDownloadLog(context, {
+    stage: 'download_file', taskId, videoId, status, attempts, reason,
+    ...(statusCode ? { httpStatus: Number(statusCode) } : {})
+  })
+}
 
 // ---------------------------------------------------------------- 环境定位
 
@@ -281,7 +358,8 @@ export function runScript(script: string, options: RunOptions): TaskHandle {
     }
 
     // stdout：逐行解析（NDJSON 协议，兼容多行 JSON 如 db.py 的 indent=2 输出）
-    let jsonBuffer = ''
+    const jsonLines: string[] = []
+    let jsonDepth = 0
     const handleJson = (parsed: Record<string, unknown>): void => {
       if (typeof parsed['type'] === 'string') {
         const evt = { ...parsed } as unknown as EngineEvent
@@ -298,34 +376,42 @@ export function runScript(script: string, options: RunOptions): TaskHandle {
         options.onEvent({ type: 'result', data: parsed })
       }
     }
+    const tryParseJson = (text: string): boolean => {
+      let parsed: Record<string, unknown>
+      try {
+        parsed = JSON.parse(text) as Record<string, unknown>
+      } catch {
+        return false
+      }
+      handleJson(parsed)
+      return true
+    }
+
     createInterface({ input: child.stdout }).on('line', (line) => {
       const text = line.trim()
       if (!text) return
 
-      // 正在累积多行 JSON：追加并尝试解析
-      if (jsonBuffer !== '') {
-        jsonBuffer += `\n${text}`
-        try {
-          handleJson(JSON.parse(jsonBuffer) as Record<string, unknown>)
-          jsonBuffer = ''
-        } catch {
-          /* 还没闭合，继续累积 */
+      if (jsonLines.length === 0) {
+        const closing = text[0] === '{' ? '}' : text[0] === '[' ? ']' : null
+        if (!closing) {
+          options.onEvent({ type: 'log', level: 'info', message: text })
+          return
         }
-        return
+        // 进度和结果的单行 NDJSON 不用进入多行缓存。
+        if (text.endsWith(closing) && tryParseJson(text)) return
       }
 
-      // 单行 JSON
-      if (text.startsWith('{') || text.startsWith('[')) {
-        try {
-          handleJson(JSON.parse(text) as Record<string, unknown>)
-          return
-        } catch {
-          // 单行不完整：可能是多行 JSON 的第一行（如 db.py 的 indent=2 输出）
-          jsonBuffer = text
-          return
-        }
+      // 逐行跟踪括号，跳过含转义的字符串。完整闭合后才解析累计内容。
+      for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|[{}\[\]]/g)) {
+        if (token === '{' || token === '[') jsonDepth++
+        else if (token === '}' || token === ']') jsonDepth--
       }
-      options.onEvent({ type: 'log', level: 'info', message: text })
+      jsonLines.push(text)
+      if (jsonDepth > 0) return
+
+      if (jsonLines.length > 1) tryParseJson(jsonLines.join('\n'))
+      jsonLines.length = 0
+      jsonDepth = 0
     })
 
     // stderr：只留尾巴 → 出错时美化
@@ -427,11 +513,20 @@ export function registerEngineIpc(): void {
     const taskId = `task-${++taskSeq}`
     const sender = event.sender
     let ended = false // 是否已经发过终态事件（result / error）
+    const productDownloadLog = getProductDownloadQueueLog(params)
+    let downloadSummary: Record<string, unknown> | undefined
+    if (productDownloadLog) appendProductDownloadLog(productDownloadLog, { stage: 'download_queue_started', taskId })
 
     const handle = runScript(script, {
       args: params.args,
       stdinJson: params.stdinJson,
       onEvent: (evt) => {
+        if (productDownloadLog) {
+          logProductDownloadQueueEvent(productDownloadLog, taskId, evt)
+          if (evt.type === 'result' && evt.data && typeof evt.data === 'object') {
+            downloadSummary = evt.data as Record<string, unknown>
+          }
+        }
         if (evt.type === 'result' || evt.type === 'error') ended = true
         if (sender.isDestroyed()) return
         if (evt.type === 'result') {
@@ -451,6 +546,19 @@ export function registerEngineIpc(): void {
     // 终态兜底：脚本角色没发 result/error 时，由这里补发一条（保证事件流必有结尾）
     void handle.promise.then((outcome) => {
       RUNNING.delete(taskId)
+      if (productDownloadLog) {
+        const counts = Object.fromEntries(
+          (['total', 'success', 'failed', 'skipped'] as const)
+            .map((key) => [key, downloadSummary?.[key]] as const)
+            .filter(([, count]) => Number.isSafeInteger(count))
+        )
+        appendProductDownloadLog(productDownloadLog, {
+          stage: 'download_queue_finished', taskId, ok: outcome.ok, exitCode: outcome.code,
+          canceled: outcome.canceled === true || downloadSummary?.canceled === true,
+          ...counts,
+          ...(!outcome.ok && !outcome.canceled && !downloadSummary ? { reason: '下载队列进程失败' } : {})
+        })
+      }
       if (ended || sender.isDestroyed()) return
       if (outcome.canceled) {
         sender.send('engine:event', { taskId, type: 'error', message: '任务已被取消' })

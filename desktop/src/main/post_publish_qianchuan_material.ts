@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { createReadStream, mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { getClientPaths, getDownloadDir } from './app-dirs'
+import { failActiveMaterialDownload, reportMaterialDownloadFile, startMaterialDownload, updateMaterialDownload } from './assets'
 import { getCartVideoDownloadStatus, getPromotionVideoQuota, scheduleCartVideoTopUp } from './baiying_batch'
 import { runEngineCommand, runScript } from './engine'
 import { queryPlayableVideos, resolveAuthorizedAweme } from './qianchuan_api'
@@ -200,6 +201,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
   if ([38, 39].includes(id)) return { ok: false, started: false, error: '此历史发布队列不参与素材编排' }
   if (activeQueueIds.has(id)) return { ok: true, started: false, reason: '本进程中该发布任务已在编排' }
   activeQueueIds.add(id)
+  const downloadId = `postPublish:${id}`
   const canPrepare = (): Promise<boolean> => target ? Promise.resolve(true) : enabled()
   try {
     const initial = await stateCommand(
@@ -384,12 +386,21 @@ export async function runPostPublishQianchuanMaterialForQueue(
       return { ok: true, status, reason, manualDownloadCheckpoint }
     }
 
+    startMaterialDownload({ id: downloadId, source: 'postPublish', accountId, productId, status: 'preparing' })
+    let accountName: string
     let resolvedAweme: { advertiserId: string; awemeId: string; awemeName: string }
     try {
-      resolvedAweme = await resolveAuthorizedAweme(advertiserId, String(binding['douyin_id'] ?? ''))
+      const listed = await runEngineCommand('account_manager.py', ['account-list'])
+      if (!listed.ok) throw new Error(listed.error ?? '读取发布任务账号失败')
+      const account = rows(object(listed.result)['accounts']).find(row => Number(row['id']) === accountId)
+      if (!account) throw new Error(`发布任务账号 ${accountId} 不存在`)
+      accountName = String(account['name'] ?? '').trim() || `账号-${accountId}`
+      updateMaterialDownload(downloadId, { accountName })
+      resolvedAweme = await resolveAuthorizedAweme(advertiserId, String(account['douyin_id'] ?? ''))
     } catch (error) {
       const reason = `千川授权预检未通过：${error instanceof Error ? error.message : String(error)}` +
         (baiyingRecoveryError ? `；百应同款素材补采失败：${baiyingRecoveryError}` : '')
+      failActiveMaterialDownload(downloadId, reason)
       await saveStatus(id, 'blocked_auth', reason, { stage: 'authorization_preflight' })
       return { ok: false, status: 'blocked_auth', error: reason }
     }
@@ -407,23 +418,25 @@ export async function runPostPublishQianchuanMaterialForQueue(
     } catch (error) {
       const reason = `千川视频查询失败：${error instanceof Error ? error.message : String(error)}`
       const authFailure = /授权|access.?token|token.*过期|无权限|not authorized/i.test(reason)
+      failActiveMaterialDownload(downloadId, reason)
       await saveStatus(id, authFailure ? 'blocked_auth' : 'failed_query', reason, { stage: 'video_query' })
       return { ok: false, status: authFailure ? 'blocked_auth' : 'failed_query', error: reason }
     }
     if (!videos.length) {
       const reason = '千川接口在已授权抖音号与商品 ID 下没有返回可下载 HTTPS 视频。'
+      updateMaterialDownload(downloadId, { status: 'skipped', reason })
       await saveStatus(id, 'skipped_no_video', reason, { stage: 'video_query', videoCount: 0 })
       return { ok: true, status: 'skipped_no_video', reason }
     }
 
     if (!await canPrepare()) {
       const reason = '下载任务创建前检测到全局开关已关闭；未发起下载。'
+      updateMaterialDownload(downloadId, { status: 'skipped', reason })
       await saveStatus(id, 'disabled', reason, { stage: 'feature_disabled', videoCount: videos.length })
       return { ok: true, status: 'disabled', reason }
     }
 
-    const accountName = safePathSegment(binding['account_name'], `账号-${accountId}`)
-    const folder = join(getDownloadDir(), accountName, dayFolder(), productId)
+    const folder = join(getDownloadDir(), safePathSegment(accountName, `账号-${accountId}`), dayFolder(), productId)
     mkdirSync(folder, { recursive: true })
     const timestamp = dateStamp()
     const tasks = videos.map((video, index) => {
@@ -441,7 +454,11 @@ export async function runPostPublishQianchuanMaterialForQueue(
     await saveStatus(id, 'running', `开始下载 ${tasks.length} 条；重试上限为每条 2 次（最多 3 次尝试）。`, {
       stage: 'download_started', videoCount: videos.length
     })
-    const taskPaths = new Map(tasks.map((task) => [task.id, resolve(task.dest).toLowerCase()]))
+    const taskFiles = new Map(tasks.map((task, index) => [task.id, { path: resolve(task.dest).toLowerCase(), index: index + 1 }]))
+    const registeredDownloads = new Set<string>()
+    const registrationWarnings = new Set<string>()
+    let downloadIssue = ''
+    updateMaterialDownload(downloadId, { status: 'queued', targetCount: tasks.length })
     const earlyJobs: Json[] = []
     let enqueueTail = Promise.resolve()
     const downloadHandle = runScript('download_queue.py', {
@@ -450,12 +467,26 @@ export async function runPostPublishQianchuanMaterialForQueue(
       stdinJson: tasks,
       onEvent: (event) => {
         const data = object(event)
-        const path = taskPaths.get(String(data['tid'] ?? ''))
-        if (data['type'] !== 'task' || data['status'] !== 'success' || !path) return
+        const tid = String(data['tid'] ?? '')
+        const file = taskFiles.get(tid)
+        if (!file) return
+        if (data['type'] === 'asset_registration_warning') {
+          registrationWarnings.add(tid)
+          downloadIssue ||= String(data['message'] ?? '素材登记待核查')
+        }
+        reportMaterialDownloadFile(downloadId, data, file.index, tasks.length)
+        if (data['type'] !== 'task') return
+        if (data['status'] === 'failed') downloadIssue ||= String(data['message'] ?? '视频下载失败')
+        if (data['status'] !== 'success') return
+        // 下载器在登记完成后才发成功事件，登记异常会先发单独警告。
+        if (!registrationWarnings.has(tid)) {
+          registeredDownloads.add(tid)
+          updateMaterialDownload(downloadId, { completedCount: registeredDownloads.size })
+        }
         enqueueTail = enqueueTail.then(async () => {
           if (!await canPrepare()) return
           if (earlyJobs.length >= remaining) return
-          const assets = await findReusableAssets(new Set([path]), 1)
+          const assets = await findReusableAssets(new Set([file.path]), 1)
           if (!assets.length) return
           const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
             principalAccountId, advertiserId, assets)
@@ -467,11 +498,28 @@ export async function runPostPublishQianchuanMaterialForQueue(
       }
     })
     const downloadOutcome = await downloadHandle.promise
-    await enqueueTail
     const result = object(downloadOutcome.result)
     const stats = object(result['data'] ?? result)
     const failedCount = Math.max(0, Number(stats['failed'] ?? (downloadOutcome.ok ? 0 : tasks.length)))
-    const expectedPaths = new Set(taskPaths.values())
+    const completedCount = registeredDownloads.size
+    let downloadStatus: 'completed' | 'partial' | 'skipped' | 'failed' = 'failed'
+    let downloadReason = downloadIssue || downloadOutcome.error || '本轮没有确认新入库的视频'
+    if (completedCount === tasks.length) {
+      downloadStatus = 'completed'
+      downloadReason = ''
+    } else if (completedCount > 0) {
+      downloadStatus = 'partial'
+      downloadReason = downloadIssue || `${tasks.length - completedCount} 条未确认新增入库`
+    } else if (downloadOutcome.ok && Number(stats['skipped']) === tasks.length) {
+      downloadStatus = 'skipped'
+      downloadReason = '本轮文件已存在或被去重跳过'
+    }
+    updateMaterialDownload(downloadId, {
+      status: downloadStatus, reason: downloadReason, completedCount,
+      fileIndex: undefined, fileTotal: undefined, filePercent: undefined
+    })
+    await enqueueTail
+    const expectedPaths = new Set([...taskFiles.values()].map(file => file.path))
 
     if (!await canPrepare()) {
       const reason = earlyJobs.length
@@ -532,6 +580,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
     return { ok: true, status: 'awaiting_upload', acceptedCount: accepted, assetIds: acceptedAssetIds, uploadJobIds, reason }
   } catch (error) {
     const reason = `发布后千川素材编排异常：${error instanceof Error ? error.message : String(error)}`
+    failActiveMaterialDownload(downloadId, reason)
     try {
       const existing = object((await stateCommand('get', '--publish-queue-id', String(id)))['run'])
       if (Object.keys(existing).length && existing['status'] === 'running') {

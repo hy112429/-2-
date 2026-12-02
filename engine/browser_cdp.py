@@ -24,7 +24,7 @@ from typing import Any, Callable, Dict, Optional, Sequence
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from playwright.sync_api import (
-    Browser, BrowserContext, Error as PlaywrightError, Page,
+    Browser, BrowserContext, ElementHandle, Error as PlaywrightError, Page,
     TimeoutError as PlaywrightTimeoutError, sync_playwright,
 )
 
@@ -115,7 +115,7 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
   const reactIdentityHints = [];
   const reactStack = [];
   const seen = new Set();
-  let propsHasId = false;
+  let domHasId = false;
   let visited = 0;
   const isProductIdKey = (key) => /^(product|goods|item)[_-]?id$/i.test(String(key || '').replace(/^data-/i, ''));
   const addHint = (target, hint) => {
@@ -128,7 +128,7 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
       const value = String(attribute.value || '').trim();
       if (value && isProductIdKey(key)) {
         addHint(domIdentityHints, `${attribute.name}=${value.slice(0, 48)}`);
-        if (id && value === id) propsHasId = true;
+        if (id && value === id) domHasId = true;
       }
     }
     const propsKey = Object.keys(node).find((key) => key.startsWith('__reactProps$'));
@@ -147,12 +147,12 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
       if (isProductIdKey(key) && (typeof child === 'string' || typeof child === 'number')) {
         const hint = `${key}=${String(child).slice(0, 48)}`;
         addHint(reactIdentityHints, hint);
-        if (id && String(child) === id) propsHasId = true;
       }
       if (child && typeof child === 'object') reactStack.push(child);
     }
   }
   const rowText = normalize(element.innerText || element.textContent || '');
+  const rowKey = String(element.getAttribute('data-row-key') || element.getAttribute('data-id') || '').trim();
   const unavailablePattern = /暂无库存|无库存|库存不足|已售罄|售罄|缺货|已下架|暂不可带货|暂不可带|不可带货|不可加车|暂不可添加/;
   const statusHints = [];
   const addStatusHint = (value) => {
@@ -189,12 +189,13 @@ BAIYING_ROW_METADATA_SCRIPT = r"""(element, expected) => {
     return visiblePrefix.length >= titlePrefixLength && compactTitle.startsWith(visiblePrefix);
   };
   return {
-    matchesProductId: Boolean(id && propsHasId),
+    // React props may include the current query even on a different product row.
+    matchesProductId: Boolean(id && (domHasId || rowKey === id)),
     matchesProductTitle: Boolean(title && nodes.some((node) =>
       matchesTitleText(node.getAttribute?.('title')) ||
       matchesTitleText(node.getAttribute?.('aria-label')) ||
       matchesTitleText(node.innerText || node.textContent || ''))),
-    rowKey: element.getAttribute('data-row-key') || element.getAttribute('data-id') || '',
+    rowKey,
     rowText: rowText.slice(0, 180),
     statusHints,
     identityHints,
@@ -310,6 +311,10 @@ class BaiyingCollectorPageBlocked(RuntimeError):
         super().__init__(f"BAIYING_COLLECTOR_PAGE_BLOCKED：{message}")
 
 
+class _BaiyingCollectorLandingMismatch(BaiyingCollectorPageBlocked):
+    """直达地址已失效，且页面未提示登录、验证或权限问题。"""
+
+
 class CandidateDetailClickBlockedError(RuntimeError):
     """商品身份已确认，但当前商品详情入口不可安全点击；可复核原行后跳过单品。"""
 
@@ -388,6 +393,14 @@ def _row_identity_product_ids(identity_hints: Any) -> set[str]:
     return product_ids
 
 
+def _baiying_cart_row_ids(row: Dict[str, Any]) -> set[str]:
+    row_key = str(row.get("rowKey") or "").strip()
+    if re.fullmatch(r"\d{16,20}", row_key):
+        return {row_key}
+    hints = row.get("domIdentityHints") if "domIdentityHints" in row else row.get("identityHints")
+    return _row_identity_product_ids(hints)
+
+
 def _baiying_row_skip_reason(product_id: str, rows: Sequence[Dict[str, Any]]) -> str:
     """只在可见行 DOM 身份明确冲突或明确无库存时返回业务跳过原因。"""
     visible_rows = [row for row in rows if isinstance(row, dict)]
@@ -401,20 +414,10 @@ def _baiying_row_skip_reason(product_id: str, rows: Sequence[Dict[str, Any]]) ->
             markers = sorted({unavailable[index] for index, row in enumerate(visible_rows) if row.get("matchesProductId") is True})
             return "目标商品行明确显示不可加车状态：" + "、".join(markers)
         return ""
-    row_ids = [
-        _row_identity_product_ids(
-            row.get("domIdentityHints") or row.get("identityHints")
-        )
-        for row in visible_rows
-    ]
+    row_ids = [_baiying_cart_row_ids(row) for row in visible_rows]
     expected = str(product_id or "").strip()
     if title_matches:
-        title_row_ids = [
-            _row_identity_product_ids(
-                row.get("domIdentityHints") or row.get("identityHints")
-            )
-            for row in title_matches
-        ]
+        title_row_ids = [_baiying_cart_row_ids(row) for row in title_matches]
         if title_row_ids and all(ids and expected not in ids for ids in title_row_ids):
             other_ids = sorted({value for ids in title_row_ids for value in ids})
             return "标题匹配行的 DOM 商品 ID 与目标 ID 不符（可见商品 ID：" + "、".join(other_ids[:5]) + "）"
@@ -1900,9 +1903,11 @@ def _locate_baiying_product_row(
     diagnostics: list[str] = []
     sampled_visible_rows = False
     fallback_row: Optional[Dict[str, Any]] = None
+    wrong_row: Optional[WrongBaiyingProductRow] = None
     for selector in BAIYING_CART_ROW_SELECTORS:
         rows = page.locator(selector)
         visible_rows: list[Dict[str, Any]] = []
+        actionable_rows: list[Dict[str, Any]] = []
         visible_count = 0
         row_read_errors: list[str] = []
         for index in range(rows.count()):
@@ -1919,12 +1924,12 @@ def _locate_baiying_product_row(
             candidate_row = {"index": index, "locator": row, **metadata}
             if metadata.get("matchesProductId") or metadata.get("matchesProductTitle"):
                 visible_rows.append(candidate_row)
-            elif fallback_row is None and len(_visible_exact_text(row, "去带货")) == 1:
-                # 百应搜索框已提交完整商品 ID。部分页面版本没有把行内商品 ID
-                # 暴露给 DOM/React；这种情况下以查询返回的首个可操作结果行继续。
-                fallback_row = candidate_row
+            elif len(_visible_exact_text(row, "去带货")) == 1:
+                actionable_rows.append(candidate_row)
 
         if not visible_rows:
+            if fallback_row is None and len(actionable_rows) == 1:
+                fallback_row = actionable_rows[0]
             samples = []
             sample_limit = 2 if visible_count and not sampled_visible_rows else 0
             for index in range(rows.count()):
@@ -1958,6 +1963,7 @@ def _locate_baiying_product_row(
                     skip_exception = _baiying_row_skip_exception(product_id, skip_reason)
                     if not isinstance(skip_exception, WrongBaiyingProductRow):
                         raise skip_exception
+                    wrong_row = skip_exception
             if row_read_errors:
                 diagnostics[-1] += f",读取错误={row_read_errors}"
             continue
@@ -1973,47 +1979,41 @@ def _locate_baiying_product_row(
             if not any(row.get("matchesProductId") for row in visible_rows):
                 actionable_rows = [row for row in visible_rows
                                    if len(_visible_exact_text(row["locator"], "去带货")) == 1]
-                if actionable_rows:
+                if len(actionable_rows) == 1:
                     selected = actionable_rows[0]
                 else:
                     selected = None
             else:
                 selected = None
-            if selected is not None:
-                row_key = str(selected.get("rowKey") or "未提供")[:48]
-                return selected["locator"], (
-                    f"百应已按商品 ID 查询；沿用当前可操作结果行，不再要求行身份唯一匹配；rowKey={row_key}"
-                )
-            row_samples = [
-                {
-                    "rowKey": str(row.get("rowKey") or "无")[:32],
-                    "text": str(row.get("rowText") or "无文本")[:72],
-                    "identityHints": (row.get("identityHints") or [])[:2],
-                }
-                for row in visible_rows[:5]
-            ]
-            skip_reason = _baiying_row_skip_reason(product_id, visible_rows)
-            if skip_reason:
-                raise _baiying_row_skip_exception(product_id, skip_reason) from error
-            raise RuntimeError(
-                f"百应商品行无法唯一匹配：{error}；候选行数 {len(visible_rows)}，"
-                f"商品 ID 命中 {sum(bool(row.get('matchesProductId')) for row in visible_rows)}，"
-                f"标题命中 {sum(bool(row.get('matchesProductTitle')) for row in visible_rows)}，"
-                f"候选行样本={row_samples}"
-            ) from error
+            if selected is None:
+                row_samples = [
+                    {
+                        "rowKey": str(row.get("rowKey") or "无")[:32],
+                        "text": str(row.get("rowText") or "无文本")[:72],
+                        "identityHints": (row.get("identityHints") or [])[:2],
+                    }
+                    for row in visible_rows[:5]
+                ]
+                skip_reason = _baiying_row_skip_reason(product_id, visible_rows)
+                if skip_reason:
+                    raise _baiying_row_skip_exception(product_id, skip_reason) from error
+                raise RuntimeError(
+                    f"百应商品行无法唯一匹配：{error}；候选行数 {len(visible_rows)}，"
+                    f"商品 ID 命中 {sum(bool(row.get('matchesProductId')) for row in visible_rows)}，"
+                    f"标题命中 {sum(bool(row.get('matchesProductTitle')) for row in visible_rows)}，"
+                    f"候选行样本={row_samples}"
+                ) from error
 
+        selected_ids = _baiying_cart_row_ids(selected)
+        if selected_ids and product_id not in selected_ids:
+            raise WrongBaiyingProductRow(
+                product_id,
+                "可见商品行标识与目标商品 ID 不符（可见商品 ID：" + "、".join(sorted(selected_ids)[:5]) + "）",
+            )
         if require_exact_product_id and not selected.get("matchesProductId"):
             raise WrongBaiyingProductRow(
                 product_id,
                 "选品车查询结果仅匹配商品标题，未暴露与目标一致的商品 ID；拒绝按标题确认加车",
-            )
-        selected_ids = _row_identity_product_ids(
-            selected.get("domIdentityHints") if "domIdentityHints" in selected else selected.get("identityHints")
-        )
-        if selected.get("matchesProductTitle") and not selected.get("matchesProductId") and selected_ids and product_id not in selected_ids:
-            row_key = str(selected.get("rowKey") or "未提供")[:48]
-            return selected["locator"], (
-                f"百应已按商品 ID 查询；沿用当前标题结果行，不再重复核对行内 DOM ID；rowKey={row_key}"
             )
         unavailable_reason = _baiying_row_unavailable_reason(selected)
         if unavailable_reason:
@@ -2022,7 +2022,15 @@ def _locate_baiying_product_row(
         row_key = str(selected.get("rowKey") or "未提供")[:48]
         return selected["locator"], f"按{identity}命中 1 行；候选行数 {len(visible_rows)}；rowKey={row_key}"
 
+    if wrong_row is not None:
+        raise wrong_row
     if fallback_row is not None:
+        fallback_ids = _baiying_cart_row_ids(fallback_row)
+        if fallback_ids and product_id not in fallback_ids:
+            raise WrongBaiyingProductRow(
+                product_id,
+                "候选商品行标识与目标商品 ID 不符（可见商品 ID：" + "、".join(sorted(fallback_ids)[:5]) + "）",
+            )
         if require_exact_product_id:
             raise WrongBaiyingProductRow(
                 product_id,
@@ -2030,7 +2038,7 @@ def _locate_baiying_product_row(
             )
         row_key = str(fallback_row.get("rowKey") or "未提供")[:48]
         return fallback_row["locator"], (
-            f"按商品 ID 查询后采用百应当前结果行；不再要求页面重复暴露商品 ID；rowKey={row_key}"
+            f"按商品 ID 查询后采用唯一可操作的可见结果行；rowKey={row_key}"
         )
     raise RuntimeError("百应按商品 ID 查询后没有可操作的结果行；诊断：" + "；".join(diagnostics[:3]))
 
@@ -2206,10 +2214,14 @@ def _check_baiying_publish_cart_page(page: Page) -> None:
         raise RuntimeError(f"百应选品车出现平台提示：{_safe_diagnostic_text(text, 250)}；未继续投稿")
 
 
-def _baiying_publish_cart_search_field(page: Page, product_id: str) -> Any:
+class BaiyingPublishCartSearchTimeout(RuntimeError):
+    pass
+
+
+def _baiying_publish_cart_search_field(page: Page, product_id: str, wait_seconds: int = 15) -> Any:
     _check_baiying_publish_cart_page(page)
     last_error: Optional[RuntimeError] = None
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
         try:
             return _baiying_product_search_field(page, product_id)
@@ -2217,7 +2229,9 @@ def _baiying_publish_cart_search_field(page: Page, product_id: str) -> Any:
             last_error = error
             page.wait_for_timeout(250)
     _check_baiying_publish_cart_page(page)
-    raise RuntimeError(str(last_error or "百应选品车搜索框等待超时；未继续投稿")) from last_error
+    raise BaiyingPublishCartSearchTimeout(
+        str(last_error or "百应选品车搜索框等待超时；未继续投稿")
+    ) from last_error
 
 
 def _baiying_publish_cart_query_control(search_field: Any) -> Any:
@@ -2352,29 +2366,41 @@ def _copy_baiying_product_link(
             cart_page = context.new_page()
             cart_page.goto(BAIYING_SELECTION_CART_URL, wait_until="commit", timeout=45_000)
             cart_page.bring_to_front()
-    search_field = _baiying_publish_cart_search_field(cart_page, product_id)
+    def reload_cart_search(reason: str) -> Any:
+        _report_operation_progress(
+            progress, "刷新百应选品车",
+            message=f"刷新一次后重查同一商品：{reason}",
+            product_id=product_id, product_title=product_title,
+        )
+        navigation = cart_page.reload(wait_until="domcontentloaded", timeout=15_000)
+        if navigation is not None and not navigation.ok:
+            raise RuntimeError(f"选品车刷新返回 HTTP {navigation.status}；未再次查询")
+        return _baiying_publish_cart_search_field(cart_page, product_id, wait_seconds=20)
+
+    reload_reason: Optional[str] = None
+    try:
+        search_field = _baiying_publish_cart_search_field(cart_page, product_id)
+    except BaiyingPublishCartSearchTimeout as error:
+        reload_reason = _safe_diagnostic_text(error, 260)
+        try:
+            search_field = reload_cart_search(reload_reason)
+        except (RuntimeError, PlaywrightError) as refresh_error:
+            raise PublishSubmissionError(
+                f"选品车刷新后未能取得搜索框：{_safe_diagnostic_text(refresh_error, 260)}；首次：{reload_reason}",
+                False,
+            ) from refresh_error
     before_query_snapshot = _baiying_row_snapshot(cart_page, max_rows=0)
     selected_row = None
     row_diagnostics = ""
     last_row_error: Optional[Exception] = None
     wrong_row_error: Optional[WrongBaiyingProductRow] = None
     attempts = BAIYING_PUBLISH_VERIFY_RECHECKS + 1
-    reload_reason: Optional[str] = None
     for query_attempt in range(1, attempts + 1):
         query_issue = _query_baiying_publish_cart(cart_page, search_field, product_id)
         if query_issue and reload_reason is None:
             reload_reason = query_issue
-            _report_operation_progress(
-                progress, "刷新百应选品车",
-                message=f"未观察到查询请求，刷新一次后重查同一商品。{reload_reason}",
-                product_id=product_id,
-                product_title=product_title,
-            )
             try:
-                navigation = cart_page.reload(wait_until="domcontentloaded", timeout=15_000)
-                if navigation is not None and not navigation.ok:
-                    raise RuntimeError(f"选品车刷新返回 HTTP {navigation.status}；未再次查询")
-                search_field = _baiying_publish_cart_search_field(cart_page, product_id)
+                search_field = reload_cart_search(reload_reason)
                 query_issue = _query_baiying_publish_cart(cart_page, search_field, product_id)
             except CandidateCartSkip:
                 raise
@@ -5971,6 +5997,9 @@ def run_watch(profile_path: Path) -> int:
                             emit({"type": "result", "id": command_id, **result})
                         except Exception as error:
                             emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
+                    elif action == "check-web-login":
+                        state = check_web_login(context, browser, command.get("platform"))
+                        emit({"type": "result", "id": command_id, "ok": True, **state})
                     elif action == "run-selection" and command.get("historicalCartRecheck") is True:
                         try:
                             product_id = str(command.get("productId") or "")
@@ -6166,7 +6195,7 @@ def wait_for_selection_page_ready(
     progress_context: str = "等待商品类目及带货/商品信息筛选项",
     collector_preflight: bool = False,
 ) -> bool:
-    """等待百应选品页完成筛选区渲染；不点击控件、不重载页面。"""
+    """等待百应选品页完成筛选区渲染，收起已知顶部菜单后才允许动筛选。"""
     timeout_seconds = max(1, math.ceil(timeout_ms / 1000))
     started_at = time.monotonic()
     last_progress_at = started_at - 1.0
@@ -6188,6 +6217,7 @@ def wait_for_selection_page_ready(
                 timeout=timeout_ms,
                 polling=CATEGORY_PAGE_POLLING_MS,
             )
+            _dismiss_baiying_selection_top_menu(page)
             return True
         except PlaywrightTimeoutError:
             return False
@@ -6206,6 +6236,7 @@ def wait_for_selection_page_ready(
         if ready:
             if collector_preflight:
                 _require_baiying_collector_landing(page)
+            _dismiss_baiying_selection_top_menu(page)
             if progress is not None:
                 elapsed_seconds = max(0, math.ceil(time.monotonic() - started_at))
                 _report_operation_progress(
@@ -6440,6 +6471,47 @@ def _goto_login_check_page(page: Page, url: str, wait_until: str, timeout_ms: in
     return None
 
 
+def check_web_login(context: BrowserContext, browser: Browser, platform: Any) -> Dict[str, str]:
+    """在单独的后台标签只读核对网页登录状态，然后关闭这个标签。"""
+    if platform == "baiying":
+        url = BAIYING_LOGIN_CHECK_URL
+
+        def read_state(page: Page) -> Dict[str, str]:
+            location = urlparse(page.url)
+            if location.scheme != "https" or location.hostname not in {
+                "buyin.jinritemai.com", "buyin.douyinec.com", "passport.douyin.com", "sso.jinritemai.com",
+            }:
+                return {"state": "unknown", "message": "页面没有停留在可确认的百应登录入口或工作台。"}
+            return _login_page_state(page, "baiying")
+    elif platform == "qianchuan":
+        from qianchuan_browser import QIANCHUAN_HOST, qianchuan_web_login_state
+
+        url = f"https://{QIANCHUAN_HOST}/dashboard"
+        read_state = qianchuan_web_login_state
+    else:
+        return {"state": "unknown", "message": "不支持的登录检测平台。"}
+
+    page: Optional[Page] = None
+    try:
+        page = _create_background_page(context, browser)
+        setattr(page, "_touguang_skip_baiying_capture", True)
+        _goto_login_check_page(page, url, wait_until="commit")
+        deadline = time.monotonic() + 8
+        while True:
+            state = read_state(page)
+            if state["state"] in {"logged_in", "verification_required"} or time.monotonic() >= deadline:
+                return state
+            page.wait_for_timeout(400)
+    except Exception:
+        return {"state": "unknown", "message": "网页登录检测未完成，请检查浏览器或网络后重试。"}
+    finally:
+        if page is not None:
+            try:
+                page.close()
+            except Exception:
+                pass
+
+
 def wait_for_baiying_login_interface(page: Page, timeout_ms: int = 15_000) -> bool:
     """登录预检等待百应筛选工作台或新版工作台导航，不等候单一旧版筛选 DOM。"""
     try:
@@ -6467,9 +6539,11 @@ def wait_for_baiying_login_interface(page: Page, timeout_ms: int = 15_000) -> bo
 
 def _check_baiying_login(page: Page) -> Dict[str, str]:
     try:
-        _navigate_to_baiying_selection_library(
-            page, wait_until="commit", timeout_ms=45_000, keep_current_page=True
-        )
+        opened_directly = _try_open_existing_baiying_selection_link(page.context, page, progress=None)
+        if not opened_directly:
+            _navigate_to_baiying_selection_library(
+                page, wait_until="commit", timeout_ms=45_000, keep_current_page=True
+            )
     except Exception as error:
         state = _login_page_state(page, "baiying")
         if state["state"] in {"login_required", "verification_required"}:
@@ -6483,7 +6557,7 @@ def _check_baiying_login(page: Page) -> Dict[str, str]:
         return state
     try:
         _require_baiying_collector_access(page)
-        ready = wait_for_selection_page_ready(
+        ready = opened_directly or wait_for_selection_page_ready(
             page,
             timeout_ms=15_000,
             progress_context="等待百应选品页筛选控件，确认该账号可以开始选品",
@@ -6617,6 +6691,13 @@ def _is_baiying_selection_square(url: str) -> bool:
         return False
 
 
+def _has_baiying_selection_entry(url: str) -> bool:
+    # 百应可只生成 universal_page_params_id，btm_show_id 不是选品广场的入口条件。
+    return _is_baiying_selection_square(url) and bool(
+        parse_qs(urlparse(url).query).get("universal_page_params_id")
+    )
+
+
 def _baiying_navigation_location(page: Page) -> str:
     try:
         current = urlparse(page.url)
@@ -6640,7 +6721,7 @@ def _require_baiying_collector_landing(page: Page, response: Any = None) -> None
     if current.hostname == "www.douyinec.com" and current.path in {"", "/"}:
         raise BaiyingCollectorPageBlocked("百应选品广场跳到了抖音电商首页，请确认采集账号能打开百应选品广场。")
     _require_baiying_collector_access(page)
-    raise BaiyingCollectorPageBlocked(
+    raise _BaiyingCollectorLandingMismatch(
         f"页面停在 {current.hostname or '空白页'}，未进入百应选品广场，请检查采集账号的选品入口。"
     )
 
@@ -6652,6 +6733,143 @@ def _require_baiying_collector_access(page: Page) -> None:
     permissions = re.compile(r"^(?:暂无访问权限|没有访问权限|您没有访问权限|无权访问该页面|权限不足)[。！!]?$")
     if page.get_by_text(permissions).first.is_visible():
         raise BaiyingCollectorPageBlocked("百应页面提示没有选品权限，请核对采集账号的访问权限。")
+
+
+def _baiying_navigation_click_detail(error: PlaywrightError) -> str:
+    # 只记录已知点击状态，Playwright 原文可能包含页面的完整链接或节点属性。
+    details = {
+        "intercepts pointer events": "有其他元素挡住了点击位置",
+        "element was detached from the DOM": "菜单元素在等待点击时脱离页面",
+        "element is not visible": "菜单项在等待点击时不可见",
+        "element is not stable": "菜单项位置未稳定",
+        "element is not enabled": "菜单项尚不可用",
+        "element is outside of the viewport": "菜单项未进入可视区域",
+    }
+    for line in reversed(str(error).splitlines()):
+        for marker, detail in details.items():
+            if marker in line:
+                return f"，{detail}"
+    return ""
+
+
+def _baiying_workbench_blank_point(page: Page, point: Optional[Dict[str, int]] = None) -> Optional[Dict[str, int]]:
+    result = page.evaluate("""({previous, selectionSquare}) => {
+      const modal = 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]';
+      if ([...document.querySelectorAll(modal)].some(node =>
+        node.getClientRects().length && getComputedStyle(node).visibility === 'visible')) return null;
+      const interactive = '.auxo-layout-sider, .auxo-dropdown-menu, .headerNav__submenu-column-wrapper, .headerNav, nav, header, footer, button, a, input, textarea, select, label, '
+        + 'summary, iframe, video, audio, canvas, [tabindex], [contenteditable], [onclick], [aria-haspopup], '
+        + '[role]:not([role="main"]):not([role="region"]):not([role="presentation"]):not([role="none"])';
+      const safe = ({x, y}) => {
+        const hit = document.elementFromPoint(x, y);
+        if (!hit || !hit.matches('div, main, section, article, body, html') || hit.closest(interactive) ||
+            [...hit.childNodes].some(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim())) return false;
+        for (let node = hit; node; node = node.parentElement) {
+          if (node.onclick || node.onpointerdown || node.onmousedown ||
+              ['pointer', 'text'].includes(getComputedStyle(node).cursor)) return false;
+        }
+        return true;
+      };
+      if (previous) return safe(previous) ? previous : null;
+      if (selectionSquare) {
+        const width = document.documentElement.clientWidth;
+        const height = document.documentElement.clientHeight;
+        const menuBottom = Math.max(0, ...[...document.querySelectorAll(
+          '.auxo-dropdown-menu:has(.headerNav__submenu-column-wrapper)'
+        )].filter(menu => menu.getClientRects().length && getComputedStyle(menu).visibility === 'visible')
+          .map(menu => menu.getBoundingClientRect().bottom));
+        const gap = height - Math.max(height * .88, menuBottom + 6);
+        if (gap >= 12) {
+          // 广场菜单下方的左侧留白较窄。按内容区尺寸找点，避开底部滚动条。
+          for (const ratio of [.3, .56, .8]) {
+            const y = Math.floor(height - gap * ratio);
+            for (const x of [Math.floor(width * .045), 36, 20, 12]) {
+              const point = {x, y};
+              if (x < width && safe(point)) return point;
+            }
+          }
+        }
+      }
+      // 顶部菜单可能覆盖八成以上的视口，优先寻找底部及页面边缘的真实空白。
+      for (const y of [.98, .95, .92, .87, .82, .63, .43]) for (const x of [.98, .92, .82, .68, .5, .29, .02]) {
+        const point = {x: Math.floor(innerWidth * x), y: Math.floor(innerHeight * y)};
+        if (safe(point)) return point;
+      }
+      return null;
+    }""", {"previous": point, "selectionSquare": _is_baiying_selection_square(page.url)})
+    return result if isinstance(result, dict) else None
+
+
+_BAIYING_SELECTION_TOP_MENU_OPEN = """() => {
+  const trigger = document.querySelector('.headerNav-item.xuanpin .auxo-dropdown-trigger.auxo-dropdown-open');
+  if (trigger?.getClientRects().length) return true;
+  return [...document.querySelectorAll('.auxo-dropdown-menu:has(.headerNav__submenu-column-wrapper)')].some(menu => {
+    const rect = menu.getBoundingClientRect();
+    const style = getComputedStyle(menu);
+    return rect.width > 0 && rect.height > 0 && rect.bottom > 0 && rect.right > 0 &&
+      rect.top < innerHeight && rect.left < innerWidth && style.visibility === 'visible' &&
+      style.pointerEvents !== 'none' && menu.innerText.includes('选品广场');
+  });
+}"""
+
+
+def _dismiss_baiying_selection_top_menu(page: Page) -> None:
+    original_url = page.url
+    if not isinstance(original_url, str) or not _is_baiying_selection_square(original_url):
+        return
+    if page.evaluate(_BAIYING_SELECTION_TOP_MENU_OPEN) is not True:
+        return
+
+    def wait_for_menu_to_close(timeout: int) -> bool:
+        try:
+            page.wait_for_function(f"() => !({_BAIYING_SELECTION_TOP_MENU_OPEN})()", timeout=timeout, polling=50)
+        except PlaywrightTimeoutError:
+            return False
+        _require_baiying_collector_access(page)
+        return page.url == original_url
+
+    _require_baiying_collector_access(page)
+    point = _baiying_workbench_blank_point(page)
+    if point is not None and page.url == original_url:
+        page.mouse.move(point["x"], point["y"])
+        if wait_for_menu_to_close(400):
+            return
+        _require_baiying_collector_access(page)
+        if page.url == original_url and _baiying_workbench_blank_point(page, point) == point:
+            page.mouse.click(point["x"], point["y"])
+            if wait_for_menu_to_close(1_000):
+                return
+    _require_baiying_collector_access(page)
+    raise BaiyingCollectorPageBlocked("百应顶部「选品」菜单遮住了广场筛选区，未能安全收起。")
+
+
+def _recover_baiying_workbench_navigation_click(page: Page, item: Any) -> bool:
+    workbench = urlparse(BAIYING_WORKBENCH_URL)
+    original_url = page.url
+    location = urlparse(original_url)
+    if (location.scheme, location.netloc, location.path.rstrip("/")) != (
+        workbench.scheme, workbench.netloc, workbench.path.rstrip("/")
+    ):
+        return False
+    try:
+        point = _baiying_workbench_blank_point(page)
+        if point is None:
+            return False
+        page.mouse.move(point["x"], point["y"])
+        try:
+            item.click(trial=True, timeout=750)
+        except PlaywrightTimeoutError as error:
+            if ("intercepts pointer events" not in str(error) or page.url != original_url
+                    or _baiying_workbench_blank_point(page, point) != point or page.url != original_url):
+                return False
+            page.mouse.click(point["x"], point["y"])
+            _require_baiying_collector_access(page)
+            item.click(trial=True, timeout=1_500)
+        _require_baiying_collector_access(page)
+        return page.url == original_url
+    except PlaywrightError:
+        _require_baiying_collector_access(page)
+        return False
 
 
 def _navigate_to_baiying_selection_library(
@@ -6700,7 +6918,10 @@ def _navigate_to_baiying_selection_library(
             f"百应工作台未显示「选品」导航。当前页面：{_baiying_navigation_location(page)}。"
         )
 
-    def click_unique_navigation_item(text: str) -> None:
+    def unique_navigation_item(text: str) -> Any:
+        header_item = page.locator(".headerNav-item.xuanpin .headerNav-item__name:visible").first
+        if text == "选品" and header_item.is_visible() is True:
+            return header_item
         for role in ("link", "button", "menuitem", "tab"):
             locator = page.get_by_role(role, name=text, exact=True)
             matches = []
@@ -6712,8 +6933,7 @@ def _navigate_to_baiying_selection_library(
                 except Exception:
                     continue
             if len(matches) == 1:
-                matches[0].click(timeout=10_000, no_wait_after=True)
-                return
+                return matches[0]
             if len(matches) > 1:
                 break
         matches = visible_exact_text(text)
@@ -6721,18 +6941,92 @@ def _navigate_to_baiying_selection_library(
             raise BaiyingCollectorPageBlocked(
                 f"百应工作台导航项「{text}」可见数量为 {len(matches)}。当前页面：{_baiying_navigation_location(page)}。"
             )
-        matches[0].click(timeout=10_000, no_wait_after=True)
+        return matches[0]
 
+    def wait_for_landing(popups: list[Page], wait_ms: int) -> Optional[Page]:
+        deadline = time.monotonic() + wait_ms / 1000
+        while True:
+            live_pages = [candidate for candidate in (page, *popups) if not candidate.is_closed()]
+            for candidate in live_pages:
+                if _is_baiying_selection_square(candidate.url):
+                    return candidate
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if remaining_ms <= 0 or not live_pages:
+                return None
+            try:
+                live_pages[0].wait_for_timeout(min(100, remaining_ms))
+            except PlaywrightError:
+                if not live_pages[0].is_closed():
+                    raise
+
+    def accept_landing(landed: Page) -> Page:
+        if keep_current_page and landed is not page:
+            # 登录预检和搜索恢复的监听仍在原页，只使用本次官方跳转生成的地址。
+            generated_url = landed.url
+            if not _is_baiying_selection_square(generated_url):
+                raise BaiyingCollectorPageBlocked("百应选品广场新标签已离开已核对的页面。")
+            landing_response = page.goto(generated_url, wait_until="commit", timeout=timeout_ms)
+            _require_baiying_collector_landing(page, landing_response)
+            return page
+        return landed
+
+    def close_unused_square_popups(popups: list[Page], selected: Optional[Page]) -> None:
+        for popup in popups:
+            try:
+                if popup is not selected and not popup.is_closed() and _is_baiying_selection_square(popup.url):
+                    popup.close()
+            except PlaywrightError:
+                pass
+
+    first_popups: list[Page] = []
+
+    def on_first_popup(popup: Page) -> None:
+        first_popups.append(popup)
+
+    selected_page: Optional[Page] = None
+    page.on("popup", on_first_popup)
     try:
-        click_unique_navigation_item("选品")
-    except PlaywrightError as error:
-        _require_baiying_collector_access(page)
-        raise BaiyingCollectorPageBlocked(
-            f"点击百应「选品」导航失败（{type(error).__name__}）。当前页面：{_baiying_navigation_location(page)}。"
-        ) from error
+        for attempt in range(2):
+            item = unique_navigation_item("选品")
+            try:
+                if attempt == 0:
+                    try:
+                        item.click(trial=True, timeout=750)
+                    except PlaywrightTimeoutError as error:
+                        # 遮挡立即走恢复；普通渲染延迟继续用正常点击等待。
+                        if "intercepts pointer events" in str(error):
+                            raise
+                item.click(timeout=10_000 if attempt == 0 else 3_000, no_wait_after=True)
+                break
+            except PlaywrightError as error:
+                _require_baiying_collector_access(page)
+                if (attempt == 0 and isinstance(error, PlaywrightTimeoutError) and "intercepts pointer events" in str(error)
+                        and _recover_baiying_workbench_navigation_click(page, item)):
+                    continue
+                detail = _baiying_navigation_click_detail(error)
+                raise BaiyingCollectorPageBlocked(
+                    f"点击百应「选品」导航失败（{type(error).__name__}{detail}）。"
+                    f"当前页面：{_baiying_navigation_location(page)}。"
+                ) from error
 
-    if _is_baiying_selection_square(page.url):
-        return page
+        landed = wait_for_landing(first_popups, min(1_500, timeout_ms))
+        if landed is None and any(not popup.is_closed() for popup in first_popups):
+            landed = wait_for_landing(first_popups, min(15_000, timeout_ms))
+        if landed is not None:
+            selected_page = accept_landing(landed)
+            return selected_page
+        for popup in first_popups:
+            if not popup.is_closed():
+                _require_baiying_collector_access(popup)
+        if page.is_closed():
+            raise BaiyingCollectorPageBlocked("百应工作台标签已关闭，未确认选品广场落地。")
+    finally:
+        try:
+            page.remove_listener("popup", on_first_popup)
+        except PlaywrightError:
+            pass
+        close_unused_square_popups(first_popups, selected_page)
+
     square_items = wait_for_visible("选品广场")
     if not square_items:
         center_items = wait_for_visible("选品中心", wait_ms=2_000)
@@ -6770,33 +7064,18 @@ def _navigate_to_baiying_selection_library(
         click_failure = ""
         page.on("popup", on_popup)
         try:
+            landed = wait_for_landing(popups, 0)
+            if landed is not None:
+                selected_page = accept_landing(landed)
+                return selected_page
             try:
                 item.click(timeout=10_000, no_wait_after=True)
             except PlaywrightError as error:
                 click_failure = _safe_diagnostic_text(str(error).partition("\n")[0] or type(error).__name__, 100)
-            deadline = time.monotonic() + min(15_000, timeout_ms) / 1000
-            while True:
-                live_pages = [candidate for candidate in (page, *popups) if not candidate.is_closed()]
-                landed = next((candidate for candidate in live_pages if _is_baiying_selection_square(candidate.url)), None)
-                if landed is not None:
-                    if keep_current_page and landed is not page:
-                        # 登录预检和搜索恢复的监听仍在原页，只使用这次官方跳转生成的地址。
-                        generated_url = landed.url
-                        if not _is_baiying_selection_square(generated_url):
-                            continue
-                        landing_response = page.goto(generated_url, wait_until="commit", timeout=timeout_ms)
-                        _require_baiying_collector_landing(page, landing_response)
-                        landed = page
-                    selected_page = landed
-                    return selected_page
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0 or not live_pages or (click_failure and not popups):
-                    break
-                try:
-                    live_pages[0].wait_for_timeout(min(200, remaining_ms))
-                except PlaywrightError:
-                    if not live_pages[0].is_closed():
-                        raise
+            landed = wait_for_landing(popups, 0 if click_failure and not popups else min(15_000, timeout_ms))
+            if landed is not None:
+                selected_page = accept_landing(landed)
+                return selected_page
             for candidate in (page, *popups):
                 if not candidate.is_closed():
                     _require_baiying_collector_access(candidate)
@@ -6811,12 +7090,7 @@ def _navigate_to_baiying_selection_library(
                 locations = "、".join(dict.fromkeys(_baiying_navigation_location(candidate) for candidate in popups))
                 step = f"点击或等待跳转失败（{click_failure}）" if click_failure else "点击后未确认目标页面"
                 attempts.append(f"{step}；原标签：{_baiying_navigation_location(page)}；新标签：{locations or '无'}")
-            for popup in popups:
-                try:
-                    if popup is not selected_page and not popup.is_closed() and _is_baiying_selection_square(popup.url):
-                        popup.close()
-                except PlaywrightError:
-                    pass
+            close_unused_square_popups(popups, selected_page)
         if page.is_closed():
             break
     raise BaiyingCollectorPageBlocked(f"百应「选品广场」导航失败。{'；'.join(attempts[-2:])}。")
@@ -6834,6 +7108,36 @@ def _adopt_baiying_selection_popup(original: Page, landed: Page, attached: Optio
             original.close()
     except PlaywrightError:
         pass
+
+
+def _try_open_existing_baiying_selection_link(
+    context: BrowserContext,
+    target: Page,
+    progress: Optional[Callable[[Dict[str, Any]], None]],
+) -> bool:
+    links = set()
+    for page in context.pages:
+        if page is target or page.is_closed():
+            continue
+        url = page.url
+        if _has_baiying_selection_entry(url):
+            links.add(url)
+    if len(links) != 1:
+        return False
+
+    _report_operation_progress(progress, "直达百应选品广场", message="使用该账号已打开的选品广场地址")
+    try:
+        response = target.goto(links.pop(), wait_until="domcontentloaded", timeout=15_000)
+        _require_baiying_collector_landing(target, response)
+        if wait_for_selection_page_ready(target, timeout_ms=15_000, progress=progress, collector_preflight=True):
+            return True
+    except _BaiyingCollectorLandingMismatch:
+        pass
+    except PlaywrightError:
+        if not target.is_closed():
+            _require_baiying_collector_access(target)
+    _report_operation_progress(progress, "打开百应选品广场", message="直达页面未就绪，改用百应官方菜单")
+    return False
 
 
 def find_selection_page(
@@ -6883,8 +7187,7 @@ def find_selection_page(
     for index, original in enumerate(candidates, start=1):
         page = original
         try:
-            current_query = parse_qs(urlparse(page.url).query)
-            if not (current_query.get("btm_show_id") and current_query.get("universal_page_params_id")):
+            if not _has_baiying_selection_entry(page.url):
                 page = _navigate_to_baiying_selection_library(
                     page, wait_until="domcontentloaded", timeout_ms=45_000
                 )
@@ -6979,29 +7282,31 @@ def find_selection_page(
             "打开百应选品广场",
             message="正在打开客户端托管的百应选品页；不会接管手动页面",
         )
-        original = target
-        target = _navigate_to_baiying_selection_library(
-            target,
-            wait_until="commit" if collector_preflight else "domcontentloaded",
-            timeout_ms=45_000,
-        )
-        _adopt_baiying_selection_popup(original, target, attached)
-        if collector_preflight:
-            _require_baiying_collector_landing(target)
-        else:
-            target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
-        if not wait_for_selection_page_ready(
-            target,
-            progress=progress,
-            progress_stage="等待百应筛选控件渲染",
-            progress_context="等待商品类目及带货/商品信息筛选项",
-            collector_preflight=collector_preflight,
-        ):
+        opened_directly = collector_preflight and _try_open_existing_baiying_selection_link(context, target, progress)
+        if not opened_directly:
+            original = target
+            target = _navigate_to_baiying_selection_library(
+                target,
+                wait_until="commit" if collector_preflight else "domcontentloaded",
+                timeout_ms=45_000,
+            )
+            _adopt_baiying_selection_popup(original, target, attached)
             if collector_preflight:
-                raise BaiyingCollectorPageBlocked(
-                    f"已进入百应选品广场，但筛选控件等待超时。当前页面：{_baiying_navigation_location(target)}。"
-                )
-            return None
+                _require_baiying_collector_landing(target)
+            else:
+                target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
+            if not wait_for_selection_page_ready(
+                target,
+                progress=progress,
+                progress_stage="等待百应筛选控件渲染",
+                progress_context="等待商品类目及带货/商品信息筛选项",
+                collector_preflight=collector_preflight,
+            ):
+                if collector_preflight:
+                    raise BaiyingCollectorPageBlocked(
+                        f"已进入百应选品广场，但筛选控件等待超时。当前页面：{_baiying_navigation_location(target)}。"
+                    )
+                return None
         # 页面可能经历重定向或脚本重载，确认就绪后重新打自动化标记。
         target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
         ready = True
@@ -7080,7 +7385,7 @@ def _wait_filter_option_selected(option: Any, timeout_ms: int = 1_000) -> bool:
 
 def _visible_filter_dom_click(element: Any) -> bool:
     """仅对仍在视口布局中的筛选控件或选项派发 DOM click。"""
-    result = element.evaluate("""element => {
+    script = """element => {
       const rect = element.getBoundingClientRect();
       const style = getComputedStyle(element);
       const visible = rect.width > 0 && rect.height > 0 &&
@@ -7088,8 +7393,11 @@ def _visible_filter_dom_click(element: Any) -> bool:
       if (!visible) return false;
       element.click();
       return true;
-    }""", timeout=1_500)
-    return result is True
+    }"""
+    # 重新打开已选筛选项时使用原控件句柄；仅 Locator.evaluate 接受定位超时。
+    if isinstance(element, ElementHandle):
+        return element.evaluate(script) is True
+    return element.evaluate(script, timeout=1_500) is True
 
 
 def _visible_filter_dropdown_has_options(page: Page) -> bool:
@@ -7106,10 +7414,15 @@ def _visible_filter_dropdown_has_options(page: Page) -> bool:
 
 def _click_filter_control(page: Page, control: Any, label: str, expected_open: bool) -> None:
     """短超时点击筛选控件；超时后先核对菜单状态，再决定是否派发 DOM click。"""
+    square = isinstance(page.url, str) and _is_baiying_selection_square(page.url)
+    _dismiss_baiying_selection_top_menu(page)
     try:
-        control.click(force=True, timeout=1_500, no_wait_after=True)
-        return
+        control.click(force=not square, timeout=1_500, no_wait_after=True)
     except Exception as click_error:
+        if square:
+            _require_baiying_collector_landing(page)
+            if "intercepts pointer events" in str(click_error):
+                raise RuntimeError(f"百应筛选控件「{label}」被页面浮层挡住，未继续点击。") from click_error
         expected_state_seen = False
         try:
             expected_state_seen = _visible_filter_dropdown_has_options(page) is expected_open
@@ -7121,6 +7434,8 @@ def _click_filter_control(page: Page, control: Any, label: str, expected_open: b
         fallback_error: Optional[BaseException] = None
         try:
             if _visible_filter_dom_click(control):
+                if square:
+                    _require_baiying_collector_landing(page)
                 return
         except Exception as error:
             fallback_error = error
@@ -7128,6 +7443,8 @@ def _click_filter_control(page: Page, control: Any, label: str, expected_open: b
         raise RuntimeError(
             f"百应筛选控件「{label}」Locator.click 超时，菜单状态未达到预期{detail}；原始错误：{click_error}"
         ) from click_error
+    if square:
+        _require_baiying_collector_landing(page)
 
 
 def _click_filter_option(
@@ -7308,7 +7625,7 @@ def _is_retryable_filter_apply_error(error: BaseException) -> bool:
     )) and ("timeout" in message or "超时" in message or "未确认" in message or "仍打开" in message or "未稳定" in message or "无法定位稳定" in message)
 
 
-def _traffic_boost_option_state(menu: Any, multiple: bool) -> tuple[Any, bool]:
+def _traffic_boost_option_state(menu: Any, multiple: bool, value: str) -> tuple[Any, bool]:
     def is_selected(option: Any) -> bool:
         aria = option.get_attribute("aria-selected", timeout=1_000)
         classes = (option.get_attribute("class", timeout=1_000) or "").split()
@@ -7318,9 +7635,9 @@ def _traffic_boost_option_state(menu: Any, multiple: bool) -> tuple[Any, bool]:
         return aria == "true" or selected_class
 
     options = menu.locator(".aurora-select-item-option")
-    target = options.filter(has_text=re.compile(r"^\s*自动投千川\s*$"))
+    target = options.filter(has_text=re.compile(rf"^\s*{re.escape(value)}\s*$"))
     if target.count() != 1 or not target.is_visible():
-        raise RuntimeError("流量助推菜单没有唯一可见的「自动投千川」")
+        raise RuntimeError(f"流量助推菜单没有唯一可见的「{value}」")
     selected = is_selected(target)
     if selected and not multiple:
         unrestricted = options.filter(has_text=re.compile(r"^\s*不限\s*$"))
@@ -7328,6 +7645,30 @@ def _traffic_boost_option_state(menu: Any, multiple: bool) -> tuple[Any, bool]:
         if unrestricted_count > 1 or (unrestricted_count == 1 and is_selected(unrestricted)):
             raise RuntimeError("流量助推单选状态冲突，无法确认「不限」已取消")
     return target, selected
+
+
+def _click_traffic_boost_control(page: Page, control: Any) -> None:
+    # 后台页的定位器可能在动作稳定性检查阶段超时；两次命中核对后只发一次鼠标点击。
+    hit_test = """element => {
+      const rect = element.getBoundingClientRect();
+      const x = Math.floor(rect.x + rect.width / 2), y = Math.floor(rect.y + rect.height / 2);
+      const hit = document.elementFromPoint(x, y);
+      if (!rect.width || !rect.height || !hit || !element.contains(hit) ||
+          element.closest('[disabled], [aria-disabled="true"], .aurora-select-item-option-disabled')) return null;
+      return {x, y};
+    }"""
+    for attempt in range(3):
+        point = control.evaluate(hit_test, timeout=1_500)
+        if not isinstance(point, dict):
+            raise RuntimeError("流量助推控件被遮挡或不可用，未点击")
+        page.mouse.move(point["x"], point["y"])
+        if control.evaluate(hit_test, timeout=1_500) == point:
+            page.mouse.down()
+            page.mouse.up()
+            return
+        if attempt < 2:
+            page.wait_for_timeout(80)
+    raise RuntimeError("流量助推控件落点持续变化，未点击")
 
 
 def _apply_configured_filter_field_once(
@@ -7364,17 +7705,56 @@ def _apply_configured_filter_field_once(
                 warnings.append(warning)
         multiple = "aurora-select-dropdown-multiple" in (menu.get_attribute("class") or "")
         if reopen_traffic_boost:
-            target, confirmed = _traffic_boost_option_state(menu, multiple)
-            if confirmed:
+            dual_selection = len(selected) > 1
+            if dual_selection and not multiple:
+                raise RuntimeError("流量助推当前页面未提供多选菜单")
+            if dual_selection:
+                menu.evaluate("node => node.setAttribute('data-touguang-traffic-boost', '')", timeout=1_000)
+            changed = False
+            for value in selected:
+                target, confirmed = _traffic_boost_option_state(menu, multiple, value)
+                if confirmed:
+                    continue
+                click_target = target
+                if dual_selection:
+                    checkbox = target.locator(".aurora-select-item-option-checkbox")
+                    count = checkbox.count()
+                    if count > 1:
+                        raise RuntimeError(f"流量助推「{value}」有多个复选框，无法确认点击目标")
+                    if count == 1:
+                        click_target = checkbox
+                changed = True
+                try:
+                    if dual_selection:
+                        _click_traffic_boost_control(page, click_target)
+                    else:
+                        click_target.click(timeout=1_500, no_wait_after=True)
+                except PlaywrightTimeoutError as error:
+                    click_timeout = error
+                if dual_selection:
+                    # 定位器重新查找当前选项，避免把点击前的节点当作已选状态。
+                    selected_target = target.and_(menu.locator(
+                        '.option-selected, .aurora-select-item-option-selected, [aria-selected="true"]'
+                    ))
+                    try:
+                        selected_target.wait_for(state="visible", timeout=1_000)
+                    except PlaywrightTimeoutError as error:
+                        raise RuntimeError(f"点击「{value}」后未确认选中态") from (click_timeout or error)
+                    if not _traffic_boost_option_state(menu, multiple, value)[1]:
+                        raise RuntimeError(f"点击「{value}」后未确认选中态")
+                    click_timeout = None
+            if not changed and not dual_selection:
                 return
-            try:
-                target.click(timeout=1_500, no_wait_after=True)
-            except PlaywrightTimeoutError as error:
-                click_timeout = error
-            if multiple and click_timeout is None and menu.is_visible():
+            if changed and multiple and click_timeout is None and menu.is_visible():
                 confirm = menu.get_by_text(re.compile(r"^确\s*定$"))
-                if confirm.count():
-                    confirm.click(timeout=1_500, no_wait_after=True)
+                count = confirm.count()
+                if dual_selection and (count > 1 or (count == 1 and not confirm.is_visible())):
+                    raise RuntimeError("流量助推菜单未找到唯一可点击的「确定」")
+                if count:
+                    if dual_selection:
+                        _click_traffic_boost_control(page, confirm)
+                    else:
+                        confirm.click(timeout=1_500, no_wait_after=True)
         elif multiple:
             desired = set(selected)
             for index, text in enumerate(option_texts):
@@ -7415,9 +7795,12 @@ def _apply_configured_filter_field_once(
         control, menu = _open_filter_dropdown(page, label, control=original_control)
         try:
             reopened_multiple = "aurora-select-dropdown-multiple" in (menu.get_attribute("class") or "")
-            if reopened_multiple != multiple or not _traffic_boost_option_state(menu, reopened_multiple)[1]:
+            if reopened_multiple != multiple:
+                raise RuntimeError("重新打开菜单后，流量助推菜单的单选或多选状态已变化")
+            missing = [value for value in selected if not _traffic_boost_option_state(menu, reopened_multiple, value)[1]]
+            if missing:
                 click_detail = f"；原点击超时：{click_timeout}" if click_timeout else ""
-                raise RuntimeError(f"重新打开菜单后未确认「自动投千川」已选中{click_detail}") from click_timeout
+                raise RuntimeError(f"重新打开菜单后未确认「{'、'.join(missing)}」已选中{click_detail}") from click_timeout
         finally:
             _close_filter_dropdown(page, control)
 
@@ -7430,7 +7813,10 @@ def _apply_configured_filter_field(
     warnings: list[str],
     max_attempts: int = 3,
 ) -> None:
-    if label == "流量助推" and list(selected) == ["自动投千川"]:
+    if label == "流量助推" and (
+        list(selected) == ["自动投千川"] or
+        (len(selected) == 2 and set(selected) == {"自动投千川", "商家投千川"})
+    ):
         try:
             _apply_configured_filter_field_once(
                 page, label, selected, cached_options, warnings, reopen_traffic_boost=True
@@ -7570,6 +7956,9 @@ def _stabilize_background_filter_dropdown(page: Page) -> None:
       const style = document.createElement('style');
       style.id = styleId;
       style.textContent = '.aurora-select-dropdown.aurora-slide-up-enter-start {' +
+        ' transform: none !important; opacity: 1 !important; }' +
+        // 后台页的首次出现和再次入场都可能延迟。固定多选的可点击区域，保留动画结束事件。
+        '.aurora-select-dropdown[data-touguang-traffic-boost]:is(.aurora-slide-up-appear, .aurora-slide-up-enter) {' +
         ' transform: none !important; opacity: 1 !important; }';
       (document.head || document.documentElement).appendChild(style);
     }""")
@@ -7799,6 +8188,7 @@ def _hover_category_expand(expand: Any) -> None:
 
 def _click_category_item(item: Any) -> None:
     """通过真实鼠标事件切换类目项，避免 DOM click 未触发百应 React 状态。"""
+    item.scroll_into_view_if_needed(timeout=3_000)
     item.locator(".aurora-cascader-menu-item-content").click(force=True, timeout=3_000, no_wait_after=True)
 
 
@@ -7929,8 +8319,7 @@ def _move_pointer_off_category_menu(page: Page) -> None:
     neutral = page.evaluate("""() => {
       const width = window.innerWidth || document.documentElement.clientWidth;
       const height = window.innerHeight || document.documentElement.clientHeight;
-      const points = [[width - 3, height - 3], [width - 3, 3], [width - 3, Math.floor(height / 2)],
-                      [3, height - 3], [3, 3]];
+      const points = [[width - 3, height - 3], [3, height - 3], [width - 3, Math.floor(height / 2)]];
       const excluded = '.auxo-layout-sider,[role="menu"],button,a,input,select,textarea,' +
         '[role="button"],[aria-haspopup],[data-variant]';
       for (const [x, y] of points) {
@@ -7946,6 +8335,8 @@ def _move_pointer_off_category_menu(page: Page) -> None:
 
 def _click_category_control(page: Page, control: Any) -> None:
     """点击百应类目控件右侧箭头，避开覆盖在文字上的 tooltip。"""
+    square = isinstance(page.url, str) and _is_baiying_selection_square(page.url)
+    _dismiss_baiying_selection_top_menu(page)
     try:
         _move_pointer_off_category_menu(page)
     except Exception:
@@ -7957,12 +8348,17 @@ def _click_category_control(page: Page, control: Any) -> None:
         arrow = parent.locator('[aria-label="down"], [aria-label="up"]')
         count = arrow.count()
         if isinstance(count, int) and count > 0 and arrow.is_visible():
-            arrow.click(force=True, timeout=3_000, no_wait_after=True)
+            arrow.click(force=not square, timeout=3_000, no_wait_after=True)
+            if square:
+                _require_baiying_collector_landing(page)
             return
     except Exception:
         # 老版百应 DOM 或测试替身没有箭头定位时，沿用文字控件。
-        pass
-    control.click(force=True, timeout=3_000, no_wait_after=True)
+        if square:
+            _require_baiying_collector_landing(page)
+    control.click(force=not square, timeout=3_000, no_wait_after=True)
+    if square:
+        _require_baiying_collector_landing(page)
 
 
 def _close_category_dropdown(page: Page, root_id: str, control: Any) -> None:
@@ -8115,7 +8511,11 @@ def _category_item_is_checked(item: Any) -> Optional[bool]:
         value = item.get_attribute("aria-checked")
     except PlaywrightTimeoutError:
         return None
-    return value == "true"
+    if value == "true":
+        return True
+    if value == "false":
+        return False
+    return None
 
 
 def _click_category_and_confirm(
@@ -8127,7 +8527,7 @@ def _click_category_and_confirm(
     dropdown: Any,
     item: Any,
 ) -> tuple[Any, Any]:
-    """只在类目仍未勾选时补点一次，避免漏点或把已勾选项误取消。"""
+    """只对明确未勾选的类目点击一次并回读，避免重复切换。"""
     checked = _category_item_is_checked(item)
     if checked is True:
         return dropdown, item
@@ -8158,22 +8558,6 @@ def _click_category_and_confirm(
     if checked is None:
         raise RuntimeError(f"百应三级类目 ID {third_id} 状态暂时无法确认，未重复点击")
 
-    # 首击后等待完整状态窗口并重新读取仍为 false，才补点一次。
-    page.wait_for_timeout(300)
-    _click_category_item(item)
-    try:
-        _wait_category_item_checked(page, category_path_id, timeout_ms=2_500)
-    except PlaywrightTimeoutError:
-        pass
-    dropdown = _open_category_dropdown(page, root_id, control, expected_item_id=second_id)
-    dropdown, item = _open_category_branch_with_retry(
-        page, root_id, second_id, third_id, control, dropdown
-    )
-    checked = _category_item_is_checked(item)
-    if checked is True:
-        return dropdown, item
-    if checked is None:
-        raise RuntimeError(f"百应三级类目 ID {third_id} 状态暂时无法确认，未重复点击")
     name = " ".join((item.get_attribute("title", timeout=1_000) or item.inner_text()).split())
     raise RuntimeError(f"百应没有应用三级类目「{name or third_id}」")
 
@@ -8446,19 +8830,11 @@ def _response_request_body(response: Any) -> Optional[Any]:
     return _request_post_body(getattr(response, "request", None))
 
 
-def _response_matches_category(
-    response: Any,
-    settings: Dict[str, Any],
-    *,
-    allow_page_filter_context: bool = False,
-) -> bool:
-    """优先核对请求类目 ID；平台未重复携带时可用已确认的页面筛选路径绑定结果。"""
-    expected_ids = _expected_category_ids(settings)
-    if not expected_ids:
-        return True
+def _response_category_filter_values(response: Any) -> tuple[Optional[list[str]], bool]:
+    """读取请求体显式携带的类目 ID，以及是否出现了类目筛选字段。"""
     body = _response_request_body(response)
     if not isinstance(body, (dict, list)):
-        return False
+        return None, False
 
     category_values: list[str] = []
     category_field_seen = False
@@ -8497,6 +8873,22 @@ def _response_matches_category(
                 find_category(value)
 
     find_category(body)
+    return category_values, category_field_seen
+
+
+def _response_matches_category(
+    response: Any,
+    settings: Dict[str, Any],
+    *,
+    allow_page_filter_context: bool = False,
+) -> bool:
+    """优先核对请求类目 ID；平台未重复携带时可用已确认的页面筛选路径绑定结果。"""
+    expected_ids = _expected_category_ids(settings)
+    if not expected_ids:
+        return True
+    category_values, category_field_seen = _response_category_filter_values(response)
+    if category_values is None:
+        return False
     if not category_values:
         return allow_page_filter_context and not category_field_seen
     selected = settings.get("categorySelection") if isinstance(settings.get("categorySelection"), dict) else {}
@@ -11932,6 +12324,7 @@ def _scroll_selection_square_rows(
     collector = _MaterialListCollector(settings)
     if _page_applied_filter_signature(page) == _selection_filter_signature(settings):
         collector.begin_page_category_context()
+        collector.confirm_page_category_context()
     rows: list[Dict[str, Any]] = []
     reads: list[Dict[str, Any]] = []
     unchanged = 0
@@ -13591,12 +13984,34 @@ class _MaterialListCollector:
         self.last_activity_at = time.time()
         self.page_category_filter_path = _selected_category_filter_path(settings)
         self.page_category_context_mark: Optional[int] = None
+        self.page_category_context_verified = False
+        self.deferred_page_category_responses: list[Any] = []
+        self.deferred_page_category_response_keys: set[int] = set()
 
     def begin_page_category_context(self) -> bool:
         """记录类目筛选开始时的请求序号；后续列表响应可绑定到这条已解析 ID 路径。"""
         if not self.page_category_filter_path:
             return False
         self.page_category_context_mark = self.sequence
+        self.page_category_context_verified = False
+        self.deferred_page_category_responses.clear()
+        self.deferred_page_category_response_keys.clear()
+        return True
+
+    def confirm_page_category_context(self) -> bool:
+        """类目设置已返回并核验成功后，才接纳省略请求类目 ID 的列表响应。"""
+        if self.page_category_context_mark is None or not self.page_category_filter_path:
+            return False
+        self.page_category_context_verified = True
+        deferred = self.deferred_page_category_responses
+        self.deferred_page_category_responses = []
+        self.deferred_page_category_response_keys.clear()
+        for response in deferred:
+            request = getattr(response, "request", None)
+            event = self.request_event_by_key.get(id(request)) if request is not None else None
+            if event is not None:
+                event["categoryContextDeferredUntilUiConfirmation"] = False
+            self.on_response(response)
         return True
 
     def _request_uses_page_category_context(self, request: Any, sequence: int) -> bool:
@@ -13705,7 +14120,38 @@ class _MaterialListCollector:
                 event["jsonParseError"] = "material_list 响应体无法解析"
             return
 
-        page_category_context = self._request_uses_page_category_context(request, sequence)
+        page_category_context_candidate = self._request_uses_page_category_context(request, sequence)
+        category_values, category_field_seen = _response_category_filter_values(response)
+        if (
+            page_category_context_candidate
+            and not self.page_category_context_verified
+            and not category_values
+            and not category_field_seen
+            and isinstance(result, dict)
+            and result.get("code") in (None, 0, "0")
+        ):
+            key = id(request)
+            if key not in self.deferred_page_category_response_keys:
+                self.deferred_page_category_response_keys.add(key)
+                self.deferred_page_category_responses.append(response)
+                if event is not None:
+                    event["categoryContextDeferredUntilUiConfirmation"] = True
+                    event["categoryMatched"] = None
+                    event["searchKeywordMatched"] = _response_matches_search_keyword(response, self.settings)
+                    event["queryMatched"] = None
+                    code = result.get("code")
+                    event["businessCode"] = str(code)[:40] if code is not None else None
+                    message = result.get("msg")
+                    event["businessMessage"] = _safe_diagnostic_text(message, 180) if message else ""
+                    data = result.get("data") if isinstance(result.get("data"), dict) else {}
+                    rows = data.get("summary_promotions") if isinstance(data.get("summary_promotions"), list) else None
+                    if rows is not None:
+                        event["productCount"] = len(rows)
+            return
+
+        page_category_context = (
+            page_category_context_candidate and self.page_category_context_verified
+        )
         is_matching_category = _response_matches_category(
             response, self.settings, allow_page_filter_context=page_category_context
         )
@@ -13913,6 +14359,35 @@ def _is_buyin_selection_filter_click_timeout(
     return any(target in message for target in filter_targets)
 
 
+def _expected_category_menu_states(
+    dom_snapshot: Dict[str, Any], expected_ids: set[str]
+) -> Dict[str, str]:
+    """把可见菜单能证明的状态与菜单未打开/属性缺失的未知状态分开。"""
+    dropdowns = dom_snapshot.get("dropdowns") if isinstance(dom_snapshot, dict) else None
+    dropdowns = [item for item in dropdowns if isinstance(item, dict)] if isinstance(dropdowns, list) else []
+    menu_items = [
+        item
+        for dropdown in dropdowns
+        for column in (dropdown.get("columns") if isinstance(dropdown.get("columns"), list) else [])
+        if isinstance(column, dict)
+        for item in (column.get("items") if isinstance(column.get("items"), list) else [])
+        if isinstance(item, dict) and str(item.get("id") or "")
+    ]
+    states: Dict[str, str] = {}
+    for expected_id in sorted(expected_ids):
+        exact = [item for item in menu_items if str(item.get("id") or "") == expected_id]
+        matches = exact or [
+            item for item in menu_items
+            if _category_id_tail(item.get("id")) == _category_id_tail(expected_id)
+        ]
+        if len(matches) != 1:
+            states[expected_id] = "not_visible" if dropdowns else "unobservable"
+            continue
+        checked = str(matches[0].get("checked") or "").strip().casefold()
+        states[expected_id] = "checked" if checked == "true" else "unchecked" if checked == "false" else "unobservable"
+    return states
+
+
 def _classify_selection_failure(
     page_url: str,
     login_state: Dict[str, Any],
@@ -13921,6 +14396,7 @@ def _classify_selection_failure(
     expected_branch_ids: set[str],
     visible_ids: set[str],
     error: BaseException,
+    expected_category_states: Optional[Dict[str, str]] = None,
 ) -> str:
     """结合当前页面和 DOM 判断失败阶段，避免登录探测 unknown 覆盖真实筛选错误。"""
     if isinstance(error, CommissionFilterUnconfirmed):
@@ -13943,8 +14419,16 @@ def _classify_selection_failure(
         return "LOGIN_OR_PAGE_STATE_UNCONFIRMED"
     if any(event.get("completion") == "pending" for event in request_events):
         return "MATERIAL_LIST_REQUEST_PENDING"
-    if expected_branch_ids and expected_branch_ids.isdisjoint(visible_ids):
-        return "EXPECTED_CATEGORY_NOT_RENDERED"
+    category_states = expected_category_states or _expected_category_menu_states(
+        dom_snapshot, expected_branch_ids
+    )
+    state_values = set(category_states.values())
+    if "unchecked" in state_values:
+        return "EXPECTED_CATEGORY_UNCHECKED"
+    if "not_visible" in state_values:
+        return "EXPECTED_CATEGORY_NOT_VISIBLE"
+    if expected_branch_ids and "unobservable" in state_values:
+        return "EXPECTED_CATEGORY_STATE_UNOBSERVABLE"
     return "CATEGORY_FILTER_APPLY_FAILED"
 
 
@@ -14011,6 +14495,7 @@ def _write_selection_failure_diagnostic(
         for column in dropdown.get("columns", []) if isinstance(column, dict)
         for item in column.get("items", []) if isinstance(item, dict) and item.get("id")
     }
+    expected_category_states = _expected_category_menu_states(dom_snapshot, expected_branch_ids)
     classification = _classify_selection_failure(
         safe_url,
         login_state,
@@ -14019,6 +14504,7 @@ def _write_selection_failure_diagnostic(
         expected_branch_ids,
         visible_ids,
         error,
+        expected_category_states=expected_category_states,
     )
 
     payload: Dict[str, Any] = {
@@ -14035,6 +14521,7 @@ def _write_selection_failure_diagnostic(
         "visiblePrompt": prompt,
         "expectedCategoryIds": sorted(expected_ids),
         "expectedBranchCategoryIds": sorted(expected_branch_ids),
+        "expectedCategoryMenuStates": expected_category_states,
         "visibleCategoryIds": sorted(visible_ids),
         "menuSnapshot": dom_snapshot,
         "materialListRequests": request_events,
@@ -14155,6 +14642,7 @@ def search_baiying_candidates(
             and _page_applied_filter_signature(page) == _selection_filter_signature(settings)
         ):
             collector.begin_page_category_context()
+            collector.confirm_page_category_context()
         _apply_search_keyword(page, settings, collector=collector, collector_mark=prepared_mark)
         search = page.get_by_text("搜 索", exact=True).first
         if search.count() == 0:
@@ -14683,10 +15171,14 @@ def apply_category_settings(
                 target_id = str(target_node["id"])
                 target_name = str(target_node.get("name", target_id))
                 if target_level == 1:
+                    square = isinstance(page.url, str) and _is_baiying_selection_square(page.url)
+                    _dismiss_baiying_selection_top_menu(page)
                     _move_pointer_off_category_menu(page)
                     try:
                         # 一级筛选点击原文字控件，等待 Playwright 确认指针可以命中。
                         control.click(timeout=8_000)
+                        if square:
+                            _require_baiying_collector_landing(page)
                     except PlaywrightTimeoutError as error:
                         raise RuntimeError(
                             f"百应一级类目「{target_name}」（ID {target_id}）点击超时，未确认筛选生效：{error}"
@@ -14816,9 +15308,13 @@ def apply_filter_settings(
     # 仅当配置发生变化时清理一次旧状态；同一套设置后续预览不再反复重置。
     reset = page.get_by_text("重置筛选", exact=True).last
     if reset.count() and reset.is_visible():
-        reset.click(force=True, timeout=3_000, no_wait_after=True)
+        square = isinstance(page.url, str) and _is_baiying_selection_square(page.url)
+        _dismiss_baiying_selection_top_menu(page)
+        reset.click(force=not square, timeout=3_000, no_wait_after=True)
         # 百应重置会异步清空类目与商品列表；100ms 内再次点击类目可能被重置请求覆盖。
         page.wait_for_timeout(1_000)
+        if square:
+            _require_baiying_collector_landing(page)
     # 空值代表“不增加该筛选”；只操作用户实际配置的字段，避免逐项打开无效筛选器。
     for label, configured in configured_fields.items():
         selected = configured if isinstance(configured, list) else [configured] if configured else []
@@ -14973,6 +15469,7 @@ def _apply_one_category_and_collect_candidates(
             )
         if filters_already_applied:
             collector.begin_page_category_context()
+        collector.confirm_page_category_context()
         # 百应筛选控件会触发异步重渲染；仅在本轮确实重放筛选后再次核对关键词，
         # 避免页面恢复旧的推荐词并将它带入后续 material_list 请求。
         if not filters_already_applied:

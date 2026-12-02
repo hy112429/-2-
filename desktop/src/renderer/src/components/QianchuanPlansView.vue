@@ -68,6 +68,7 @@ interface PlanSupplement {
 }
 
 const props = defineProps<{
+  showCandidates: boolean
   settingsDialogOpen: boolean
   settingsTab: 'plan' | 'upload' | 'limits'
 }>()
@@ -99,7 +100,6 @@ interface ScheduleSummary {
 const scheduleDialog = ref<{ snapshot: ScheduleSummary; confirmationJson: string; productName: string; accountName: string; qcName: string } | null>(null)
 const scheduleTime = ref('')
 const scheduleError = ref('')
-const candidatesDialogOpen = ref(false)
 const scheduleMinimum = ref('')
 const settings = reactive({
   enabled: false,
@@ -411,18 +411,13 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 
 <template>
   <section class="plans-page">
-    <header class="page-head">
-      <div><h1>千川计划</h1><p>在这里独立创建和发布千川计划；选品及抖音发布不会直接提交付费计划。</p></div>
-      <div class="actions"><button class="btn" @click="emit('open-qianchuan-accounts')">账号与登录</button><button class="btn" :disabled="loading" @click="refresh">刷新</button></div>
-    </header>
-
     <div class="toolbar">
       <label>抖音账号
         <select v-model.number="accountId" :disabled="!activeAccounts.length">
           <option v-for="account in activeAccounts" :key="account.id" :value="account.id">{{ account.name }}（{{ account.id }}）</option>
         </select>
       </label>
-          <label>千川账户
+      <label>千川账户
         <select v-model.number="qianchuanAccountId" :disabled="busy || !linkedTargets.length">
           <option v-for="target in linkedTargets" :key="target.qianchuan_account_id ?? 0" :value="target.qianchuan_account_id ?? 0">{{ target.qc_name || target.qc_id || `账户 ${target.qianchuan_account_id}` }}</option>
         </select>
@@ -430,7 +425,17 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
       <span class="binding-status" :class="selectedBinding?.qc_id && /^\d{8,20}$/.test(selectedBinding.qc_id) ? 'ok' : 'error'">
         广告主 ID：{{ selectedBinding?.qc_id || '未填写或未同步到千川档案' }}
       </span>
-      <button class="btn" :disabled="loading || busy" @click="refresh">{{ loading ? '刷新中…' : '刷新账号与计划' }}</button>
+      <label v-if="linkedTargets.length && !props.showCandidates" class="plan-filters">状态
+        <select v-model="planStatus">
+          <option value="">全部状态</option>
+          <option value="ready">待发布</option>
+          <option value="submitting">发布中</option>
+          <option value="published">已发布</option>
+          <option value="blocked">发布前停止</option>
+          <option value="needs_review">待核查</option>
+        </select>
+      </label>
+      <button class="btn" :disabled="loading || busy" @click="refresh">{{ loading ? '刷新中…' : '刷新' }}</button>
       <small v-if="refreshedAt" class="refresh-time">更新于 {{ refreshedAt }}</small>
     </div>
 
@@ -441,14 +446,9 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
       <button class="btn primary" @click="emit('open-qianchuan-accounts')">去账号管理</button>
     </div>
     <template v-else>
-      <section class="card candidate-launch-card">
-        <div class="section-head"><div><h2>新建计划</h2><p>只列出本账号已确认抖音发布、素材来源与预算可核对的商品。</p></div><button class="btn primary" type="button" data-workspace-section-trigger="qc-new-plan" data-workspace-section-stage="1" @click="candidatesDialogOpen = true">打开商品列表（{{ candidates.length }}）</button></div>
-      </section>
-
-      <section class="card" data-workspace-section="qc-plan-list">
-        <div class="section-head"><div><h2>计划列表 · {{ selectedAccountName }}</h2><p>已开启账户自动发布时，自动任务会按队列依次处理；手动任务仍需你确认预算。提交结果不明会暂停同一千川账户的后续自动计划，核实前不会重复发布。</p></div><div class="plan-filters"><label>状态<select v-model="planStatus"><option value="">全部状态</option><option value="ready">待发布</option><option value="submitting">发布中</option><option value="published">已发布</option><option value="blocked">发布前停止</option><option value="needs_review">待核查</option></select></label><button class="btn" :disabled="loading || busy" @click="refreshPlanData(false)">刷新计划</button></div></div>
-        <div v-if="!visiblePlans.length" class="empty-state">暂无计划任务。</div>
-        <div v-else class="plan-list">
+      <section v-if="!props.showCandidates" class="card plans-list-panel" aria-label="计划列表" data-workspace-section="qc-plan-list">
+        <div v-if="!visiblePlans.length" class="empty-state">{{ loading ? '正在读取计划…' : '暂无计划任务。' }}</div>
+        <div v-else :key="[accountId, qianchuanAccountId, planPage, planStatus].join(':')" class="plan-list plans-scroll" tabindex="0" aria-label="计划记录">
           <article v-for="plan in visiblePlans" :key="plan.id" class="plan-row">
             <div class="plan-info">
               <div class="plan-title"><strong>{{ plan.product_name || plan.plan_name }}</strong><span class="status" :class="plan.status">{{ statusText(plan.status) }}</span></div>
@@ -472,14 +472,9 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
         </div>
         <div v-if="planTotal" class="pagination"><span>共 {{ planTotal }} 条 · 第 {{ planPage }} / {{ planPageCount }} 页</span><button class="btn" :disabled="planPage <= 1 || busy" @click="planPage--">上一页</button><button class="btn" :disabled="planPage >= planPageCount || busy" @click="planPage++">下一页</button></div>
       </section>
-    </template>
-    <div v-if="candidatesDialogOpen" class="candidate-dialog-mask" @click.self="candidatesDialogOpen = false" @keydown.esc.window.stop="candidatesDialogOpen = false">
-      <section class="candidate-dialog" role="dialog" aria-modal="true" aria-labelledby="candidate-dialog-title" tabindex="-1">
-        <header class="candidate-dialog-head">
-          <div><h2 id="candidate-dialog-title">新建计划</h2><p>{{ selectedAccountName }} · {{ selectedQcName }} · {{ candidates.length }} 个商品</p></div>
-          <button class="close-button" type="button" aria-label="关闭新建计划窗口" @click="candidatesDialogOpen = false">×</button>
-        </header>
-        <div class="candidate-dialog-content" data-workspace-section="qc-new-plan">
+      <section v-else class="card plans-list-panel" aria-label="待建计划商品" data-workspace-section="qc-new-plan">
+        <p class="candidate-plan-note">{{ candidates.length }} 件 · 生成待发布计划只保存草稿。确认定时后，到点且条件就绪时自动提交。</p>
+        <div class="plans-scroll" tabindex="0" aria-label="待建计划商品列表">
           <div v-if="loading" class="empty-state">正在读取可创建的商品…</div>
           <div v-else-if="!candidates.length" class="empty-state">暂无已发布且绑定当前千川账户的商品。</div>
           <div v-else class="candidate-list">
@@ -495,9 +490,8 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
             </article>
           </div>
         </div>
-        <footer class="candidate-dialog-foot"><p class="hint">“生成待发布计划”仅保存手动草稿。“设定时间并自动创建”确认后会提前准备素材，到设定时间且前置条件就绪时自动创建并提交；软件需保持运行，错过时间会在下次启动且条件就绪后续做。</p></footer>
       </section>
-    </div>
+    </template>
     <div v-if="scheduleDialog" class="schedule-mask" @click.self="!busy && (scheduleDialog = null)" @keydown.esc.stop="!busy && (scheduleDialog = null)">
       <section class="schedule-dialog" role="dialog" aria-modal="true" aria-labelledby="schedule-title" tabindex="-1">
         <h2 id="schedule-title">确认千川到点自动创建计划</h2>
@@ -544,9 +538,9 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 .schedule-tag{color:var(--brand)!important;font-size:12px}.schedule-mask{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(15,23,42,.3)}
 .schedule-dialog{display:flex;flex-direction:column;gap:12px;width:min(520px,100%);max-height:90vh;overflow:auto;padding:22px;background:var(--surface,#fff);color:var(--text);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-card)}
 .schedule-dialog h2{margin:0;font-size:18px}.schedule-dialog>strong{overflow-wrap:anywhere}.schedule-dialog dl{display:grid;grid-template-columns:125px minmax(0,1fr);gap:8px;margin:0;font-size:12px}.schedule-dialog dt{color:var(--text-muted)}.schedule-dialog dd{margin:0;overflow-wrap:anywhere}.schedule-time{display:flex;flex-direction:column;gap:7px;font-size:12px}.schedule-time input{min-height:34px;padding:6px 9px;border:1px solid var(--border);border-radius:var(--radius-control);background:#fff;color:var(--text);font:inherit}
-.plans-page{display:flex;flex-direction:column;gap:12px;width:100%;min-width:0;min-height:0;overflow:auto;padding:2px 2px 16px;color:var(--text)}
-.page-head,.section-head,.actions,.form-actions,.plan-title,.row-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
-.page-head h1{margin:0;font-size:21px}.page-head p,.section-head p,.formula,.hint{margin:4px 0 0;color:var(--text-muted);font-size:12px;line-height:1.55}
+.plans-page{display:flex;flex:1 1 auto;flex-direction:column;gap:7px;width:100%;min-width:0;min-height:0;overflow:hidden;color:var(--text)}
+.section-head,.form-actions,.plan-title,.row-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.section-head p,.formula,.hint{margin:4px 0 0;color:var(--text-muted);font-size:12px;line-height:1.55}
 .toolbar,.card{border:1px solid var(--border);border-radius:9px;background:#fff;box-shadow:var(--shadow-card)}
 .toolbar{display:flex;gap:14px;flex-wrap:wrap;padding:12px 14px}.toolbar label,.settings-grid>label{display:flex;flex-direction:column;gap:6px;color:var(--text-muted);font-size:12px;font-weight:600}
 .settings-scope-toolbar{display:flex;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:14px;padding:11px 12px;border:1px solid var(--border);border-radius:var(--radius-control);background:var(--bg-app)}.settings-scope-toolbar label{display:flex;flex-direction:column;gap:5px;color:var(--text-muted);font-size:12px;font-weight:600}.settings-scope-toolbar span{align-self:flex-end;padding-bottom:8px;color:var(--text-muted);font-size:12px}
@@ -558,8 +552,6 @@ select,input[type=number]{min-height:34px;min-width:210px;border:1px solid var(-
 .formula{padding:9px 11px;border-radius:6px;background:#f3f6fb}.form-actions{margin-top:12px}.warn,.reason{color:#b54743}.warn{font-size:12px}.notice,.empty-state{padding:13px;border-radius:7px;background:var(--brand-soft);color:var(--text-muted);font-size:13px}.empty-state{margin-top:10px;text-align:center}.empty-state strong{color:var(--text)}.empty-state p{margin:5px 0 12px}
 .candidate-list,.plan-list{display:flex;flex-direction:column;gap:8px;margin-top:12px}.candidate,.plan-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:12px;border:1px solid #e5eaf2;border-radius:7px;background:#fff}.candidate.selected{border-color:#6a97ef;background:#f7faff}.candidate-select{display:flex;align-items:flex-start;gap:9px;min-width:0;flex:1}.candidate-select input{margin-top:3px}.candidate-select span,.plan-info{display:flex;flex-direction:column;gap:4px;min-width:0}.candidate-select small,.plan-info small{color:#748198;line-height:1.45;overflow-wrap:anywhere}.reason{color:#b54743!important}.hint{margin-top:9px}.btn{min-height:32px;border:1px solid var(--border);border-radius:6px;padding:5px 11px;background:#fff;color:var(--text);cursor:pointer;font-size:12px;white-space:nowrap}.btn.primary{background:var(--brand);border-color:var(--brand);color:#fff}.btn:disabled{opacity:.5;cursor:not-allowed}.status{padding:3px 8px;border-radius:10px;background:#edf1f7;color:#5c6a7c;font-size:11px}.status.published{background:#e6f7ed;color:#16834d}.status.needs_review,.status.blocked{background:#fff0ed;color:#b3483d}.row-actions{justify-content:flex-end}
 @media(max-width:900px){.settings-grid{grid-template-columns:1fr}.candidate,.plan-row{flex-direction:column}.row-actions{justify-content:flex-start}}
-.plans-page { gap: 14px; padding: 4px 4px 17px; }
-.page-head h1 { font-size: 24px; letter-spacing: -.03em; }
 .toolbar, .card { border-radius: var(--radius); }
 .toolbar, .card { padding: 16px; }
 .candidate, .plan-row { padding: 10px; gap: 10px; }
@@ -567,21 +559,15 @@ select,input[type=number]{min-height:34px;min-width:210px;border:1px solid var(-
 .candidate.selected { border-color: var(--brand); background: var(--brand-soft); }
 .btn, select, input[type=number], .plan-filters select { min-height: 32px; border-radius: var(--radius-control); }
 .notice, .empty-state { border-radius: var(--radius-control); }
-.candidate-launch-card .section-head { align-items: center; }
-.candidate-dialog-mask { position: fixed; inset: 0; z-index: 1100; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgb(15 23 42 / 34%); }
-.candidate-dialog { outline: none; }
-.candidate-dialog-mask:focus-within { outline: none; }
 .schedule-mask { z-index: 1200; }
-.candidate-dialog { display: flex; flex-direction: column; width: min(1680px, calc(100vw - 32px)); height: min(92vh, 900px); min-height: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-panel); color: var(--text); box-shadow: var(--shadow-float); }
-.candidate-dialog-head { display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 16px; padding: 17px 20px; border-bottom: 1px solid var(--border); }
-.candidate-dialog-head h2 { margin: 0; font-size: 19px; }
-.candidate-dialog-head p { margin: 4px 0 0; color: var(--text-muted); font-size: 12px; }
-.candidate-dialog-head .close-button { width: 34px; height: 34px; border: 1px solid var(--border); border-radius: 9px; background: var(--bg-app); color: var(--text-muted); font-size: 21px; cursor: pointer; }
-.candidate-dialog-head .close-button:hover { color: var(--brand); border-color: var(--brand); }
-.candidate-dialog-content { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px 20px; }
-.candidate-dialog-content .candidate-list { display: flex; flex-direction: column; gap: 8px; }
-.candidate-dialog-content .candidate { flex: 0 0 auto; }
-.candidate-dialog-foot { flex: 0 0 auto; padding: 10px 20px; border-top: 1px solid var(--border); background: var(--bg-app); }
-.candidate-dialog-foot .hint { margin: 0; }
-@media (max-width: 720px) { .candidate-dialog-mask { padding: 8px; } .candidate-dialog { width: calc(100vw - 16px); height: calc(100vh - 16px); border-radius: 12px; } .candidate-dialog-head, .candidate-dialog-content, .candidate-dialog-foot { padding-left: 12px; padding-right: 12px; } .candidate-launch-card .section-head { align-items: flex-start; flex-direction: column; } }
+.plans-page > :not(.plans-list-panel) { flex-shrink: 0; }
+.plans-page > .toolbar { align-items: end; gap: 6px 10px; padding: 7px 10px; }
+.plans-page > .toolbar label { flex-direction: row; align-items: center; }
+.plans-page > .toolbar select { min-width: 100px; max-width: 220px; }
+.plans-list-panel { display: flex; flex: 1 1 auto; flex-direction: column; gap: 6px; min-height: 0; overflow: hidden; padding: 8px 10px; }
+.plans-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.plans-scroll .candidate, .plans-scroll > .plan-row { flex-shrink: 0; }
+.plans-scroll .candidate-list, .plan-list.plans-scroll { margin: 0; }
+.plans-list-panel .pagination { flex: 0 0 auto; margin: 0; }
+.candidate-plan-note { margin: 0; color: var(--text-muted); font-size: 12px; }
 </style>

@@ -1,5 +1,13 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
+import type { MaterialDownloadSnapshot, MaterialDownloadUpdate } from '../main/assets'
+
+type WebLoginPlatform = 'baiying' | 'qianchuan'
+interface WebLoginCheckResult {
+  state: 'logged_in' | 'login_required' | 'verification_required' | 'unknown'
+  message: string
+  checkedAt: string
+}
 
 interface SelectionScheduleDuePayload {
   date: string
@@ -305,7 +313,10 @@ const assets = {
 
   /** 打开素材所在文件夹并选中文件 */
   openFolder: (filePath: string): Promise<{ ok: boolean; error?: string }> =>
-    ipcRenderer.invoke('assets:openFolder', filePath)
+    ipcRenderer.invoke('assets:openFolder', filePath),
+  downloadSnapshot: (): Promise<MaterialDownloadSnapshot> => ipcRenderer.invoke('assets:downloadSnapshot'),
+  onDownloadProgress: (cb: (update: MaterialDownloadUpdate) => void): (() => void) =>
+    subscribe('assets:downloadProgress', cb)
 }
 
 // ---------------------------------------------------------------- 百应批量抓取（T-15）
@@ -322,6 +333,7 @@ const baiying = {
   /** 在已登录百应的商品「带货内容」中读取完整视频地址。 */
   promotionVideos: (params: { productId: string }): Promise<{
     ok: boolean
+    diagnosticId?: string
     accountId?: number
     accountName?: string
     accountSource?: string
@@ -395,6 +407,9 @@ const account = {
   /** 查询该账号登录态（只含 cookie 名，不含值） */
   checkLogin: (accountId: number): Promise<AccountLoginState> =>
     ipcRenderer.invoke('account:checkLogin', accountId),
+
+  checkWebLogin: (platform: WebLoginPlatform, id: number): Promise<WebLoginCheckResult> =>
+    ipcRenderer.invoke('account:checkWebLogin', { platform, id }),
 
   /** 导出登录态给 Python 引擎（明文仅内存流转，不落盘） */
   exportForEngine: (accountId: number): Promise<AccountEngineSession> =>
@@ -770,6 +785,7 @@ export interface EngineRunParams {
   args?: string[]
   /** 给引擎的 JSON（如登录态），走 stdin，不落盘 */
   stdinJson?: unknown
+  productDownloadDiagnosticId?: string
 }
 
 /** engine:run 返回值：立刻返回 taskId；终态走事件流 */

@@ -177,10 +177,9 @@ watch(
       </div>
     </template>
 
-    <!-- 「素材与工具」导航：本地素材库 -->
-    <template v-else-if="props.nav === '素材与工具'">
+    <template v-else-if="props.nav === '素材与工具' || props.nav === '素材下载进度'">
       <div class="query-body">
-        <AssetLibraryView />
+        <AssetLibraryView :show-downloads="props.nav === '素材下载进度'" />
       </div>
     </template>
 

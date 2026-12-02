@@ -242,7 +242,7 @@ def _check_page_gate(page: Any, stage: str) -> None:
         raise UploadStopped("千川仍停在选择账户页面，请先进入目标广告主工作台", stage=stage, manual=True)
 
 
-def _check_auth_controls(page: Any, stage: str) -> None:
+def _auth_control_issue(page: Any) -> tuple[str, str] | None:
     text = _page_text(page)
     dialogs = page.get_by_role("dialog")
     challenge_dialog = any(
@@ -251,11 +251,46 @@ def _check_auth_controls(page: Any, stage: str) -> None:
     )
     challenge_iframe = _visible_count(page.locator('iframe[src*="captcha"],iframe[src*="verify"]')) > 0
     if challenge_dialog or challenge_iframe or re.search(r"请完成验证|滑动验证|安全验证|人机验证", text):
-        raise UploadStopped("千川页面要求人工完成验证", stage=stage, manual=True)
+        return "verification_required", "千川页面要求人工完成验证"
     if re.search(r"当前账号(?:无权|没有权限)|无访问权限|权限不足|无权限访问", text):
-        raise UploadStopped("千川账户无上传页面权限，请账户管理员核实授权", stage=stage, manual=True)
+        return "unknown", "千川账户无上传页面权限，请账户管理员核实授权"
     if _visible_count(page.locator('input[type="password"]')) > 0 and "登录" in text:
-        raise UploadStopped("千川页面显示登录表单，请人工登录", stage=stage, manual=True)
+        return "login_required", "千川页面显示登录表单，请人工登录"
+    return None
+
+
+def _check_auth_controls(page: Any, stage: str) -> None:
+    issue = _auth_control_issue(page)
+    if issue:
+        raise UploadStopped(issue[1], stage=stage, manual=True)
+
+
+def qianchuan_web_login_state(page: Any) -> dict[str, str]:
+    """只确认主体网页会话，允许停在已登录的广告主选择页。"""
+    url = page.url
+    location = urlparse(url)
+    if _host(url) not in {QIANCHUAN_HOST, OCEANENGINE_LOGIN_HOST} or "/openapi/" in location.path:
+        return {"state": "unknown", "message": "未识别到千川登录页面或工作台。"}
+    issue = _auth_control_issue(page)
+    if issue and issue[0] == "verification_required":
+        return {"state": issue[0], "message": issue[1]}
+    if is_login_page(url):
+        return {"state": "login_required", "message": "千川显示登录页面，请在主体专属 Chrome 中登录。"}
+    if issue:
+        message = "千川页面提示当前账号无访问权限。" if issue[0] == "unknown" else issue[1]
+        return {"state": issue[0], "message": message}
+    if _is_account_picker(page):
+        return {"state": "logged_in", "message": "千川已显示登录后的账户选择页。"}
+    if _is_shared_workbench(page):
+        cards = page.locator(ACTIVE_ACCOUNT_CARD).all_inner_texts()
+        if len(cards) == 1 and len(set(ADVERTISER_ID_TOKEN.findall(cards[0]))) == 1:
+            return {"state": "logged_in", "message": "千川已显示登录后的工作台账户信息。"}
+        labels = page.get_by_text(CURRENT_ADVERTISER_LABEL)
+        if _visible_count(labels) == 1:
+            return {"state": "logged_in", "message": "千川已显示登录后的工作台账户信息。"}
+    if _visible_count(page.get_by_text(re.compile(r"^(?:扫码登录|手机号登录|账号密码登录|请先登录)$"))):
+        return {"state": "login_required", "message": "千川显示登录入口，请在主体专属 Chrome 中登录。"}
+    return {"state": "unknown", "message": "页面未显示足以确认登录的千川账户信息。"}
 
 
 def has_active_advertiser(page: Any, advertiser_id: str) -> bool:

@@ -1264,6 +1264,12 @@ watch(error, (message) => {
 })
 
 const recoveryBatch = ref<SelectionRecoveryBatch | null>(null)
+const selectionProgressNeedsRecovery = computed(() =>
+  selectionProgress.value?.mode === 'batch' &&
+  selectionProgress.value.state === 'finished' &&
+  selectionProgress.value.percent !== 100 &&
+  recoveryBatch.value?.state === 'needs_retry'
+)
 function batchIsManuallyPaused(batch: SelectionRecoveryBatch | null): boolean {
   const value = batch?.payload.manualPause
   return Boolean(batch && ['in_progress', 'needs_retry'].includes(batch.state) &&
@@ -1387,8 +1393,7 @@ const activePoolPageSizeError = ref('')
 const activePoolList = ref<HTMLUListElement | null>(null)
 const activePoolFirstVisibleRow = ref(0)
 const activePoolRowHeight = 52
-// 列表最多高 320px。多预留一行覆盖半行，再在滚动区域两端预渲染少量商品。
-const activePoolViewportRows = Math.ceil(320 / activePoolRowHeight) + 1
+const activePoolViewportRows = ref(1)
 const activePoolOverscanRows = 5
 const activePoolFilteredItems = computed(() => {
   const keyword = activePoolSearch.value.trim().toLocaleLowerCase('zh-CN')
@@ -1401,9 +1406,9 @@ const activePoolPageItems = computed(() => activePoolFilteredItems.value.slice(
   activePoolPageStart.value, activePoolPageStart.value + activePoolPageSize.value))
 const activePoolWindow = computed(() => {
   const count = activePoolPageItems.value.length
-  const firstVisible = Math.min(activePoolFirstVisibleRow.value, Math.max(0, count - activePoolViewportRows + 1))
+  const firstVisible = Math.min(activePoolFirstVisibleRow.value, Math.max(0, count - activePoolViewportRows.value + 1))
   const start = Math.max(0, firstVisible - activePoolOverscanRows)
-  const end = Math.min(count, firstVisible + activePoolViewportRows + activePoolOverscanRows)
+  const end = Math.min(count, firstVisible + activePoolViewportRows.value + activePoolOverscanRows)
   return { start, items: activePoolPageItems.value.slice(start, end), trailingRows: count - end }
 })
 
@@ -1449,6 +1454,16 @@ watch([activePoolSearch, () => recoveryBatch.value?.batchId], () => {
 })
 watch(activePoolPageCount, (pages) => { activePoolPage.value = Math.min(activePoolPage.value, pages) })
 watch([activePoolPage, activePoolList], resetActivePoolScroll)
+watch(activePoolList, (list, _previous, onCleanup) => {
+  if (!list) return
+  const update = (): void => {
+    activePoolViewportRows.value = Math.ceil(list.clientHeight / activePoolRowHeight) + 1
+  }
+  const observer = new ResizeObserver(update)
+  observer.observe(list)
+  update()
+  onCleanup(() => observer.disconnect())
+}, { flush: 'post' })
 const savedLocalPools = ref<SavedLocalCandidatePool[]>([])
 const savedLocalPoolLoading = ref(false)
 const savedPoolBrowserBatchId = ref<string | null>(null)
@@ -1611,12 +1626,13 @@ async function loadSavedPoolItems(page = 1): Promise<void> {
   }
 }
 
-function toggleSavedPoolBrowser(pool: SavedLocalCandidatePool): void {
-  if (savedPoolBrowserBatchId.value === pool.batchId) {
-    savedPoolBrowserBatchId.value = null
-    savedPoolItemsRequest += 1
-    return
-  }
+function closeSavedPoolBrowser(): void {
+  savedPoolBrowserBatchId.value = null
+  savedPoolItemsRequest += 1
+  savedPoolItemsLoading.value = false
+}
+
+function openSavedPoolBrowser(pool: SavedLocalCandidatePool): void {
   savedPoolBrowserBatchId.value = pool.batchId
   savedPoolSearch.value = ''
   savedPoolAppliedSearch.value = ''
@@ -1981,7 +1997,8 @@ function hasStaleReadyPoolAccount(batch: SelectionRecoveryBatch, pool: BatchCand
   if (batch.state !== 'needs_retry' || pool.status !== 'ready') return false
   const availableIds = new Set(pool.rows.map((row) => row.productId))
   return batch.accounts.some((account) => {
-    if (account.state !== 'needs_retry' || !account.candidates?.length) return false
+    if (account.state !== 'needs_retry' || !account.candidates?.length ||
+        toUserSelectionError(account.error).classification === 'BAIYING_NAVIGATION_BLOCKED') return false
     const completed = account.completed ?? []
     return !completed.some((item) => item.temporarilyDeferred === true) &&
       completed.every((item) => item.skipped === true &&
@@ -2293,13 +2310,17 @@ const settingsSections = [
   { key: 'filters', label: '商品筛选' },
   { key: 'advanced', label: '高级设置' }
 ] as const
-type SelectionSettingsSection = typeof settingsSections[number]['key'] | 'pools'
+type SelectionSettingsSection = typeof settingsSections[number]['key']
+type SelectionListView = 'current' | 'history' | 'preview'
+const selectionListView = ref<SelectionListView>('current')
+const selectionDetailsOpen = ref(false)
 const settingsSection = ref<SelectionSettingsSection>('target')
 const editingAccountPublishTargets = computed(() =>
   !props.dialogOnly && activeTab.value === '账号个性化' && settingsSection.value === 'target')
 
-function showSettingsSection(section: SelectionSettingsSection): void {
-  if (section === 'pools') {
+function showSelectionList(view: SelectionListView): void {
+  selectionListView.value = view
+  if (view === 'current') {
     const savedPageSize = readActivePoolPageSize()
     if (savedPageSize !== null && savedPageSize !== activePoolPageSize.value) {
       activePoolPageSize.value = savedPageSize
@@ -2309,6 +2330,9 @@ function showSettingsSection(section: SelectionSettingsSection): void {
       resetActivePoolScroll()
     }
   }
+}
+
+function showSettingsSection(section: SelectionSettingsSection): void {
   settingsSection.value = section
   settingsScrollRef.value?.scrollTo({ top: 0 })
 }
@@ -3742,19 +3766,15 @@ function closeDialog(): void {
 
 function openSelectionSettingsDialog(): void {
   selectionSettingsDialogOpen.value = true
+  browserVisible.value = false
   showSettingsSection('target')
   void refreshSelectionAccounts(false)
-  void loadSavedLocalPools()
-}
-
-function openSelectionPoolDialog(): void {
-  selectionSettingsDialogOpen.value = true
-  showSettingsSection('pools')
-  void loadSavedLocalPools()
 }
 
 function previewSettingsCandidates(): void {
-  showSettingsSection('pools')
+  selectionSettingsDialogOpen.value = false
+  browserVisible.value = false
+  showSelectionList('preview')
   void previewCandidates()
 }
 
@@ -7527,6 +7547,11 @@ function appendUncheckedLoginTargets(
   }
 }
 
+function isBaiyingNavigationBlocked(account: LoginPreflightAccount): boolean {
+  return account.baiying.state === 'unknown' && account.creatorCenter.state === 'logged_in' &&
+    toUserSelectionError(account.baiying.message).classification === 'BAIYING_NAVIGATION_BLOCKED'
+}
+
 async function checkLoginTargets(
   targets: LoginPreflightTarget[],
   closeAfterAutomation = true,
@@ -7603,7 +7628,7 @@ async function checkLoginTargets(
         await recordAttempt?.(result, attempt, Math.round(performance.now() - started))
         return result
       },
-      isUnconfirmedLoginFalseNegative,
+      (result) => !isBaiyingNavigationBlocked(result) && isUnconfirmedLoginFalseNegative(result),
       {
         onRetry: () => reportSelectionProgress(target.accountId, '复核登录状态', {
           message: `账号「${target.accountName}」页面已打开但登录工作台尚未识别，正在短暂复查一次。`
@@ -7621,7 +7646,7 @@ async function checkLoginTargets(
       percent: Math.floor((targetIndex + 1) * 100 / targets.length),
       message: `账号「${target.accountName}」登录状态检查完成（${targetIndex + 1}/${targets.length}）。`
     })
-    if (!loginTargetsPassed([checked.value])) {
+    if (!loginTargetsPassed([checked.value]) && !isBaiyingNavigationBlocked(checked.value)) {
       appendUncheckedLoginTargets(
         results,
         targets,
@@ -7642,7 +7667,7 @@ async function checkLoginTargets(
 
 interface AccountSwitchFailure {
   classification: 'ACCOUNT_SWITCH_CAPTCHA' | 'ACCOUNT_SWITCH_LOGIN' | 'ACCOUNT_SWITCH_DISCONNECT' |
-    'SEARCHBOX_ZERO_EXHAUSTED' | 'SEARCHBOX_CONTROL_EXHAUSTED'
+    'SEARCHBOX_ZERO_EXHAUSTED' | 'SEARCHBOX_CONTROL_EXHAUSTED' | 'BAIYING_NAVIGATION_BLOCKED'
   reason: string
   message: string
   detail: string
@@ -7665,17 +7690,23 @@ function createAccountSwitchFailure(
     detail,
     stage: normalizedClassification === 'SEARCHBOX_ZERO_EXHAUSTED' || normalizedClassification === 'SEARCHBOX_CONTROL_EXHAUSTED'
       ? '百应选品搜索框恢复'
-      : normalizedClassification === 'ACCOUNT_SWITCH_CAPTCHA'
-        ? '账号安全验证检查'
-        : normalizedClassification === 'ACCOUNT_SWITCH_DISCONNECT'
-          ? '账号浏览器连接检查'
-          : '账号登录状态检查'
+      : normalizedClassification === 'BAIYING_NAVIGATION_BLOCKED'
+        ? '百应选品广场导航'
+        : normalizedClassification === 'ACCOUNT_SWITCH_CAPTCHA'
+          ? '账号安全验证检查'
+          : normalizedClassification === 'ACCOUNT_SWITCH_DISCONNECT'
+            ? '账号浏览器连接检查'
+            : '账号登录状态检查'
   }
 }
 
 function getAccountSwitchFailure(result: LoginPreflightAccount[]): AccountSwitchFailure | null {
   const account = result[0]
   if (!account || loginTargetsPassed(result)) return null
+  if (isBaiyingNavigationBlocked(account)) {
+    return createAccountSwitchFailure({ id: account.accountId, name: account.accountName },
+      account.baiying.message, 'BAIYING_NAVIGATION_BLOCKED')
+  }
   const platforms = [
     { name: '百应', ...account.baiying },
     { name: '创作者中心', ...account.creatorCenter }
@@ -7721,16 +7752,14 @@ async function collectAccountSwitchFailures(
   }
   verifiedLoginPreflight = null
   const results = await checkLoginTargets(targets, closeAfterAutomation, recordAttempt)
-  if (results.some((item) => isUnconfirmedLoginFalseNegative(item))) {
+  const unconfirmedLogins = results.filter((item) => !isBaiyingNavigationBlocked(item) && isUnconfirmedLoginFalseNegative(item))
+  if (unconfirmedLogins.length) {
     loginPreflight.value = {
       batchId,
       accounts: results,
       checking: false
     }
-    const unconfirmed = results
-      .filter((item) => isUnconfirmedLoginFalseNegative(item))
-      .map((item) => item.accountName)
-      .join('、')
+    const unconfirmed = unconfirmedLogins.map((item) => item.accountName).join('、')
     if (selectionProgress.value) {
       selectionProgress.value = {
         ...selectionProgress.value,
@@ -7749,16 +7778,17 @@ async function collectAccountSwitchFailures(
     const failure = getAccountSwitchFailure([result])
     if (failure) failures.set(result.accountId, failure)
   }
-  if (failures.size > 0) {
+  const manualFailures = results.filter((item) => {
+    const failure = failures.get(item.accountId)
+    return failure && failure.classification !== 'BAIYING_NAVIGATION_BLOCKED'
+  })
+  if (manualFailures.length) {
     loginPreflight.value = {
       batchId,
       accounts: results,
       checking: false
     }
-    const blockedAccounts = results
-      .filter((item) => failures.has(item.accountId))
-      .map((item) => item.accountName)
-      .join('、')
+    const blockedAccounts = manualFailures.map((item) => item.accountName).join('、')
     if (selectionProgress.value) {
       selectionProgress.value = {
         ...selectionProgress.value,
@@ -8089,6 +8119,8 @@ async function runSelectionBatch(): Promise<void> {
         requestedPoolResumeBatchId === batch.batchId || requestedRefillBatchId === batch.batchId
       const selectedPendingAccounts = filterPendingRecoveryAccounts(batch.accounts, selectedIds)
         .filter((account) => !isAutomaticRecovery || !requiresManualAccountRecovery(account))
+        .filter((account) => userInitiated || requestedRefillAccountId === account.accountId ||
+          toUserSelectionError(account.error).classification !== 'BAIYING_NAVIGATION_BLOCKED')
       if (!selectedPendingAccounts.length) {
         throw new Error('请至少勾选一个待恢复账号；未勾选的账号会保留原检查点。')
       }
@@ -8564,6 +8596,7 @@ async function runSelectionBatch(): Promise<void> {
       Boolean(persistedAccounts.find((task) => task.accountId === account.id)?.completed?.some(hasPreparedBatchVideo))
     let batchPhase: SelectionExecutionPhase = 'select'
     let selectionRoundInterrupted = false
+    const navigationDeferredAccounts = new Set<number>()
     const runAccount = async (account: AccountRow): Promise<SelectionAccountResult> => {
         if (account.id === requestedRefillAccountId) refillAccountStarted = true
         const task = persistedAccounts.find((item) => item.accountId === account.id)
@@ -8834,6 +8867,15 @@ async function runSelectionBatch(): Promise<void> {
             const reason = '手动暂停；登录预检已完成，当前账号尚未开始加车或发布。'
             await persist({ state: 'needs_retry', stage: task.stage || 'queued', error: reason })
             accountOutcome = { status: '部分完成', message: reason, continueBatch: false }
+          } else if (switchFailure?.classification === 'BAIYING_NAVIGATION_BLOCKED') {
+            await appendAccountLog({
+              stage: switchFailure.stage, code: switchFailure.classification,
+              message: switchFailure.reason, detail: safeCandidateCollectorErrorDetail(switchFailure.detail)
+            })
+            await persist({ state: 'needs_retry', stage: task.stage || 'account_preflight', error: switchFailure.reason })
+            navigationDeferredAccounts.add(account.id)
+            keepBrowserOpenForLogin = false
+            accountOutcome = { status: '部分完成', message: switchFailure.reason, continueBatch: true }
           } else if (waitingForLogin) {
             const reason = switchFailure?.reason ??
               'ACCOUNT_SWITCH_LOGIN：当前账号登录状态未确认；已保存检查点，关闭该账号浏览器后继续下一账号。'
@@ -8974,9 +9016,10 @@ async function runSelectionBatch(): Promise<void> {
           accountFailure = cause
           const classification = toUserSelectionError(cause).classification
           const accountUnavailable = isSelectionAccountUnavailable(classification)
-          if (accountUnavailable || isBaiyingCooldownClassification(classification)) {
+          const navigationBlocked = classification === 'BAIYING_NAVIGATION_BLOCKED'
+          if (accountUnavailable || navigationBlocked || isBaiyingCooldownClassification(classification)) {
             await logFailure({
-              stage: accountUnavailable ? '账号隔离跳过' : '消费账号商品核验',
+              stage: navigationBlocked ? '百应选品广场导航' : accountUnavailable ? '账号隔离跳过' : '消费账号商品核验',
               code: String(classification || 'ACCOUNT_SKIPPED'),
               message: '当前账号已保存缺额，关闭浏览器后继续下一账号：' + conciseFailureMessage(reason),
               detail: reason
@@ -8985,6 +9028,7 @@ async function runSelectionBatch(): Promise<void> {
               state: accountUnavailable ? 'failed' : 'needs_retry',
               stage: task.stage || 'candidate_fetch', error: reason
             })
+            if (navigationBlocked) navigationDeferredAccounts.add(account.id)
             accountFailure = null
             accountOutcome = {
               status: '部分完成',
@@ -9129,14 +9173,14 @@ async function runSelectionBatch(): Promise<void> {
       if (!await ensureConsumerPoolReady()) return
     }
     const resumePublication = !firstPassRunning && activeTaskAccounts.some(hasPendingPreparedVideo)
-    const selectionAccounts = selectionRoundInterrupted ? [] : resumePublication
+    const selectionAccounts = (selectionRoundInterrupted ? [] : resumePublication
       ? taskAccounts.filter((account) => persistedAccounts.find((task) => task.accountId === account.id)
         ?.completed?.some((item) => hasBatchVideoToPrepare(item) || Boolean(item.publishQueueTaskId)))
       : firstPassRunning
       ? taskAccounts.filter((account) => {
         const task = persistedAccounts.find((item) => item.accountId === account.id)
         return task && !firstSelectionPassFinished(task)
-      }) : taskAccounts
+      }) : taskAccounts).filter((account) => !navigationDeferredAccounts.has(account.id))
     const outcomes = await runSequentialSelectionBatch(
       selectionAccounts,
       async (account) => {
@@ -9170,7 +9214,12 @@ async function runSelectionBatch(): Promise<void> {
       if (!outcomes.some((item) => item.accountId === resumed.accountId)) outcomes.push(resumed)
     }
     if (!selectionRoundInterrupted && !manualPausePending() && allFirstSelectionPassesFinished()) {
-      const publishingAccounts = (userInitiated ? activeTaskAccounts : activeBatchAccounts).filter(hasPendingPreparedVideo)
+      const publishingAccounts = (userInitiated ? activeTaskAccounts : activeBatchAccounts).filter((account) => {
+        if (navigationDeferredAccounts.has(account.id) || !hasPendingPreparedVideo(account)) return false
+        const task = persistedAccounts.find((item) => item.accountId === account.id)
+        return userInitiated || requestedRefillAccountId === account.id ||
+          toUserSelectionError(task?.error).classification !== 'BAIYING_NAVIGATION_BLOCKED'
+      })
       if (publishingAccounts.length) {
         batchPhase = 'publish'
         livePublicationBatchId.value = batchId
@@ -9198,10 +9247,22 @@ async function runSelectionBatch(): Promise<void> {
             String(outcome.message ?? '').startsWith(COLLECTOR_WAIT_NOTICE)) continue
         const previousRound = Math.max(0, Number(task.sourcePoolState?.refillRound ?? 0) || 0)
         const round = previousRound + 1
+        const navigationBlocked = toUserSelectionError(task.error).classification === 'BAIYING_NAVIGATION_BLOCKED'
+        if (navigationBlocked && round > MAX_SELECTION_REFILL_ROUNDS) {
+          await persistAccount(task, {
+            sourcePoolState: { ...(task.sourcePoolState ?? { sources: {}, samePoolCount: 0 }),
+              refillRetryAt: undefined, refillStartFailures: undefined }
+          })
+          await runRecovery(['log', 'append', '--batch-id', batchId, '--account-id', String(task.accountId)], {
+            stage: '批次末尾补齐', code: 'WARNING_ACCOUNT_REFILL_LIMIT_REACHED',
+            message: '百应导航仍受遮挡，已达到自动补齐上限，原检查点已保留。', detail: task.error
+          })
+          continue
+        }
         const minutes = selectionRefillDelayMinutes(round) ?? 60
         const items = task.completed ?? []
         const target = Math.max(1, Math.min(10, Number(contexts.get(task.accountId)?.settings.candidateLimit ?? 5) || 5))
-        const waitingOnPublication = remainingBatchPublishSlots(items, target) === 0 &&
+        const waitingOnPublication = !navigationBlocked && remainingBatchPublishSlots(items, target) === 0 &&
           !items.some(hasBatchVideoToPrepare) && !items.some(hasPreparedBatchVideo)
         const now = Date.now()
         const futureSchedules = items.filter((item) => item.publishQueueStatus === 'scheduled' || item.publishQueueStatus === 'uploaded_waiting_publish')
@@ -9268,6 +9329,10 @@ async function runSelectionBatch(): Promise<void> {
     const filterApplyFailure = persistedAccounts.find((item) =>
       item.state === 'failed' && toUserSelectionError(item.error).classification === 'CATEGORY_FILTER_APPLY_FAILED'
     )
+    const quotaFailure = persistedAccounts.find((item) =>
+      (item.state === 'failed' || item.state === 'needs_retry') &&
+      item.stage === 'quota_check' && /配额|额度/.test(item.error)
+    )
     const blockReason = freshPublishRecoveryBlock({ accounts: persistedAccounts })
     if (blockReason) {
       error.value = blockReason
@@ -9282,6 +9347,8 @@ async function runSelectionBatch(): Promise<void> {
       error.value = accountSwitchFailure.error
     } else if (filterApplyFailure) {
       error.value = filterApplyFailure.error
+    } else if (quotaFailure) {
+      error.value = `账号「${quotaFailure.accountName}」：${quotaFailure.error}`
     } else if (refillingAccount && partial === 1 && !failed.length) {
       error.value = ''
     } else if (partial || failed.length) {
@@ -9289,7 +9356,7 @@ async function runSelectionBatch(): Promise<void> {
     }
     selectionProgress.value = {
       ...selectionProgress.value!,
-      state: 'finished',
+      state: terminalFailed ? 'failed' : 'finished',
       accountId: null,
       accountName: '',
       accountIndex: outcomes.length,
@@ -9300,7 +9367,9 @@ async function runSelectionBatch(): Promise<void> {
       itemIndex: null,
       itemTotal: null,
       percent: allComplete ? 100 : null,
-      resultSummary: `本批次确认加入选品车 ${confirmedCartProductCount} 个商品；上方流程百分比表示步骤完成度。`
+      resultSummary: quotaFailure
+        ? `本批次确认加入选品车 ${confirmedCartProductCount} 个商品；账号「${quotaFailure.accountName}」配额检查：${quotaFailure.error}`
+        : `本批次确认加入选品车 ${confirmedCartProductCount} 个商品。`
     }
     const latestAfterRun = await runRecovery(['batch', 'latest'])
     if (latestAfterRun.batch) {
@@ -10047,10 +10116,15 @@ onUnmounted(() => {
     <header class="page-head" data-workspace-section="selection-progress">
       <div>
         <h1>开始选品</h1>
-        <p>按已保存的规则，为启用账号自动挑选商品</p>
+        <p>
+          候选池 {{ candidatePoolProgress?.count ?? activeQuotaPool?.rows.length ?? 0 }} / {{ candidatePoolProgress?.target || activeQuotaPool?.target || global.candidatePoolTarget }} 件
+          <template v-if="selectionProgress?.accountName"> · {{ selectionProgress.accountName }}</template>
+          <template v-if="selectionProgress?.stage"> · {{ selectionProgress.stage }}</template>
+        </p>
       </div>
       <div class="head-actions">
-        <button class="btn" type="button" :disabled="busy" data-workspace-section-trigger="selection-settings selection-pools" data-workspace-section-stage="0" @click="openSelectionSettingsDialog">选品设置</button>
+        <button class="btn" type="button" data-workspace-section-trigger="selection-daily selection-accounts" data-workspace-section-stage="0" @click="selectionDetailsOpen = true">批次与定时</button>
+        <button class="btn" type="button" :disabled="busy" data-workspace-section-trigger="selection-settings" data-workspace-section-stage="0" @click="openSelectionSettingsDialog">选品设置</button>
         <button v-if="(busy && selectionProgress?.mode === 'batch' && selectionProgress?.state === 'running') || (!busy && recoveryBatch?.state === 'needs_retry') || manualPausePending()" class="btn selection-pause-action" type="button" :disabled="manualPausePending() || manualPauseSaving" @click="requestManualSelectionPause">
           {{ manualPausePending() ? (busy ? '正在安全暂停…' : '已暂停选品') : '暂停选品' }}
         </button>
@@ -10068,183 +10142,381 @@ onUnmounted(() => {
       <button class="btn" type="button" :disabled="busy" @click="discardUnsavedAccountPaths">撤销路径修改</button>
     </div>
     <p v-if="error" class="error selection-top-feedback" role="alert">{{ selectionErrorPresentation.userMessage }}</p>
-    <details v-if="error && selectionErrorPresentation.diagnostic" class="selection-diagnostic">
-      <summary>查看错误详情</summary><pre>{{ selectionErrorPresentation.diagnostic }}</pre>
-    </details>
-    <p v-if="notice" class="notice selection-top-feedback" role="status">{{ selectionNoticePresentation.userMessage }}</p>
-    <div v-if="savedLocalPools[0] && savedLocalPools[0].count + savedLocalPools[0].pendingRevalidationCount > 0" class="saved-local-pool-banner" role="status">
-      <span>本机已有候选池：{{ savedLocalPools[0].count + savedLocalPools[0].pendingRevalidationCount }} 件已存。手动选择历史池后，可用候选直接进入批次。</span>
-      <button class="btn" type="button" :disabled="busy" @click="openSelectionPoolDialog">查看候选池</button>
+    <p v-else-if="notice" class="notice selection-top-feedback" role="status">{{ selectionNoticePresentation.userMessage }}</p>
+    <div class="selection-list-toolbar" role="group" aria-label="候选商品列表">
+      <button class="btn" type="button" :class="{ active: selectionListView === 'current' }" :aria-pressed="selectionListView === 'current'"
+        data-workspace-section-trigger="selection-pools" data-workspace-section-stage="0" @click="showSelectionList('current')">当前候选</button>
+      <button class="btn" type="button" :class="{ active: selectionListView === 'history' }" :aria-pressed="selectionListView === 'history'" @click="showSelectionList('history')">历史池</button>
+      <button v-if="selectionListView === 'preview' || candidates.length" class="btn" type="button" :class="{ active: selectionListView === 'preview' }"
+        :aria-pressed="selectionListView === 'preview'" @click="showSelectionList('preview')">预览（{{ candidates.length }}）</button>
+      <button class="btn selection-preview-action" type="button" :disabled="busy" @click="previewSettingsCandidates">预览候选</button>
     </div>
-    <details class="client-advanced" data-workspace-section="selection-daily">
-      <summary>每日定时选品：{{ dailySelectionSchedule.enabled ? `已开启，每天 ${dailySelectionSchedule.time}` : '未开启' }}</summary>
-    <section class="daily-selection-schedule" aria-label="每日定时选品">
-      <div class="daily-selection-copy">
-        <strong>每日定时选品</strong>
-        <span>{{ dailySelectionSchedule.enabled ? `每天 ${dailySelectionSchedule.time} 为所有启用账号启动当前自动流程` : '关闭中；启用后按每天设定时间自动开始' }}</span>
-        <small>客户端运行期间到点自动启动。错过时间的旧批次保留，点击“继续选品”接续。用户手动暂停、未登录或需要验证时等待处理。</small>
-      </div>
-      <label class="daily-schedule-toggle">
-        <input v-model="dailySelectionSchedule.enabled" type="checkbox" :disabled="dailySelectionSchedule.saving" @change="!dailySelectionSchedule.enabled && (dailySelectionSchedule.launchAtLogin = false)">
-        启用
-      </label>
-      <label class="daily-schedule-time">开始时间
-        <input v-model="dailySelectionSchedule.time" type="time" :disabled="dailySelectionSchedule.saving || !dailySelectionSchedule.enabled">
-      </label>
-      <label v-if="dailySelectionSchedule.canLaunchAtLogin" class="daily-schedule-toggle">
-        <input v-model="dailySelectionSchedule.launchAtLogin" type="checkbox" :disabled="dailySelectionSchedule.saving || !dailySelectionSchedule.enabled">
-        随 Windows 登录启动
-      </label>
-      <span v-else class="daily-schedule-login-hint" title="在安装版客户端中可启用开机启动">需保持客户端运行；安装版可设置随 Windows 登录启动</span>
-      <button class="btn" :disabled="dailySelectionSchedule.saving" @click="saveDailySelectionSchedule">
-        {{ dailySelectionSchedule.saving ? '保存中…' : '保存定时' }}
-      </button>
-    </section>
-    </details>
-    <details v-if="accounts.length" class="account-statuses" data-workspace-section="selection-accounts"><summary>账号选品状态（{{ accounts.length }}）</summary><span v-for="account in accounts" :key="account.id">{{ account.name }}：{{ accountStatuses[account.id] }}</span></details>
-    <section v-if="selectionCooldownArmed" class="selection-cooldown" role="status" aria-live="polite">
-      <strong>百应暂时限流</strong>
-      <p v-if="selectionCooldownRemaining > 0 && autoResumeAccountId !== null">已暂停后续百应请求，约 {{ selectionCooldownRemaining }} 秒后将从本机保存的检查点自动继续选品。</p>
-      <p v-else-if="selectionCooldownRemaining > 0">百应请求暂缓约 {{ selectionCooldownRemaining }} 秒，到期后可手动继续选品。</p>
-      <p v-else-if="autoResumeAccountId !== null">冷却已结束，正在从保存的检查点自动继续；也可手动点击“继续选品”。</p>
-      <p v-else>冷却已结束，可点击“继续选品”。</p>
-    </section>
-    <section v-if="showCandidatePoolProgress" class="selection-progress-card selection-pool-progress" :class="{ finished: batchStageProgress?.started, failed: batchProgressPhase === 'pool' && selectionProgress?.state === 'failed' }" aria-live="polite">
-      <div class="selection-progress-head">
-        <strong>第一阶段 · 共享候选池</strong>
-        <span v-if="batchStageProgress?.admitted">已达到 {{ CANDIDATE_POOL_START_PERCENT }}% 启动门槛</span>
-        <span v-else-if="batchStageProgress?.started">本批已进入选品</span>
-        <span v-else-if="selectionProgress?.state === 'running'">采集与复用检查中</span>
-        <span v-else>检查点待续</span>
-      </div>
-      <div class="selection-progress-overall">
-        <strong>{{ candidatePoolProgressPercent === null ? '待读取' : `${candidatePoolProgressPercent}%` }}</strong>
-        <span>已保存 {{ candidatePoolProgress?.count ?? '待读取' }}/{{ candidatePoolProgress?.target || '待读取' }} 件
-          <template v-if="!batchStageProgress?.started"> · 有效候选达到 {{ CANDIDATE_POOL_START_PERCENT }}% 后开始选品</template>
-        </span>
-      </div>
-      <div class="selection-progress-track" role="progressbar"
-        :aria-valuenow="candidatePoolProgressPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
-        :aria-valuetext="`候选池已保存 ${candidatePoolProgress?.count ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
-        <span v-if="candidatePoolProgressPercent === null && selectionProgress?.state === 'running'" class="selection-progress-indeterminate"></span>
-        <span v-else-if="candidatePoolProgressPercent !== null" class="selection-progress-fill" :style="{ width: `${candidatePoolProgressPercent}%` }"></span>
-      </div>
-      <p v-if="batchProgressPhase === 'pool' && selectionProgress?.stage" class="selection-progress-message">
-        {{ selectionProgress.stage }}<span v-if="selectionProgress.message"> · {{ selectionProgressPresentation.userMessage }}</span>
-      </p>
-      <div v-if="candidatePoolSourceProgress.length" class="selection-pool-source-progress">
-        <span v-for="source in candidatePoolSourceProgress" :key="source.key">
-          {{ source.label }}：{{ source.enabled ? (source.target === null ? `${source.collected} 件` : `${source.collected}/${source.target} 件`) : '已关闭' }}
-        </span>
-      </div>
-      <details v-if="candidatePoolProgress?.mode === 'quota' && candidatePoolProgress?.quotaProgress.length" class="selection-progress-details">
-        <summary>查看来源与类目配额</summary>
-        <ul class="selection-pool-quota-progress">
-          <li v-for="quota in candidatePoolProgress?.quotaProgress ?? []" :key="quota.ruleId">
-            {{ candidatePoolProgressRuleLabel(quota.ruleId) }}：{{ quota.collected }}/{{ quota.effectiveTarget ?? quota.target }} 件，缺 {{ quota.deficit }} 件
-            <small v-if="quota.transferredIn || quota.transferredOut">（原配额 {{ quota.target }}，转入 {{ quota.transferredIn ?? 0 }}、转出 {{ quota.transferredOut ?? 0 }}）</small>
-          </li>
-        </ul>
-      </details>
-      <details v-if="batchProgressPhase === 'pool' && selectionProgress?.message && selectionProgressPresentation.diagnostic" class="selection-diagnostic">
-        <summary>查看诊断详情</summary><pre>{{ selectionProgressPresentation.diagnostic }}</pre>
-      </details>
-    </section>
-    <section v-if="batchStageProgress?.started" class="batch-stage-progress" aria-label="本批分阶段进度">
-      <div class="batch-stage-overview">
-        <div>
-          <h2>第二阶段 · 账号选品</h2>
-          <p><strong>{{ batchStageProgress.finished }}/{{ batchStageProgress.tasks.length }}</strong> 个账号结束首轮</p>
-        </div>
-        <div>
-          <h2>第三阶段 · 抖音发布</h2>
-          <p><strong>{{ batchStageProgress.published }}/{{ batchStageProgress.target }}</strong> 件已记录发布回执</p>
-          <small>{{ batchStageProgress.publicationStatus }}</small>
-        </div>
-      </div>
-      <div class="batch-stage-table">
-        <table aria-label="本批各账号选品与发布数量">
-          <thead><tr><th>账号</th><th>首轮选品</th><th>确认加车</th><th>已备视频</th><th>确认发布</th></tr></thead>
-          <tbody>
-            <tr v-for="task in batchStageProgress.tasks" :key="task.id"
-              :class="{ current: batchStageProgress.running && selectionProgress?.accountId === task.id }">
-              <th scope="row">{{ task.name }}</th>
-              <td>{{ task.state === 'failed' ? '待处理' : task.firstPassFinished ? '首轮已结束' :
-                batchStageProgress.done ? '未完成' : batchStageProgress.paused || task.state === 'needs_retry' ? '待恢复' :
-                  batchStageProgress.running && task.state === 'in_progress' ? '选品中' :
-                    task.state === 'in_progress' ? '待恢复' : '等待开始' }}</td>
-              <td>{{ task.cart }}/{{ task.target }} 件</td>
-              <td>{{ task.prepared }} 件</td>
-              <td>{{ task.published }}/{{ task.target }} 件</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-    <section v-if="selectionProgress && (selectionProgress.mode === 'preview' || (batchProgressPhase === 'account' && (!candidatePoolProgress || batchStageProgress?.started)))" class="selection-progress-card" :class="selectionProgress.state" aria-live="polite">
-      <div class="selection-progress-head">
-        <strong>{{ selectionProgress.mode === 'preview' ? '候选预览进度' : batchStageProgress?.publishing ? '本轮发布执行详情' : '本轮执行详情' }}</strong>
-        <span v-if="selectionProgress.accountId !== null">
-          已处理 {{ selectionProgress.completedAccounts }}/{{ selectionProgress.accountTotal }} 个账号 · 当前 {{ selectionProgress.accountName }}（{{ selectionProgress.accountIndex }}/{{ selectionProgress.accountTotal }}）
-        </span>
-        <span v-else-if="selectionProgress.accountTotal > 0">
-          已处理账号 {{ selectionProgress.completedAccounts }}/{{ selectionProgress.accountTotal }}
-        </span>
-      </div>
-      <div class="selection-progress-overall">
-        <strong>{{ selectionWorkflowPercent === null ? selectionProgress.state === 'running' ? '执行中' : '本轮待续' : `${selectionWorkflowPercent}%` }}</strong>
-        <span>{{ selectionProgress.stage }}<template v-if="selectionWorkflowPercent !== null && selectionProgress.mode === 'batch'"> · 步骤估算</template></span>
-      </div>
-      <div class="selection-progress-track" role="progressbar"
-        :aria-valuenow="selectionWorkflowPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
-        :aria-valuetext="selectionWorkflowPercent === null ? selectionProgress.state === 'running' ? '账号阶段执行中' : '账号阶段本轮结束，仍需核对检查点' : `当前账号流程估算 ${selectionWorkflowPercent}%`">
-        <span v-if="selectionWorkflowPercent === null && selectionProgress.state === 'running'" class="selection-progress-indeterminate"></span>
-        <span v-else-if="selectionWorkflowPercent !== null" class="selection-progress-fill" :style="{ width: `${selectionWorkflowPercent}%` }"></span>
-      </div>
-      <p v-if="selectionProgress.resultSummary" class="selection-progress-result">{{ selectionProgress.resultSummary }}</p>
-      <div class="selection-progress-meta">
-        <strong v-if="selectionProgress.itemTotal !== null">当前商品 {{ selectionProgress.itemIndex ?? 0 }}/{{ selectionProgress.itemTotal }}</strong>
-        <span v-else>阶段 {{ selectionWorkflowStageIndex + 1 }}/{{ selectionWorkflowSteps.length }}</span>
-      </div>
-      <details class="selection-progress-details">
-        <summary>查看完整流程与详情（{{ selectionWorkflowSteps.length }} 个阶段）</summary>
-        <ol class="selection-progress-steps" aria-label="选品完整流程">
-          <li v-for="(step, index) in selectionWorkflowStepStates" :key="step.key" :class="step.status">
-            <span class="selection-progress-step-marker">{{ step.status === 'completed' ? '✓' : index + 1 }}</span>
-            <strong>{{ step.label }}</strong>
-            <span class="selection-progress-step-status">{{ step.statusText }}</span>
-          </li>
-        </ol>
-        <div class="selection-progress-meta">
-          <strong v-if="selectionWorkflowStagePercent !== null">本阶段 {{ selectionWorkflowStagePercent }}%</strong>
-          <span v-else-if="selectionProgress.state === 'running'">当前阶段执行中，平台暂未提供精确比例</span>
-          <span v-if="selectionProgress.stepTotal !== null && selectionProgress.stepTotal !== undefined">
-            {{ selectionProgress.stepUnit === '秒' ? '已等待' : '阶段计数' }}
-            {{ selectionProgress.stepIndex ?? 0 }}/{{ selectionProgress.stepTotal }}{{ selectionProgress.stepUnit ? ` ${selectionProgress.stepUnit}` : '' }}
-          </span>
-          <span v-if="selectionProgress.itemTotal !== null">当前商品 {{ selectionProgress.itemIndex ?? 0 }}/{{ selectionProgress.itemTotal }}</span>
-        </div>
-        <small>{{ candidatePoolProgress && selectionProgress.mode === 'batch' ? '当前账号百分比按阶段权重估算；候选池已存数量以上方落盘结果为准。' : '流程百分比按阶段权重估算；商品计数和可用的阶段比例来自实时回报。' }}</small>
-        <p v-if="selectionProgress.message" class="selection-progress-message">{{ selectionProgressPresentation.userMessage }}</p>
-        <details v-if="selectionProgress.message && selectionProgressPresentation.diagnostic" class="selection-diagnostic">
-          <summary>查看诊断详情</summary><pre>{{ selectionProgressPresentation.diagnostic }}</pre>
-        </details>
-      </details>
-    </section>
+    <div class="selection-list-region" data-workspace-section="selection-pools">
+        <section v-if="selectionListView === 'current'" class="card selection-list-panel" aria-label="当前批次候选池商品">
+          <label class="active-pool-search">搜索商品 ID 或名称
+            <input v-model="activePoolSearch" type="search" placeholder="输入商品 ID 或名称">
+          </label>
+          <p v-if="!activePoolFilteredItems.length" class="selection-list-empty">{{ activePoolSearch ? '没有找到匹配的商品。' : '当前批次还没有已保存的候选商品。' }}</p>
+          <ul
+            v-else ref="activePoolList" class="saved-pool-items active-pool-items"
+            :style="{ '--active-pool-row-height': activePoolRowHeight + 'px' }"
+            aria-label="本页候选商品" tabindex="0" @scroll.passive="onActivePoolScroll"
+          >
+            <li
+              v-if="activePoolWindow.start" class="active-pool-spacer" aria-hidden="true"
+              :style="{ height: activePoolWindow.start * activePoolRowHeight + 'px' }"
+            ></li>
+            <li
+              v-for="(item, index) in activePoolWindow.items" :key="item.productId" class="active-pool-row"
+              :aria-posinset="activePoolWindow.start + index + 1" :aria-setsize="activePoolPageItems.length"
+            >
+              <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
+                <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}</small>
+              </button>
+            </li>
+            <li
+              v-if="activePoolWindow.trailingRows" class="active-pool-spacer" aria-hidden="true"
+              :style="{ height: activePoolWindow.trailingRows * activePoolRowHeight + 'px' }"
+            ></li>
+          </ul>
+          <div v-if="activeQuotaPool?.rows.length" class="saved-pool-pagination">
+            <span aria-live="polite">
+              共 {{ activePoolFilteredItems.length }} 件
+              <template v-if="activePoolPageItems.length"> · 显示 {{ activePoolPageStart + 1 }}–{{ activePoolPageStart + activePoolPageItems.length }} 件</template>
+              · 第 {{ activePoolPage }}/{{ activePoolPageCount }} 页
+            </span>
+            <form class="active-pool-page-size" @submit.prevent="applyActivePoolPageSize">
+              <label>每页
+                <input
+                  v-model="activePoolPageSizeInput" type="text" inputmode="numeric" autocomplete="off"
+                  aria-label="每页条数（1 至 10000）" :aria-invalid="Boolean(activePoolPageSizeError)"
+                  @input="activePoolPageSizeError = ''"
+                >
+                条
+              </label>
+              <button class="btn" type="submit">应用</button>
+            </form>
+            <button class="btn" type="button" :disabled="activePoolPage <= 1" @click="activePoolPage -= 1">上一页</button>
+            <button class="btn" type="button" :disabled="activePoolPage >= activePoolPageCount" @click="activePoolPage += 1">下一页</button>
+          </div>
+          <p v-if="activePoolPageSizeError" class="active-pool-page-size-error" role="alert">{{ activePoolPageSizeError }}</p>
+        </section>
+        <section v-if="selectionListView === 'history'" class="card saved-local-pools selection-list-panel" aria-label="本机已有候选池">
+          <div class="selection-history-tools">
+            <button v-if="savedPoolBrowserBatchId" class="btn" type="button" @click="closeSavedPoolBrowser">返回历史批次</button>
+            <button v-else class="btn" type="button" :disabled="busy || savedLocalPoolLoading" @click="loadSavedLocalPools">刷新候选池</button>
+            <form v-if="savedPoolBrowserBatchId" class="saved-pool-search" @submit.prevent="loadSavedPoolItems(1)">
+              <input v-model="savedPoolSearch" type="search" aria-label="按商品 ID 或名称搜索候选池" placeholder="搜索商品 ID 或名称">
+              <button class="btn" type="submit" :disabled="savedPoolItemsLoading">搜索</button>
+            </form>
+          </div>
+          <div v-if="!savedPoolBrowserBatchId" class="selection-list-scroll" tabindex="0" aria-label="历史候选批次">
+          <p v-if="savedLocalPoolLoading" class="hint">正在读取本机候选池…</p>
+          <p v-else-if="!savedLocalPools.length" class="hint">本机还没有已保存商品的候选池。</p>
+          <article v-for="pool in savedLocalPools.slice(0, 3)" :key="pool.batchId" class="saved-local-pool">
+            <div class="saved-local-pool-heading">
+              <div>
+                <strong>{{ pool.status === 'ready' ? '原池曾达标' : '原池采集中' }} · 历史保存 {{ pool.count + pool.pendingRevalidationCount }} 件 / 原目标 {{ pool.target }} 件</strong>
+                <span>原池当前计数 {{ pool.count }} 件 · 24 小时内采集 {{ pool.recentCount }} 件 · {{ pool.mode === 'quota' ? '按来源与类目配额' : '总数目标' }}</span>
+                <small>佣金 {{ pool.minimumCommissionRate ?? '不限' }}%–{{ pool.maximumCommissionRate ?? '不限' }}% · 排除类目 {{ pool.excludedCategoryCount }} 项</small>
+                <small>采集于 {{ pool.capturedAt ? new Date(pool.capturedAt).toLocaleString('zh-CN') : '时间未知' }} · 原批次 {{ pool.batchId }}</small>
+              </div>
+              <button class="btn primary" type="button" :disabled="busy || savedLocalPoolLoading || pool.count + pool.pendingRevalidationCount < 1 || ['in_progress', 'needs_retry'].includes(recoveryBatch?.state ?? '')" @click="useSavedLocalPool(pool)">使用此池继续选品</button>
+            </div>
+            <div class="saved-local-pool-meter" :aria-label="`原批次已存 ${pool.count} 件，原目标 ${pool.target} 件`">
+              <span :style="{ width: `${Math.min(100, Math.round(pool.count / Math.max(1, pool.target) * 100))}%` }"></span>
+            </div>
+            <div class="saved-local-pool-sources">
+              <div v-for="(count, source) in pool.sourceCounts" :key="source">
+                <span>{{ localPoolSourceLabels[source] ?? source }} {{ count }} 件</span>
+                <div class="saved-local-pool-source-meter"><span :style="{ width: `${localPoolSourcePercent(pool, count)}%` }"></span></div>
+              </div>
+            </div>
+            <details v-if="pool.duplicateBatches.length" class="saved-pool-duplicates">
+              <summary>同商品池的其他历史批次（{{ pool.duplicateBatches.length }}）</summary>
+              <ul>
+                <li v-for="duplicate in pool.duplicateBatches" :key="duplicate.batchId">
+                  {{ duplicate.capturedAt ? new Date(duplicate.capturedAt).toLocaleString('zh-CN') : '时间未知' }} · 批次 {{ duplicate.batchId }}
+                </li>
+              </ul>
+            </details>
+            <button class="btn" type="button" @click="openSavedPoolBrowser(pool)">
+              查看全部 {{ pool.count + pool.pendingRevalidationCount }} 件已存商品
+            </button>
+          </article>
+          </div>
+          <template v-else>
+            <div :key="[savedPoolPage, savedPoolAppliedSearch].join(':')" class="selection-list-scroll" tabindex="0" aria-label="历史候选商品">
+                <p v-if="savedPoolItemsLoading" class="hint" role="status">正在读取商品…</p>
+                <p v-if="savedPoolItemsError" class="error" role="alert">{{ savedPoolItemsError }}</p>
+                <p v-if="!savedPoolItemsLoading && !savedPoolItemsError && !savedPoolItems.length" class="hint">没有找到匹配的商品。</p>
+                <ul v-if="savedPoolItems.length" class="saved-pool-items">
+                  <li v-for="item in savedPoolItems" :key="item.productId">
+                    <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
+                      <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}{{ item.revalidationPending ? ' · 待重核' : '' }}</small>
+                    </button>
+                  </li>
+                </ul>
+            </div>
+                <div v-if="savedPoolTotal > 0" class="saved-pool-pagination">
+                  <span>共 {{ savedPoolTotal }} 件 · 第 {{ savedPoolPage }}/{{ savedPoolPageCount }} 页</span>
+                  <button class="btn" type="button" :disabled="savedPoolItemsLoading || savedPoolPage <= 1" @click="loadSavedPoolItems(savedPoolPage - 1)">上一页</button>
+                  <button class="btn" type="button" :disabled="savedPoolItemsLoading || savedPoolPage >= savedPoolPageCount" @click="loadSavedPoolItems(savedPoolPage + 1)">下一页</button>
+                </div>
+          </template>
+        </section>
+        <section v-if="selectionListView === 'preview'" id="candidate-pool" class="card selection-list-panel" aria-label="预览候选商品">
+          <p v-if="!candidates.length" class="selection-list-empty">{{ busy ? '正在读取候选商品…' : '暂无预览商品。点击「预览候选」读取。' }}</p>
+          <div v-else class="selection-list-scroll" tabindex="0" aria-label="预览候选商品列表">
+          <div v-if="categoryRecommendations.length" class="category-recommendations">
+            <strong>系统重点类目推荐</strong>
+            <span v-for="item in categoryRecommendations.slice(0, 3)" :key="item.categoryId" class="category-recommendation">
+              {{ categoryName(item.categoryId) }}（{{ item.categoryId }}） · 高分商品 {{ item.highScoreCount }} 个 · 平均分 {{ item.averageScore }}
+            </span>
+            <details v-if="categoryRecommendations.length > 3" class="category-recommendation-more">
+              <summary>查看其余 {{ categoryRecommendations.length - 3 }} 个推荐类目</summary>
+              <span v-for="item in categoryRecommendations.slice(3)" :key="item.categoryId" class="category-recommendation">
+                {{ categoryName(item.categoryId) }}（{{ item.categoryId }}） · 高分商品 {{ item.highScoreCount }} 个 · 平均分 {{ item.averageScore }}
+              </span>
+            </details>
+          </div>
+          <div v-for="candidate in candidates" :key="candidate.productId" class="candidate-row">
+            <input type="checkbox" :checked="candidate.selected" disabled>
+            <span class="candidate-main"><b :title="candidate.title">{{ candidate.title }}</b><small>商品 ID：{{ candidate.productId }} · 月销：{{ candidate.monthSales ?? '平台未提供' }} · 佣金：{{ candidate.commissionRate ?? '平台未提供' }}% · 体验分：{{ candidate.dataMetrics?.experienceScore ?? candidate.shopScore ?? '平台未提供' }} · {{ candidate.trendRising ? '走势上升' : '走势未确认上升' }}</small><small v-if="candidate.detailCapturedAt || candidate.analysisScore !== undefined || candidate.unifiedScore !== undefined">统一分：{{ candidate.unifiedScore ?? candidate.analysisScore ?? '暂无可评分实测数据' }}/100<span v-if="candidate.hotOrRankBoost">（热点/榜单加权 +{{ candidate.hotOrRankBoost }}）</span><span v-if="candidate.businessPriorityBoost">（经营推荐加权 +{{ candidate.businessPriorityBoost }}）</span> · 数据覆盖 {{ candidate.analysisCoverage ?? 0 }}/{{ candidate.analysisMetricCount ?? 0 }} 项 · {{ candidate.analysisStatus ?? '已分析' }}<span v-if="candidate.status"> · {{ candidate.status }}</span></small><details v-if="candidate.analysisReasons?.length" class="candidate-analysis" @click.stop><summary>查看数据分析依据</summary><small>{{ candidate.analysisReasons.join('；') }}</small></details><small v-if="candidate.sources?.length" class="source-badges">来源命中：{{ candidateSourceLabels(candidate) }}</small><small v-if="candidate.categoryStatus === '类目未知'" class="warning">类目未知；通用数据模式可按数据门槛参与，品类推荐不计入</small><small v-if="candidate.publicationLock" class="warning">{{ productPublishLockLabel(candidate.publicationLock) }}</small></span>
+            <button class="btn candidate-detail-action" type="button" @click="openCandidateDetails(candidate, $event)">查看详情</button>
+          </div>
+          </div>
+        </section>
+    </div>
 
-    <details class="client-advanced selection-settings-advanced" :class="{ 'selection-settings-advanced--dialog': selectionSettingsDialogOpen }" :open="selectionSettingsDialogOpen || Boolean(error) || recoveryBatch?.state === 'needs_retry' || undefined">
-      <summary @click="selectionSettingsDialogOpen && $event.preventDefault()">
-        选品设置
-      </summary>
-      <button v-if="selectionSettingsDialogOpen" class="selection-settings-dialog-close" type="button" aria-label="关闭选品设置" :disabled="busy" @click="closeSelectionSettingsDialog">×</button>
+    <Teleport to="body">
+      <div v-if="selectionDetailsOpen" class="selection-settings-dialog-backdrop selection-info-mask" @click.self="selectionDetailsOpen = false" @keydown.esc.window.stop="selectionDetailsOpen = false">
+        <section class="selection-info-dialog" role="dialog" aria-modal="true" aria-label="批次详情与定时选品">
+          <header class="section-title"><h2>批次详情与定时</h2><button class="btn" type="button" @click="selectionDetailsOpen = false">关闭</button></header>
+          <div class="selection-info-content">
+            <p v-if="error" class="error" role="alert">{{ selectionErrorPresentation.userMessage }}</p>
+            <p v-else-if="notice" class="notice" role="status">{{ selectionNoticePresentation.userMessage }}</p>
+            <details v-if="error && selectionErrorPresentation.diagnostic" class="selection-diagnostic">
+              <summary>查看错误详情</summary><pre>{{ selectionErrorPresentation.diagnostic }}</pre>
+            </details>
+            <details class="client-advanced" data-workspace-section="selection-daily">
+              <summary>每日定时选品：{{ dailySelectionSchedule.enabled ? `已开启，每天 ${dailySelectionSchedule.time}` : '未开启' }}</summary>
+            <section class="daily-selection-schedule" aria-label="每日定时选品">
+              <div class="daily-selection-copy">
+                <strong>每日定时选品</strong>
+                <span>{{ dailySelectionSchedule.enabled ? `每天 ${dailySelectionSchedule.time} 为所有启用账号启动当前自动流程` : '关闭中；启用后按每天设定时间自动开始' }}</span>
+                <small>客户端运行期间到点自动启动。错过时间的旧批次保留，点击“继续选品”接续。用户手动暂停、未登录或需要验证时等待处理。</small>
+              </div>
+              <label class="daily-schedule-toggle">
+                <input v-model="dailySelectionSchedule.enabled" type="checkbox" :disabled="dailySelectionSchedule.saving" @change="!dailySelectionSchedule.enabled && (dailySelectionSchedule.launchAtLogin = false)">
+                启用
+              </label>
+              <label class="daily-schedule-time">开始时间
+                <input v-model="dailySelectionSchedule.time" type="time" :disabled="dailySelectionSchedule.saving || !dailySelectionSchedule.enabled">
+              </label>
+              <label v-if="dailySelectionSchedule.canLaunchAtLogin" class="daily-schedule-toggle">
+                <input v-model="dailySelectionSchedule.launchAtLogin" type="checkbox" :disabled="dailySelectionSchedule.saving || !dailySelectionSchedule.enabled">
+                随 Windows 登录启动
+              </label>
+              <span v-else class="daily-schedule-login-hint" title="在安装版客户端中可启用开机启动">需保持客户端运行；安装版可设置随 Windows 登录启动</span>
+              <button class="btn" :disabled="dailySelectionSchedule.saving" @click="saveDailySelectionSchedule">
+                {{ dailySelectionSchedule.saving ? '保存中…' : '保存定时' }}
+              </button>
+            </section>
+            </details>
+            <details v-if="accounts.length" class="account-statuses" data-workspace-section="selection-accounts"><summary>账号选品状态（{{ accounts.length }}）</summary><span v-for="account in accounts" :key="account.id">{{ account.name }}：{{ accountStatuses[account.id] }}</span></details>
+            <section v-if="selectionCooldownArmed" class="selection-cooldown" role="status" aria-live="polite">
+              <strong>百应暂时限流</strong>
+              <p v-if="selectionCooldownRemaining > 0 && autoResumeAccountId !== null">已暂停后续百应请求，约 {{ selectionCooldownRemaining }} 秒后将从本机保存的检查点自动继续选品。</p>
+              <p v-else-if="selectionCooldownRemaining > 0">百应请求暂缓约 {{ selectionCooldownRemaining }} 秒，到期后可手动继续选品。</p>
+              <p v-else-if="autoResumeAccountId !== null">冷却已结束，正在从保存的检查点自动继续；也可手动点击“继续选品”。</p>
+              <p v-else>冷却已结束，可点击“继续选品”。</p>
+            </section>
+            <section v-if="showCandidatePoolProgress" class="selection-progress-card selection-pool-progress" :class="{ finished: batchStageProgress?.started, failed: batchProgressPhase === 'pool' && selectionProgress?.state === 'failed' }" aria-live="polite">
+              <div class="selection-progress-head">
+                <strong>第一阶段 · 共享候选池</strong>
+                <span v-if="batchStageProgress?.admitted">已达到 {{ CANDIDATE_POOL_START_PERCENT }}% 启动门槛</span>
+                <span v-else-if="batchStageProgress?.started">本批已进入选品</span>
+                <span v-else-if="selectionProgress?.state === 'running'">采集与复用检查中</span>
+                <span v-else>检查点待续</span>
+              </div>
+              <div class="selection-progress-overall">
+                <strong>{{ candidatePoolProgressPercent === null ? '待读取' : `${candidatePoolProgressPercent}%` }}</strong>
+                <span>已保存 {{ candidatePoolProgress?.count ?? '待读取' }}/{{ candidatePoolProgress?.target || '待读取' }} 件
+                  <template v-if="!batchStageProgress?.started"> · 有效候选达到 {{ CANDIDATE_POOL_START_PERCENT }}% 后开始选品</template>
+                </span>
+              </div>
+              <div class="selection-progress-track" role="progressbar"
+                :aria-valuenow="candidatePoolProgressPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
+                :aria-valuetext="`候选池已保存 ${candidatePoolProgress?.count ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
+                <span v-if="candidatePoolProgressPercent === null && selectionProgress?.state === 'running'" class="selection-progress-indeterminate"></span>
+                <span v-else-if="candidatePoolProgressPercent !== null" class="selection-progress-fill" :style="{ width: `${candidatePoolProgressPercent}%` }"></span>
+              </div>
+              <p v-if="batchProgressPhase === 'pool' && selectionProgress?.stage" class="selection-progress-message">
+                {{ selectionProgress.stage }}<span v-if="selectionProgress.message"> · {{ selectionProgressPresentation.userMessage }}</span>
+              </p>
+              <div v-if="candidatePoolSourceProgress.length" class="selection-pool-source-progress">
+                <span v-for="source in candidatePoolSourceProgress" :key="source.key">
+                  {{ source.label }}：{{ source.enabled ? (source.target === null ? `${source.collected} 件` : `${source.collected}/${source.target} 件`) : '已关闭' }}
+                </span>
+              </div>
+              <details v-if="candidatePoolProgress?.mode === 'quota' && candidatePoolProgress?.quotaProgress.length" class="selection-progress-details">
+                <summary>查看来源与类目配额</summary>
+                <ul class="selection-pool-quota-progress">
+                  <li v-for="quota in candidatePoolProgress?.quotaProgress ?? []" :key="quota.ruleId">
+                    {{ candidatePoolProgressRuleLabel(quota.ruleId) }}：{{ quota.collected }}/{{ quota.effectiveTarget ?? quota.target }} 件，缺 {{ quota.deficit }} 件
+                    <small v-if="quota.transferredIn || quota.transferredOut">（原配额 {{ quota.target }}，转入 {{ quota.transferredIn ?? 0 }}、转出 {{ quota.transferredOut ?? 0 }}）</small>
+                  </li>
+                </ul>
+              </details>
+              <details v-if="batchProgressPhase === 'pool' && selectionProgress?.message && selectionProgressPresentation.diagnostic" class="selection-diagnostic">
+                <summary>查看诊断详情</summary><pre>{{ selectionProgressPresentation.diagnostic }}</pre>
+              </details>
+            </section>
+            <section v-if="batchStageProgress?.started" class="batch-stage-progress" aria-label="本批分阶段进度">
+              <div class="batch-stage-overview">
+                <div>
+                  <h2>第二阶段 · 账号选品</h2>
+                  <p><strong>{{ batchStageProgress.finished }}/{{ batchStageProgress.tasks.length }}</strong> 个账号结束首轮</p>
+                </div>
+                <div>
+                  <h2>第三阶段 · 抖音发布</h2>
+                  <p><strong>{{ batchStageProgress.published }}/{{ batchStageProgress.target }}</strong> 件已记录发布回执</p>
+                  <small>{{ batchStageProgress.publicationStatus }}</small>
+                </div>
+              </div>
+              <div class="batch-stage-table">
+                <table aria-label="本批各账号选品与发布数量">
+                  <thead><tr><th>账号</th><th>首轮选品</th><th>确认加车</th><th>已备视频</th><th>确认发布</th></tr></thead>
+                  <tbody>
+                    <tr v-for="task in batchStageProgress.tasks" :key="task.id"
+                      :class="{ current: batchStageProgress.running && selectionProgress?.accountId === task.id }">
+                      <th scope="row">{{ task.name }}</th>
+                      <td>{{ task.state === 'failed' ? '待处理' : task.firstPassFinished ? '首轮已结束' :
+                        batchStageProgress.done ? '未完成' : batchStageProgress.paused || task.state === 'needs_retry' ? '待恢复' :
+                          batchStageProgress.running && task.state === 'in_progress' ? '选品中' :
+                            task.state === 'in_progress' ? '待恢复' : '等待开始' }}</td>
+                      <td>{{ task.cart }}/{{ task.target }} 件</td>
+                      <td>{{ task.prepared }} 件</td>
+                      <td>{{ task.published }}/{{ task.target }} 件</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+            <section v-if="selectionProgress && (selectionProgress.mode === 'preview' || (batchProgressPhase === 'account' && (!candidatePoolProgress || batchStageProgress?.started)))" class="selection-progress-card" :class="selectionProgressNeedsRecovery ? 'needs-retry' : selectionProgress.state" aria-live="polite">
+              <div class="selection-progress-head">
+                <strong>{{ selectionProgress.mode === 'preview' ? '候选预览进度' : batchStageProgress?.publishing ? '本轮发布执行详情' : '本轮执行详情' }}</strong>
+                <span v-if="selectionProgress.accountId !== null">
+                  已处理 {{ selectionProgress.completedAccounts }}/{{ selectionProgress.accountTotal }} 个账号 · 当前 {{ selectionProgress.accountName }}（{{ selectionProgress.accountIndex }}/{{ selectionProgress.accountTotal }}）
+                </span>
+                <span v-else-if="selectionProgress.accountTotal > 0">
+                  已处理账号 {{ selectionProgress.completedAccounts }}/{{ selectionProgress.accountTotal }}
+                </span>
+              </div>
+              <div class="selection-progress-overall">
+                <strong>{{ selectionProgressNeedsRecovery ? '待恢复' : selectionProgress.state === 'failed' ? '本轮失败' : selectionWorkflowPercent === null ? selectionProgress.state === 'running' ? '执行中' : '本轮待续' : `${selectionWorkflowPercent}%` }}</strong>
+                <span>{{ selectionProgress.stage }}<template v-if="!selectionProgressNeedsRecovery && selectionProgress.state !== 'failed' && selectionWorkflowPercent !== null && selectionProgress.mode === 'batch'"> · 步骤估算</template></span>
+              </div>
+              <div v-if="!selectionProgressNeedsRecovery && selectionProgress.state !== 'failed'" class="selection-progress-track" role="progressbar"
+                :aria-valuenow="selectionWorkflowPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
+                :aria-valuetext="selectionWorkflowPercent === null ? selectionProgress.state === 'running' ? '账号阶段执行中' : '账号阶段本轮结束，仍需核对检查点' : `当前账号流程估算 ${selectionWorkflowPercent}%`">
+                <span v-if="selectionWorkflowPercent === null && selectionProgress.state === 'running'" class="selection-progress-indeterminate"></span>
+                <span v-else-if="selectionWorkflowPercent !== null" class="selection-progress-fill" :style="{ width: `${selectionWorkflowPercent}%` }"></span>
+              </div>
+              <p v-if="selectionProgress.resultSummary" class="selection-progress-result">{{ selectionProgress.resultSummary }}</p>
+              <div class="selection-progress-meta">
+                <strong v-if="selectionProgressNeedsRecovery">检查点已保存</strong>
+                <strong v-else-if="selectionProgress.itemTotal !== null">当前商品 {{ selectionProgress.itemIndex ?? 0 }}/{{ selectionProgress.itemTotal }}</strong>
+                <span v-else-if="selectionProgress.state !== 'failed'">阶段 {{ selectionWorkflowStageIndex + 1 }}/{{ selectionWorkflowSteps.length }}</span>
+              </div>
+              <details class="selection-progress-details">
+                <summary>查看完整流程与详情（{{ selectionWorkflowSteps.length }} 个阶段）</summary>
+                <ol class="selection-progress-steps" aria-label="选品完整流程">
+                  <li v-for="(step, index) in selectionWorkflowStepStates" :key="step.key" :class="step.status">
+                    <span class="selection-progress-step-marker">{{ step.status === 'completed' ? '✓' : index + 1 }}</span>
+                    <strong>{{ step.label }}</strong>
+                    <span class="selection-progress-step-status">{{ step.statusText }}</span>
+                  </li>
+                </ol>
+                <div class="selection-progress-meta">
+                  <strong v-if="selectionWorkflowStagePercent !== null">本阶段 {{ selectionWorkflowStagePercent }}%</strong>
+                  <span v-else-if="selectionProgress.state === 'running'">当前阶段执行中，平台暂未提供精确比例</span>
+                  <span v-if="selectionProgress.stepTotal !== null && selectionProgress.stepTotal !== undefined">
+                    {{ selectionProgress.stepUnit === '秒' ? '已等待' : '阶段计数' }}
+                    {{ selectionProgress.stepIndex ?? 0 }}/{{ selectionProgress.stepTotal }}{{ selectionProgress.stepUnit ? ` ${selectionProgress.stepUnit}` : '' }}
+                  </span>
+                  <span v-if="selectionProgress.itemTotal !== null">当前商品 {{ selectionProgress.itemIndex ?? 0 }}/{{ selectionProgress.itemTotal }}</span>
+                </div>
+                <small>{{ candidatePoolProgress && selectionProgress.mode === 'batch' ? '当前账号百分比按阶段权重估算；候选池已存数量以上方落盘结果为准。' : '流程百分比按阶段权重估算；商品计数和可用的阶段比例来自实时回报。' }}</small>
+                <p v-if="selectionProgress.message" class="selection-progress-message">{{ selectionProgressPresentation.userMessage }}</p>
+                <details v-if="selectionProgress.message && selectionProgressPresentation.diagnostic" class="selection-diagnostic">
+                  <summary>查看诊断详情</summary><pre>{{ selectionProgressPresentation.diagnostic }}</pre>
+                </details>
+              </details>
+            </section>
+
+            <details v-if="notice && selectionNoticePresentation.diagnostic" class="selection-diagnostic">
+              <summary>查看诊断详情</summary><pre>{{ selectionNoticePresentation.diagnostic }}</pre>
+            </details>
+            <section v-if="recoveryBatch?.state === 'needs_retry'" class="recovery-card">
+              <div>
+                <strong>有待恢复批次：{{ recoveryBatch.batchId }}</strong>
+                <p>本次只恢复勾选账号；未勾选账号保留原检查点和队列状态，已完成账号自动跳过。</p>
+                <div class="recovery-account-list">
+                  <label v-for="account in pendingRecoveryAccounts" :key="account.accountId" class="recovery-account-option">
+                    <input
+                      type="checkbox"
+                      :checked="recoverySelectedAccountIds.includes(account.accountId)"
+                      :disabled="busy"
+                      @change="setRecoveryAccountSelected(account.accountId, ($event.target as HTMLInputElement).checked)"
+                    >
+                    <span>{{ account.accountName }}（ID {{ account.accountId }}）</span>
+                    <small>{{ recoveryAccountStageLabel(account) }}</small>
+                  </label>
+                  <span
+                    v-for="account in completedRecoveryAccounts"
+                    :key="account.accountId"
+                    class="recovery-account-completed"
+                  >{{ account.accountName }}（ID {{ account.accountId }}）：已完成，跳过</span>
+                </div>
+                <div class="recovery-account-actions">
+                  <button class="btn" :disabled="busy || pendingRecoveryAccounts.length === 0" @click="selectAllPendingRecoveryAccounts">全选待恢复账号</button>
+                  <button class="btn" :disabled="busy || recoverySelectedAccountIds.length === 0" @click="clearPendingRecoveryAccountSelection">清除勾选</button>
+                  <span class="hint">已选 {{ selectedRecoveryAccounts.length }} / {{ pendingRecoveryAccounts.length }} 个待恢复账号</span>
+                </div>
+              </div>
+            </section>
+            <details v-if="!dialogOnly" class="card failure-log-card">
+              <summary>选品过程日志{{ recoveryBatch ? ` · 最近批次 ${recoveryBatch.batchId}` : '' }}</summary>
+              <div class="section-title">
+                <button class="btn" type="button" @click="selectionDetailsOpen = false; emit('navigate', '选品日志')">查看选品日志</button>
+              </div>
+              <div v-if="recoveryBatch" class="run-log-summary">
+                <strong>最近批次 {{ recoveryBatch.batchId }}</strong>
+                <span>{{ visibleRunLogs.length }} 条记录</span>
+                <span class="log-count-info">进度 {{ visibleRunLogCounts.info }}</span>
+                <span class="log-count-success">成功 {{ visibleRunLogCounts.success }}</span>
+                <span class="log-count-warning">跳过 / 提醒 {{ visibleRunLogCounts.warning }}</span>
+                <span class="log-count-error">失败 {{ visibleRunLogCounts.error }}</span>
+                <span class="hint">{{ ['in_progress', 'needs_retry'].includes(recoveryBatch.state) ? '批次处理中或待恢复' : '最近批次已结束' }} · 日志保存在本机</span>
+              </div>
+              <p v-else class="hint">每次选品批次和商品处理记录都会保存在本机，可按账号、状态和日期查看历史详情。</p>
+            </details>
+
+          </div>
+        </section>
+      </div>
+    </Teleport>
+
+    <details v-if="selectionSettingsDialogOpen" class="client-advanced selection-settings-advanced selection-settings-advanced--dialog" open>
+      <summary @click.prevent>选品设置</summary>
+      <button class="selection-settings-dialog-close" type="button" aria-label="关闭选品设置" :disabled="busy" @click="closeSelectionSettingsDialog">×</button>
       <div class="selection-settings-dialog-content" data-workspace-section="selection-settings">
-      <p v-if="selectionSettingsDialogOpen && error" class="error selection-settings-dialog-feedback" role="alert">{{ selectionErrorPresentation.userMessage }}</p>
-      <p v-else-if="selectionSettingsDialogOpen && notice" class="notice selection-settings-dialog-feedback" role="status">{{ selectionNoticePresentation.userMessage }}</p>
+      <p v-if="error" class="error selection-settings-dialog-feedback" role="alert">{{ selectionErrorPresentation.userMessage }}</p>
+      <p v-else-if="notice" class="notice selection-settings-dialog-feedback" role="status">{{ selectionNoticePresentation.userMessage }}</p>
       <div class="advanced-actions">
-        <button v-if="!editingAccountPublishTargets || !selectionSettingsDialogOpen" class="btn"
-          :disabled="selectionSettingsSaveDisabled" @click="saveVisibleSelectionSettings">{{ selectionSettingsSaveLabel }}</button>
         <button class="btn" type="button" :disabled="busy" @click="refreshSelectionAccounts()">刷新账号（{{ accounts.length }}）</button>
-        <button class="btn" :disabled="busy" @click="previewSettingsCandidates">预览候选商品</button>
       </div>
     <div class="tabs settings-scope" role="group" aria-label="设置适用范围">
       <button type="button" :class="{ active: activeTab === '通用设置' }" :aria-pressed="activeTab === '通用设置'" :disabled="busy" @click="changeSettingsScope('通用设置')">默认设置</button>
@@ -10262,12 +10534,10 @@ onUnmounted(() => {
       <button v-for="section in settingsSections" :key="section.key" class="btn" type="button"
         :class="{ active: settingsSection === section.key }" :aria-pressed="settingsSection === section.key" :disabled="busy"
         @click="showSettingsSection(section.key)">{{ section.label }}</button>
-      <button class="btn settings-pool-link" type="button" :class="{ active: settingsSection === 'pools' }"
-        :aria-pressed="settingsSection === 'pools'" :disabled="busy" data-workspace-section-trigger="selection-pools" data-workspace-section-stage="1" @click="showSettingsSection('pools')">查看候选池</button>
     </nav>
 
     <div class="body-layout">
-      <div ref="settingsScrollRef" class="settings-scroll" data-workspace-section="selection-pools">
+      <div ref="settingsScrollRef" class="settings-scroll">
         <section v-if="settingsSection === 'target'" class="card settings-target-card">
           <h2>本批发布目标</h2>
           <template v-if="activeTab === '通用设置'">
@@ -10320,171 +10590,9 @@ onUnmounted(() => {
           </template>
         </section>
 
-        <section v-if="settingsSection === 'pools' && activeQuotaPool?.rows.length" class="card" aria-label="当前批次候选池商品">
-          <h2>当前批次候选池（{{ activeQuotaPool.rows.length }}/{{ activeQuotaPool.target }}）</h2>
-          <p class="hint">这里显示当前批次检查点已保存的候选商品；查看详情只读取本机数据，不代表消费账号已核验或加车。</p>
-          <label class="active-pool-search">搜索商品 ID 或名称
-            <input v-model="activePoolSearch" type="search" placeholder="输入商品 ID 或名称">
-          </label>
-          <p v-if="!activePoolFilteredItems.length" class="hint">没有找到匹配的商品。</p>
-          <ul
-            v-else ref="activePoolList" class="saved-pool-items active-pool-items"
-            :style="{ '--active-pool-row-height': activePoolRowHeight + 'px' }"
-            aria-label="本页候选商品" tabindex="0" @scroll.passive="onActivePoolScroll"
-          >
-            <li
-              v-if="activePoolWindow.start" class="active-pool-spacer" aria-hidden="true"
-              :style="{ height: activePoolWindow.start * activePoolRowHeight + 'px' }"
-            ></li>
-            <li
-              v-for="(item, index) in activePoolWindow.items" :key="item.productId" class="active-pool-row"
-              :aria-posinset="activePoolWindow.start + index + 1" :aria-setsize="activePoolPageItems.length"
-            >
-              <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
-                <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}</small>
-              </button>
-            </li>
-            <li
-              v-if="activePoolWindow.trailingRows" class="active-pool-spacer" aria-hidden="true"
-              :style="{ height: activePoolWindow.trailingRows * activePoolRowHeight + 'px' }"
-            ></li>
-          </ul>
-          <div class="saved-pool-pagination">
-            <span aria-live="polite">
-              共 {{ activePoolFilteredItems.length }} 件
-              <template v-if="activePoolPageItems.length"> · 显示 {{ activePoolPageStart + 1 }}–{{ activePoolPageStart + activePoolPageItems.length }} 件</template>
-              · 第 {{ activePoolPage }}/{{ activePoolPageCount }} 页
-            </span>
-            <form class="active-pool-page-size" @submit.prevent="applyActivePoolPageSize">
-              <label>每页
-                <input
-                  v-model="activePoolPageSizeInput" type="text" inputmode="numeric" autocomplete="off"
-                  aria-label="每页条数（1 至 10000）" :aria-invalid="Boolean(activePoolPageSizeError)"
-                  @input="activePoolPageSizeError = ''"
-                >
-                条
-              </label>
-              <button class="btn" type="submit">应用</button>
-            </form>
-            <button class="btn" type="button" :disabled="activePoolPage <= 1" @click="activePoolPage -= 1">上一页</button>
-            <button class="btn" type="button" :disabled="activePoolPage >= activePoolPageCount" @click="activePoolPage += 1">下一页</button>
-          </div>
-          <p v-if="activePoolPageSizeError" class="active-pool-page-size-error" role="alert">{{ activePoolPageSizeError }}</p>
-        </section>
-        <section v-if="settingsSection === 'pools'" class="card saved-local-pools" aria-label="本机已有候选池">
-          <div class="section-title">
-            <h2>历史候选池</h2>
-            <button class="btn" type="button" :disabled="busy || savedLocalPoolLoading" @click="loadSavedLocalPools">刷新候选池</button>
-          </div>
-          <p class="hint">使用历史池会沿用该池的筛选条件。各账号仍按商品 ID 核对后加车。</p>
-          <p v-if="savedLocalPoolLoading" class="hint">正在读取本机候选池…</p>
-          <p v-else-if="!savedLocalPools.length" class="hint">本机还没有已保存商品的候选池。</p>
-          <article v-for="pool in savedLocalPools.slice(0, 3)" :key="pool.batchId" class="saved-local-pool">
-            <div class="saved-local-pool-heading">
-              <div>
-                <strong>{{ pool.status === 'ready' ? '原池曾达标' : '原池采集中' }} · 历史保存 {{ pool.count + pool.pendingRevalidationCount }} 件 / 原目标 {{ pool.target }} 件</strong>
-                <span>原池当前计数 {{ pool.count }} 件 · 24 小时内采集 {{ pool.recentCount }} 件 · {{ pool.mode === 'quota' ? '按来源与类目配额' : '总数目标' }}</span>
-                <small>佣金 {{ pool.minimumCommissionRate ?? '不限' }}%–{{ pool.maximumCommissionRate ?? '不限' }}% · 排除类目 {{ pool.excludedCategoryCount }} 项</small>
-                <small>采集于 {{ pool.capturedAt ? new Date(pool.capturedAt).toLocaleString('zh-CN') : '时间未知' }} · 原批次 {{ pool.batchId }}</small>
-              </div>
-              <button class="btn primary" type="button" :disabled="busy || savedLocalPoolLoading || pool.count + pool.pendingRevalidationCount < 1 || ['in_progress', 'needs_retry'].includes(recoveryBatch?.state ?? '')" @click="useSavedLocalPool(pool)">使用此池继续选品</button>
-            </div>
-            <div class="saved-local-pool-meter" :aria-label="`原批次已存 ${pool.count} 件，原目标 ${pool.target} 件`">
-              <span :style="{ width: `${Math.min(100, Math.round(pool.count / Math.max(1, pool.target) * 100))}%` }"></span>
-            </div>
-            <div class="saved-local-pool-sources">
-              <div v-for="(count, source) in pool.sourceCounts" :key="source">
-                <span>{{ localPoolSourceLabels[source] ?? source }} {{ count }} 件</span>
-                <div class="saved-local-pool-source-meter"><span :style="{ width: `${localPoolSourcePercent(pool, count)}%` }"></span></div>
-              </div>
-            </div>
-            <details v-if="pool.duplicateBatches.length" class="saved-pool-duplicates">
-              <summary>同商品池的其他历史批次（{{ pool.duplicateBatches.length }}）</summary>
-              <ul>
-                <li v-for="duplicate in pool.duplicateBatches" :key="duplicate.batchId">
-                  {{ duplicate.capturedAt ? new Date(duplicate.capturedAt).toLocaleString('zh-CN') : '时间未知' }} · 批次 {{ duplicate.batchId }}
-                </li>
-              </ul>
-            </details>
-            <div class="saved-pool-browser">
-              <button class="btn" type="button" :aria-expanded="savedPoolBrowserBatchId === pool.batchId" @click="toggleSavedPoolBrowser(pool)">
-                {{ savedPoolBrowserBatchId === pool.batchId ? '收起商品列表' : `查看全部 ${pool.count + pool.pendingRevalidationCount} 件已存商品` }}
-              </button>
-              <div v-if="savedPoolBrowserBatchId === pool.batchId" class="saved-pool-browser-content">
-                <form class="saved-pool-search" @submit.prevent="loadSavedPoolItems(1)">
-                  <input v-model="savedPoolSearch" type="search" aria-label="按商品 ID 或名称搜索候选池" placeholder="搜索商品 ID 或名称">
-                  <button class="btn" type="submit" :disabled="savedPoolItemsLoading">搜索</button>
-                </form>
-                <p v-if="savedPoolItemsLoading" class="hint" role="status">正在读取商品…</p>
-                <p v-if="savedPoolItemsError" class="error" role="alert">{{ savedPoolItemsError }}</p>
-                <p v-if="!savedPoolItemsLoading && !savedPoolItemsError && !savedPoolItems.length" class="hint">没有找到匹配的商品。</p>
-                <ul v-if="savedPoolItems.length" class="saved-pool-items">
-                  <li v-for="item in savedPoolItems" :key="item.productId">
-                    <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
-                      <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}{{ item.revalidationPending ? ' · 待重核' : '' }}</small>
-                    </button>
-                  </li>
-                </ul>
-                <div v-if="savedPoolTotal > 0" class="saved-pool-pagination">
-                  <span>共 {{ savedPoolTotal }} 件 · 第 {{ savedPoolPage }}/{{ savedPoolPageCount }} 页</span>
-                  <button class="btn" type="button" :disabled="savedPoolItemsLoading || savedPoolPage <= 1" @click="loadSavedPoolItems(savedPoolPage - 1)">上一页</button>
-                  <button class="btn" type="button" :disabled="savedPoolItemsLoading || savedPoolPage >= savedPoolPageCount" @click="loadSavedPoolItems(savedPoolPage + 1)">下一页</button>
-                </div>
-              </div>
-            </div>
-          </article>
-        </section>
-        <details v-if="notice && selectionNoticePresentation.diagnostic" class="selection-diagnostic">
-          <summary>查看诊断详情</summary><pre>{{ selectionNoticePresentation.diagnostic }}</pre>
-        </details>
-        <section v-if="recoveryBatch?.state === 'needs_retry'" class="recovery-card">
-          <div>
-            <strong>有待恢复批次：{{ recoveryBatch.batchId }}</strong>
-            <p>本次只恢复勾选账号；未勾选账号保留原检查点和队列状态，已完成账号自动跳过。</p>
-            <div class="recovery-account-list">
-              <label v-for="account in pendingRecoveryAccounts" :key="account.accountId" class="recovery-account-option">
-                <input
-                  type="checkbox"
-                  :checked="recoverySelectedAccountIds.includes(account.accountId)"
-                  :disabled="busy"
-                  @change="setRecoveryAccountSelected(account.accountId, ($event.target as HTMLInputElement).checked)"
-                >
-                <span>{{ account.accountName }}（ID {{ account.accountId }}）</span>
-                <small>{{ recoveryAccountStageLabel(account) }}</small>
-              </label>
-              <span
-                v-for="account in completedRecoveryAccounts"
-                :key="account.accountId"
-                class="recovery-account-completed"
-              >{{ account.accountName }}（ID {{ account.accountId }}）：已完成，跳过</span>
-            </div>
-            <div class="recovery-account-actions">
-              <button class="btn" :disabled="busy || pendingRecoveryAccounts.length === 0" @click="selectAllPendingRecoveryAccounts">全选待恢复账号</button>
-              <button class="btn" :disabled="busy || recoverySelectedAccountIds.length === 0" @click="clearPendingRecoveryAccountSelection">清除勾选</button>
-              <span class="hint">已选 {{ selectedRecoveryAccounts.length }} / {{ pendingRecoveryAccounts.length }} 个待恢复账号</span>
-            </div>
-          </div>
-        </section>
-        <details v-if="!dialogOnly" class="card failure-log-card">
-          <summary>选品过程日志{{ recoveryBatch ? ` · 最近批次 ${recoveryBatch.batchId}` : '' }}</summary>
-          <div class="section-title">
-            <button class="btn" type="button" @click="emit('navigate', '选品日志')">查看选品日志</button>
-          </div>
-          <div v-if="recoveryBatch" class="run-log-summary">
-            <strong>最近批次 {{ recoveryBatch.batchId }}</strong>
-            <span>{{ visibleRunLogs.length }} 条记录</span>
-            <span class="log-count-info">进度 {{ visibleRunLogCounts.info }}</span>
-            <span class="log-count-success">成功 {{ visibleRunLogCounts.success }}</span>
-            <span class="log-count-warning">跳过 / 提醒 {{ visibleRunLogCounts.warning }}</span>
-            <span class="log-count-error">失败 {{ visibleRunLogCounts.error }}</span>
-            <span class="hint">{{ ['in_progress', 'needs_retry'].includes(recoveryBatch.state) ? '批次处理中或待恢复' : '最近批次已结束' }} · 日志保存在本机</span>
-          </div>
-          <p v-else class="hint">每次选品批次和商品处理记录都会保存在本机，可按账号、状态和日期查看历史详情。</p>
-        </details>
-
         <template v-if="activeTab === '通用设置'">
           <section v-if="settingsSection === 'filters'" id="global-mode" class="card">
-            <div class="section-title"><h2>选品类目</h2><button v-if="!selectionSettingsDialogOpen" class="btn" @click="browserVisible = !browserVisible">{{ browserVisible ? '隐藏百应登录入口' : '显示百应登录入口' }}</button></div>
+            <div class="section-title"><h2>选品类目</h2><button class="btn" @click="browserVisible = !browserVisible">{{ browserVisible ? '隐藏百应登录入口' : '显示百应登录入口' }}</button></div>
             <p class="hint">选择全部类目或指定类目，也可以排除不想选的类目。</p>
             <div class="category-mode-options" role="group" aria-label="通用选品模式">
               <label><input v-model="global.selectionMode" type="radio" name="global-selection-mode" value="general" :disabled="busy"> 全部类目（可排除）</label>
@@ -10804,34 +10912,13 @@ onUnmounted(() => {
           </template>
         </template>
 
-        <section v-if="settingsSection === 'pools' && candidates.length" id="candidate-pool" class="card candidate-card">
-          <h2>预览候选商品（{{ candidates.length }}）</h2>
-          <p class="hint">候选来自选品广场、热点趋势和联盟榜单的当前可见列表，统一按数据门槛筛选并按商品 ID 去重；已登记或受配额、发布任务占用的商品会排除。正式批次会复用匹配的预览池，并在执行前再次检查登记状态。</p>
-          <div v-if="categoryRecommendations.length" class="category-recommendations">
-            <strong>系统重点类目推荐</strong>
-            <span v-for="item in categoryRecommendations.slice(0, 3)" :key="item.categoryId" class="category-recommendation">
-              {{ categoryName(item.categoryId) }}（{{ item.categoryId }}） · 高分商品 {{ item.highScoreCount }} 个 · 平均分 {{ item.averageScore }}
-            </span>
-            <details v-if="categoryRecommendations.length > 3" class="category-recommendation-more">
-              <summary>查看其余 {{ categoryRecommendations.length - 3 }} 个推荐类目</summary>
-              <span v-for="item in categoryRecommendations.slice(3)" :key="item.categoryId" class="category-recommendation">
-                {{ categoryName(item.categoryId) }}（{{ item.categoryId }}） · 高分商品 {{ item.highScoreCount }} 个 · 平均分 {{ item.averageScore }}
-              </span>
-            </details>
-          </div>
-          <div v-for="candidate in candidates" :key="candidate.productId" class="candidate-row">
-            <input type="checkbox" :checked="candidate.selected" disabled>
-            <span class="candidate-main"><b :title="candidate.title">{{ candidate.title }}</b><small>商品 ID：{{ candidate.productId }} · 月销：{{ candidate.monthSales ?? '平台未提供' }} · 佣金：{{ candidate.commissionRate ?? '平台未提供' }}% · 体验分：{{ candidate.dataMetrics?.experienceScore ?? candidate.shopScore ?? '平台未提供' }} · {{ candidate.trendRising ? '走势上升' : '走势未确认上升' }}</small><small v-if="candidate.detailCapturedAt || candidate.analysisScore !== undefined || candidate.unifiedScore !== undefined">统一分：{{ candidate.unifiedScore ?? candidate.analysisScore ?? '暂无可评分实测数据' }}/100<span v-if="candidate.hotOrRankBoost">（热点/榜单加权 +{{ candidate.hotOrRankBoost }}）</span><span v-if="candidate.businessPriorityBoost">（经营推荐加权 +{{ candidate.businessPriorityBoost }}）</span> · 数据覆盖 {{ candidate.analysisCoverage ?? 0 }}/{{ candidate.analysisMetricCount ?? 0 }} 项 · {{ candidate.analysisStatus ?? '已分析' }}<span v-if="candidate.status"> · {{ candidate.status }}</span></small><details v-if="candidate.analysisReasons?.length" class="candidate-analysis" @click.stop><summary>查看数据分析依据</summary><small>{{ candidate.analysisReasons.join('；') }}</small></details><small v-if="candidate.sources?.length" class="source-badges">来源命中：{{ candidateSourceLabels(candidate) }}</small><small v-if="candidate.categoryStatus === '类目未知'" class="warning">类目未知；通用数据模式可按数据门槛参与，品类推荐不计入</small><small v-if="candidate.publicationLock" class="warning">{{ productPublishLockLabel(candidate.publicationLock) }}</small></span>
-            <button class="btn candidate-detail-action" type="button" @click="openCandidateDetails(candidate, $event)">查看详情</button>
-          </div>
-        </section>
       </div>
 
       <aside v-if="browserVisible" class="browser-panel">
         <BrowserPane default-target="baiying" :profile-key="browserProfileKey" :profile-path="accountDraft.browserProfilePath || undefined" />
       </aside>
     </div>
-      <footer v-if="selectionSettingsDialogOpen" class="selection-settings-dialog-footer">
+      <footer class="selection-settings-dialog-footer">
         <span>设置保存后用于后续选品任务</span>
         <div>
           <button class="btn" type="button" :disabled="busy" @click="closeSelectionSettingsDialog">关闭</button>
@@ -10995,7 +11082,26 @@ onUnmounted(() => {
 .account-settings-dialog .path-field > div { display: flex; gap: 7px; }
 .account-settings-dialog .path-field input { flex: 1; min-width: 120px; }
 .account-settings-dialog .path-field button { white-space: nowrap; }
-.selection-page { display: flex; flex: 1 1 auto; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; gap: 10px; overflow: hidden; color: var(--text); }
+.selection-page { display: flex; flex: 1 1 auto; flex-direction: column; width: 100%; height: 100%; min-width: 0; min-height: 0; gap: 7px; overflow: hidden; color: var(--text); }
+.selection-page > :not(.selection-list-region) { flex-shrink: 0; }
+.selection-list-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.selection-list-toolbar .active { color: var(--brand); border-color: var(--brand); background: var(--brand-soft); }
+.selection-preview-action { margin-left: auto; }
+.selection-list-region { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; overflow: hidden; }
+.selection-list-region .selection-list-panel { display: flex; flex: 1 1 auto; flex-direction: column; gap: 7px; min-width: 0; min-height: 0; margin: 0; overflow: hidden; }
+.selection-list-panel > :not(.selection-list-scroll):not(.active-pool-items) { flex-shrink: 0; }
+.selection-list-scroll, .selection-list-panel > .active-pool-items { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+.selection-list-panel > .active-pool-items { max-height: none; margin: 0; }
+.selection-list-scroll .saved-pool-items { max-height: none; overflow: visible; }
+.selection-list-empty { margin: auto; padding: 12px; color: var(--text-muted); }
+.selection-history-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.selection-history-tools .saved-pool-search { margin: 0; }
+.selection-info-mask { display: grid; place-items: center; padding: 16px; }
+.selection-info-dialog { box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; width: min(1040px, 100%); max-height: calc(100vh - 32px); min-height: 0; padding: 14px; overflow: hidden; border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-float); }
+.selection-info-dialog > header { flex: 0 0 auto; }
+.selection-info-dialog > header h2 { margin: 0; font-size: 17px; }
+.selection-info-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.selection-info-content > * { flex-shrink: 0; }
 .selection-path-warning { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; margin: 0; padding: 10px 12px; border: 1px solid #e8cf96; border-radius: var(--radius); background: #fff8e9; color: #74511c; font-size: 12px; line-height: 1.5; }
 .selection-path-warning .btn { flex-shrink: 0; }
 .selection-top-feedback { flex-shrink: 0; margin: 0; line-height: 1.5; }
@@ -11051,6 +11157,7 @@ onUnmounted(() => {
 .global-download-path { margin-top: 10px; }
 .selection-progress-card { padding: 11px 13px; border: 1px solid #93c5fd; border-radius: var(--radius); background: var(--brand-soft); color: #1e3a8a; }
 .selection-progress-card.finished { border-color: #86efac; background: #f0fdf4; color: #166534; }
+.selection-progress-card.needs-retry { border-color: #f0c36d; background: #fff8e8; color: #704b00; }
 .selection-progress-card.failed { border-color: #fecaca; background: #fef2f2; color: #991b1b; }
 .selection-cooldown { margin: 10px 0; padding: 11px 13px; border: 1px solid #f0c36d; border-radius: var(--radius); background: #fff8e8; color: #704b00; }
 .selection-cooldown p { margin: 5px 0 0; font-size: 12px; }
@@ -11105,7 +11212,6 @@ onUnmounted(() => {
 .settings-scroll { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior-y: contain; overflow-anchor: none; scrollbar-gutter: stable; padding: 1px 4px 12px 1px; scroll-padding-top: 48px; }
 .settings-jumps { display: flex; flex: 0 0 auto; flex-wrap: wrap; gap: 6px; margin: 0 12px; padding: 7px 2px; border-bottom: 1px solid var(--border); background: var(--bg-app); }
 .settings-jumps .active { border-color: var(--brand); background: var(--brand-soft); color: var(--brand); font-weight: 600; }
-.settings-jumps .settings-pool-link { margin-left: auto; }
 .settings-scope { flex-wrap: wrap; align-items: center; }
 .settings-target-card .form-grid { grid-template-columns: minmax(0, 1fr); max-width: 260px; }
 .account-publish-target-scroll { overflow-x: auto; }
@@ -11261,7 +11367,6 @@ onUnmounted(() => {
 .error { background: #fdecea; color: #b73b2f; }
 .recovery-card { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin: 8px 0; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .saved-local-pools { margin: 10px 0; }
-.saved-local-pool-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); color: var(--text); font-size: 13px; }
 .saved-local-pools > .hint { margin: 7px 0; }
 .saved-local-pool { margin-top: 9px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .saved-local-pool-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; }
@@ -11277,8 +11382,7 @@ onUnmounted(() => {
 .saved-pool-duplicates { margin-top: 9px; color: var(--text-muted); font-size: 12px; }
 .saved-pool-duplicates summary { cursor: pointer; }
 .saved-pool-duplicates ul { margin: 6px 0 0; padding-left: 20px; }
-.saved-pool-browser { margin-top: 12px; }
-.saved-pool-browser-content { margin-top: 10px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-panel); }
+.saved-local-pool > .btn { margin-top: 8px; }
 .active-pool-search { display: flex; flex-direction: column; gap: 6px; max-width: 380px; margin-top: 12px; color: var(--text-muted); font-size: 12px; }
 .active-pool-search input { min-height: 32px; padding: 5px 9px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--bg-panel); color: var(--text); }
 .saved-pool-search { display: flex; gap: 8px; }

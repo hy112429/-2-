@@ -11,6 +11,39 @@ import { ElectronAPI } from '@electron-toolkit/preload'
  */
 
 declare global {
+  interface MaterialDownloadProgress {
+    id: string
+    source: 'cart' | 'postPublish'
+    accountId: number
+    accountName?: string
+    productId: string
+    status: 'queued' | 'preparing' | 'downloading' | 'verifying' | 'retrying' | 'completed' | 'partial' | 'failed' | 'skipped' | 'exhausted'
+    completedCount: number
+    targetCount?: number
+    fileIndex?: number
+    fileTotal?: number
+    filePercent?: number
+    retryAt?: string
+    reason?: string
+    updatedAt: number
+  }
+
+  interface MaterialDownloadSnapshot {
+    revision: number
+    rows: MaterialDownloadProgress[]
+  }
+
+  interface MaterialDownloadUpdate extends MaterialDownloadSnapshot {
+    removedIds: string[]
+  }
+
+  type WebLoginPlatform = 'baiying' | 'qianchuan'
+  interface WebLoginCheckResult {
+    state: 'logged_in' | 'login_required' | 'verification_required' | 'unknown'
+    message: string
+    checkedAt: string
+  }
+
   /** 内置浏览器视图的实时状态 */
   interface BrowserViewState {
     open: boolean
@@ -161,6 +194,7 @@ declare global {
     args?: string[]
     /** 给引擎的 JSON（如登录态），走 stdin，不落盘 */
     stdinJson?: unknown
+    productDownloadDiagnosticId?: string
   }
 
   /** engine:run 返回值：立刻返回 taskId；终态走事件流 */
@@ -485,6 +519,8 @@ declare global {
         getThumb(filePath: string): Promise<string | null>
         /** 打开所在文件夹并选中文件 */
         openFolder(filePath: string): Promise<{ ok: boolean; error?: string }>
+        downloadSnapshot(): Promise<MaterialDownloadSnapshot>
+        onDownloadProgress(cb: (update: MaterialDownloadUpdate) => void): () => void
       }
       /** 百应批量抓取（T-15） */
       baiying: {
@@ -495,6 +531,7 @@ declare global {
         /** 从百应商品「带货内容」读取完整作品视频。 */
         promotionVideos(params: { productId: string }): Promise<{
           ok: boolean
+          diagnosticId?: string
           accountId?: number
           accountName?: string
           accountSource?: string
@@ -531,6 +568,7 @@ declare global {
         openJingxuan(accountId: number, profilePath?: string): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }>
         pullInfo(params: { accountId: number; douyinId: string }): Promise<AccountUserInfo | { error: string } | null>
         checkLogin(accountId: number): Promise<AccountLoginState>
+        checkWebLogin(platform: WebLoginPlatform, id: number): Promise<WebLoginCheckResult>
         exportForEngine(accountId: number): Promise<AccountEngineSession>
         clearLogin(accountId: number): Promise<{ ok: boolean }>
         openMaterialFolder(accountName: string): Promise<{ ok: boolean; error?: string }>

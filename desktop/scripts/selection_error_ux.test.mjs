@@ -11,6 +11,7 @@ const compiled = ts.transpileModule(source, {
 const moduleValue = { exports: {} }
 new Function('exports', 'require', 'module', compiled)(moduleValue.exports, () => undefined, moduleValue)
 const { toUserSelectionError, toUserSelectionMessage } = moduleValue.exports
+const navigationMessage = '百应工作台未能通过官方导航进入选品广场，登录状态无法确认（BaiyingCollectorPageBlocked: BAIYING_COLLECTOR_PAGE_BLOCKED：点击百应「选品」导航失败（TimeoutError，有其他元素挡住了点击位置）。当前页面：buyin.jinritemai.com/dashboard。）。'
 
 test('11001 映射为限流说明并保留倒计时，不泄露 IPC 和 Trace', () => {
   const result = toUserSelectionError(
@@ -63,6 +64,119 @@ test('验证码、登录和浏览器断连映射为换号可读文案', () => {
 test('登录和连接状态分类可与限流分类区分', () => {
   assert.equal(toUserSelectionError('LOGIN_OR_PAGE_STATE_UNCONFIRMED').classification, 'LOGIN_OR_PAGE_STATE_UNCONFIRMED')
   assert.equal(toUserSelectionError('Too many requests 11001, wait for cooldown').classification, 'BAIYING_RATE_LIMIT')
+})
+
+test('百应导航遮挡从普通预检未知状态中识别，明确登录和验证提示优先', () => {
+  const result = toUserSelectionError(navigationMessage)
+  assert.equal(result.classification, 'BAIYING_NAVIGATION_BLOCKED')
+  assert.match(result.userMessage, /导航受遮挡/)
+  assert.match(result.diagnostic, /挡住了点击位置/)
+  assert.equal(toUserSelectionError('百应工作台已打开，登录状态暂时无法确认。').classification, 'ACCOUNT_SWITCH_LOGIN')
+  assert.equal(toUserSelectionError(`${navigationMessage} 创作者中心尚未登录`).classification, 'ACCOUNT_SWITCH_LOGIN')
+  assert.equal(toUserSelectionError(`${navigationMessage} 页面要求安全验证`).classification, 'ACCOUNT_SWITCH_CAPTCHA')
+  assert.equal(toUserSelectionError(`${navigationMessage} 百应访问权限不足`).classification, 'ACCOUNT_PERMISSION')
+})
+
+test('预检遮挡保留已加车检查点并继续下一账号，批次保持待续跑', async () => {
+  const viewScript = settingsView.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)?.[1] ?? ''
+  const viewAst = ts.createSourceFile('SelectionSettingsView.ts', viewScript, ts.ScriptTarget.ES2022, true)
+  const names = ['isBaiyingNavigationBlocked', 'getAccountSwitchFailure', 'createAccountSwitchFailure', 'collectAccountSwitchFailures']
+  const preflightCode = names.map(name => {
+    const fn = viewAst.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
+    assert.ok(fn, name)
+    return fn.getText(viewAst)
+  }).join('\n')
+  const selectionBatchSource = await readFile(new URL('../src/renderer/src/utils/selection_batch.ts', import.meta.url), 'utf8')
+  const selectionBatch = { exports: {} }
+  new Function('exports', 'require', 'module', ts.transpileModule(selectionBatchSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText)(selectionBatch.exports, () => moduleValue.exports, selectionBatch)
+  const { getSelectionBatchFinalState, isUnconfirmedLoginFalseNegative, runSequentialSelectionBatch,
+    selectionRefillDelayMinutes, MAX_SELECTION_REFILL_ROUNDS } = selectionBatch.exports
+  const blocked = { accountId: 1, accountName: '甲', baiying: { state: 'unknown', message: navigationMessage },
+    creatorCenter: { state: 'logged_in', message: '' } }
+  let reported = blocked
+  const loginPreflight = { value: null }
+  const { collectAccountSwitchFailures } = new Function('deps', `
+    const { toUserSelectionError, toUserSelectionMessage, loginPreflight, isUnconfirmedLoginFalseNegative, checkLoginTargets } = deps
+    const loginTargetsPassed = results => results.every(row => row.baiying.state === 'logged_in' && row.creatorCenter.state === 'logged_in')
+    const loginPreflightFingerprint = () => 'fixture'
+    const isBaiyingCooldownClassification = value => ['BAIYING_RATE_LIMIT', 'BAIYING_NETWORK_ERROR', 'BAIYING_11001_UNCONFIRMED'].includes(value)
+    const selectionProgress = { value: null }
+    let verifiedLoginPreflight = null
+    ${ts.transpileModule(preflightCode, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText}
+    return { collectAccountSwitchFailures }
+  `)({ toUserSelectionError, toUserSelectionMessage, loginPreflight, isUnconfirmedLoginFalseNegative,
+    checkLoginTargets: async () => [reported] })
+  const failures = await collectAccountSwitchFailures([blocked], 'fixture-batch', false, true)
+  const switchFailure = failures.get(1)
+  assert.equal(switchFailure.classification, 'BAIYING_NAVIGATION_BLOCKED')
+  assert.equal(loginPreflight.value, null)
+
+  const branchStart = "} else if (switchFailure?.classification === 'BAIYING_NAVIGATION_BLOCKED') {"
+  const start = settingsView.indexOf(branchStart)
+  assert.ok(start >= 0)
+  const body = settingsView.slice(start + branchStart.length, settingsView.indexOf('} else if (waitingForLogin)', start))
+  const recoverAccount = new Function('deps', `
+    const { switchFailure, task, account, persist, appendAccountLog, safeCandidateCollectorErrorDetail, navigationDeferredAccounts } = deps
+    return (async () => {
+      let accountOutcome
+      let keepBrowserOpenForLogin = true
+      ${body}
+      return { accountOutcome, keepBrowserOpenForLogin }
+    })()
+  `)
+  const task = { state: 'in_progress', stage: 'video_pending', completed: [{ productId: '123456789', cartAdded: true }] }
+  const navigationDeferredAccounts = new Set()
+  const started = []
+  const outcomes = await runSequentialSelectionBatch([
+    { id: 1, name: '甲', status: 'active' }, { id: 2, name: '乙', status: 'active' }
+  ], async (account) => {
+    started.push(account.id)
+    if (account.id === 2) return { status: '完成' }
+    const result = await recoverAccount({ switchFailure, task, account, navigationDeferredAccounts,
+      persist: async (patch) => { Object.assign(task, patch) }, appendAccountLog: async () => {},
+      safeCandidateCollectorErrorDetail: detail => detail })
+    assert.equal(result.keepBrowserOpenForLogin, false)
+    return result.accountOutcome
+  }, () => {}, null, true)
+  assert.deepEqual(started, [1, 2])
+  assert.deepEqual(outcomes.map(row => row.status), ['部分完成', '完成'])
+  assert.deepEqual([...navigationDeferredAccounts], [1])
+  assert.equal(task.stage, 'video_pending')
+  assert.deepEqual(task.completed, [{ productId: '123456789', cartAdded: true }])
+  assert.equal(getSelectionBatchFinalState([task, { state: 'completed', error: '' }]), 'needs_retry')
+  const refillStart = settingsView.indexOf('const previousRound =', settingsView.indexOf('for (const outcome of outcomes)'))
+  assert.ok(refillStart >= 0)
+  const refillCode = settingsView.slice(refillStart, settingsView.indexOf('const items = task.completed', refillStart))
+  const refillLog = []
+  const nextRefillMinutes = new Function('deps', `
+    const { task, toUserSelectionError, selectionRefillDelayMinutes, MAX_SELECTION_REFILL_ROUNDS, persistAccount, runRecovery } = deps
+    return (async () => {
+      const batchId = 'fixture-batch'
+      for (const task of [deps.task]) {
+        ${refillCode}
+        return minutes
+      }
+      return null
+    })()
+  `)
+  const refillDeps = { task, toUserSelectionError, selectionRefillDelayMinutes, MAX_SELECTION_REFILL_ROUNDS,
+    persistAccount: async (row, patch) => Object.assign(row, patch), runRecovery: async (args, entry) => refillLog.push(entry) }
+  const delays = []
+  for (let previous = 0; previous <= 5; previous++) {
+    task.sourcePoolState = { refillRound: previous, refillRetryAt: '2026-12-02T00:00:00Z', otherCheckpoint: true }
+    delays.push(await nextRefillMinutes(refillDeps))
+  }
+  assert.deepEqual(delays, [1, 2, 4, 8, 15, null])
+  assert.equal(task.sourcePoolState.refillRetryAt, undefined)
+  assert.equal(task.sourcePoolState.otherCheckpoint, true)
+  assert.equal(refillLog[0].code, 'WARNING_ACCOUNT_REFILL_LIMIT_REACHED')
+  assert.match(settingsView, /requestedRefillAccountId === account.accountId[\s\S]{0,130}BAIYING_NAVIGATION_BLOCKED/)
+
+  reported = { ...blocked, creatorCenter: { state: 'login_required', message: '创作者中心尚未登录' } }
+  assert.equal((await collectAccountSwitchFailures([blocked], 'fixture-batch', false, true)).size, 0)
+  assert.deepEqual(loginPreflight.value.accounts, [reported])
 })
 
 test('筛选和页面状态按 classification 映射为业务可读文案', () => {

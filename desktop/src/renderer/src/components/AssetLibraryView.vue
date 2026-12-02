@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
 
@@ -9,6 +9,8 @@ import { useAppRefresh } from '../utils/app_refresh'
  * 数据链路：engine:run 拉起 engine/asset_library.py（scan/list/delete/tags/...），
  * 缩略图经主进程 assets:getThumb 转 base64 dataURL 显示。
  */
+
+const props = defineProps<{ showDownloads: boolean }>()
 
 // ---------------------------------------------------------------- 类型
 
@@ -55,6 +57,27 @@ const assetPage = ref(1)
 const gridWrap = ref<HTMLElement | null>(null)
 const scanning = ref(false)
 const notice = ref('')
+const assetPane = computed(() => props.showDownloads ? 'downloads' : 'library')
+const downloads = ref<MaterialDownloadProgress[]>([])
+const downloadError = ref('')
+const downloadsLoading = ref(true)
+const activeDownloadStatuses = new Set(['queued', 'preparing', 'downloading', 'verifying'])
+const currentFileStatuses = new Set(['downloading', 'verifying', 'retrying'])
+const downloadStatusLabels: Record<MaterialDownloadProgress['status'], string> = {
+  queued: '等待下载', preparing: '准备素材', downloading: '下载中', verifying: '核验中', retrying: '等待重试',
+  completed: '已完成', partial: '部分完成', failed: '失败', skipped: '已跳过', exhausted: '候选已耗尽'
+}
+const waitingToRetry = (row: MaterialDownloadProgress): boolean => row.status === 'retrying' || Boolean(row.retryAt)
+const downloadSummary = computed(() => ({
+  active: downloads.value.filter(row => activeDownloadStatuses.has(row.status)).length,
+  completed: downloads.value.filter(row => row.status === 'completed').length,
+  retry: downloads.value.filter(waitingToRetry).length
+}))
+const downloadRows = computed(() => {
+  const active = (row: MaterialDownloadProgress): boolean => activeDownloadStatuses.has(row.status) || waitingToRetry(row)
+  return [...downloads.value].sort((a, b) => Number(active(b)) - Number(active(a)) ||
+    (active(a) && active(b) ? a.id.localeCompare(b.id) : b.updatedAt - a.updatedAt))
+})
 const thumbMap = reactive<Record<number, string>>({})
 const UNASSIGNED_ACCOUNT = '__unassigned__'
 const assetPageCount = computed(() => Math.max(1, Math.ceil(assets.value.length / ASSET_PAGE_SIZE)))
@@ -354,14 +377,63 @@ function fmtSize(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
 
+let downloadRevision = -1
+let waitingForDownloadSnapshot = true
+let downloadViewMounted = false
+let pendingDownloadUpdates: MaterialDownloadUpdate[] = []
+let stopDownloadProgress: (() => void) | undefined
+
+function applyDownloadUpdate(update: MaterialDownloadUpdate): void {
+  if (waitingForDownloadSnapshot) {
+    pendingDownloadUpdates.push(update)
+    return
+  }
+  if (update.revision <= downloadRevision) return
+  const byId = new Map(downloads.value.map(row => [row.id, row]))
+  for (const id of update.removedIds) byId.delete(id)
+  for (const row of update.rows) byId.set(row.id, row)
+  downloads.value = [...byId.values()]
+  downloadRevision = update.revision
+}
+
+async function refreshDownloadSnapshot(): Promise<void> {
+  try {
+    const snapshot = await window.api.assets.downloadSnapshot()
+    if (!downloadViewMounted) return
+    if (snapshot.revision >= downloadRevision) {
+      downloads.value = snapshot.rows
+      downloadRevision = snapshot.revision
+    }
+    downloadError.value = ''
+  } catch {
+    if (downloadViewMounted) downloadError.value = '无法读取下载进度，请刷新重试。'
+  } finally {
+    if (downloadViewMounted) {
+      waitingForDownloadSnapshot = false
+      downloadsLoading.value = false
+      for (const update of pendingDownloadUpdates) applyDownloadUpdate(update)
+      pendingDownloadUpdates = []
+    }
+  }
+}
+
 // ---------------------------------------------------------------- 生命周期
 
 let offEngine: (() => void) | undefined
-useAppRefresh(() => refresh())
-onMounted(async () => {
-  await refresh()
+useAppRefresh(() => props.showDownloads ? refreshDownloadSnapshot() : refresh())
+watch(() => props.showDownloads, (showDownloads) => {
+  if (!showDownloads) void refresh()
+})
+onMounted(() => {
+  downloadViewMounted = true
+  stopDownloadProgress = window.api.assets.onDownloadProgress(applyDownloadUpdate)
+  void refreshDownloadSnapshot()
+  if (!props.showDownloads) void refresh()
 })
 onBeforeUnmount(() => {
+  downloadViewMounted = false
+  stopDownloadProgress?.()
+  pendingDownloadUpdates = []
   offEngine?.()
   thumbObserver?.disconnect()
   thumbTargets.clear()
@@ -370,8 +442,46 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="lib">
+    <template v-if="assetPane === 'downloads'">
+      <header class="download-header">
+        <h2>素材下载进度</h2>
+        <button type="button" class="btn" @click="refreshDownloadSnapshot">刷新进度</button>
+      </header>
+      <div class="download-summary" aria-label="自动下载任务概况">
+        <span>进行中 <b>{{ downloadSummary.active }}</b></span>
+        <span>已完成 <b>{{ downloadSummary.completed }}</b></span>
+        <span>待重试 <b>{{ downloadSummary.retry }}</b></span>
+      </div>
+      <p v-if="downloadError" class="notice" role="status">{{ downloadError }}</p>
+      <div class="grid-wrap download-list" aria-label="自动素材下载">
+        <p v-if="downloadsLoading" class="empty">正在读取下载进度…</p>
+        <p v-else-if="!downloadRows.length && !downloadError" class="empty">本次会话暂无自动下载任务。</p>
+        <article v-for="row in downloadRows" :key="row.id" class="download-row">
+          <header class="download-row-head">
+            <div>
+              <strong>{{ row.accountName || `账号 ${row.accountId}` }}</strong>
+              <span class="muted">商品 {{ row.productId }} · {{ row.source === 'cart' ? '百应加车后' : '抖音发布后' }}</span>
+            </div>
+            <span class="download-status" :data-status="row.status" :class="{ 'wait-retry': waitingToRetry(row) }">
+              {{ waitingToRetry(row) ? '待重试' : downloadStatusLabels[row.status] }}
+            </span>
+          </header>
+          <div class="download-metrics">
+            <span>{{ row.source === 'cart' ? '不同素材' : '本轮入库' }} {{ row.completedCount }}<template v-if="row.targetCount !== undefined"> / {{ row.targetCount }}</template> 条</span>
+            <span v-if="row.fileIndex && currentFileStatuses.has(row.status)">当前视频 {{ row.fileIndex }} / {{ row.fileTotal }}</span>
+            <span v-if="row.retryAt">下次重试 {{ row.retryAt.replace('T', ' ') }}</span>
+          </div>
+          <div v-if="row.status === 'downloading'" class="download-file-progress">
+            <progress :value.attr="row.filePercent" max="100" :aria-label="`商品 ${row.productId} 当前视频下载进度`"></progress>
+            <span>{{ row.filePercent === undefined ? '下载中' : `${row.filePercent}%` }}</span>
+          </div>
+          <p v-if="row.reason" class="download-reason">{{ row.reason }}</p>
+        </article>
+      </div>
+    </template>
+
     <!-- ---------- 工具栏 ---------- -->
-    <div class="toolbar" data-workspace-section="asset-filters">
+    <div v-show="assetPane === 'library'" class="toolbar" data-workspace-section="asset-filters">
       <label class="fld">
         <span class="lbl">账号</span>
         <select v-model="filter.account" class="input account-input" @change="applyFilter">
@@ -422,9 +532,9 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
-    <p v-if="notice" class="notice">{{ notice }}</p>
+    <p v-if="notice && assetPane === 'library'" class="notice">{{ notice }}</p>
 
-    <div class="view-toolbar">
+    <div v-show="assetPane === 'library'" class="view-toolbar">
       <div class="view-switch" role="group" aria-label="素材展示方式">
         <button type="button" :class="{ active: viewMode === 'all' }" @click="viewMode = 'all'">全部素材</button>
         <button type="button" :class="{ active: viewMode === 'account' }" @click="viewMode = 'account'">按账号分组</button>
@@ -433,7 +543,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- ---------- 素材网格 ---------- -->
-    <div ref="gridWrap" class="grid-wrap" data-workspace-section="asset-list">
+    <div v-show="assetPane === 'library'" ref="gridWrap" class="grid-wrap" data-workspace-section="asset-list">
       <div v-if="assets.length === 0" class="empty">
         <p>当前筛选条件下没有素材。清除筛选后可重新查看，或点「重新扫描目录」登记下载目录里的成品素材。</p>
         <p class="sub">约定目录：{下载目录}/{账号}/{日期}/{商品ID}/{文件}.mp4</p>
@@ -504,7 +614,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <footer v-if="assets.length > ASSET_PAGE_SIZE" class="asset-pagination" aria-label="素材分页">
+    <footer v-if="assetPane === 'library' && assets.length > ASSET_PAGE_SIZE" class="asset-pagination" aria-label="素材分页">
       <span>第 {{ assetPage }} / {{ assetPageCount }} 页 · 每页 {{ ASSET_PAGE_SIZE }} 条</span>
       <div>
         <button class="btn" :disabled="assetPage <= 1" @click="goToAssetPage(assetPage - 1)">上一页</button>
@@ -539,6 +649,29 @@ onBeforeUnmount(() => {
   padding-bottom: 11px;
   border-bottom: 1px solid var(--border);
 }
+
+.download-header, .download-summary, .download-row-head, .download-metrics, .download-file-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.download-header, .download-summary { flex: 0 0 auto; justify-content: space-between; }
+.download-header h2 { margin: 0; color: var(--text); font-size: 18px; }
+.download-summary { justify-content: flex-start; flex-wrap: wrap; color: var(--text-muted); font-size: 13px; }
+.download-summary span { padding: 5px 10px; border: 1px solid var(--border); border-radius: 8px; }
+.download-summary b { color: var(--text); margin-left: 3px; }
+.download-list { padding-right: 4px; }
+.download-row { padding: 12px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; }
+.download-row-head { justify-content: space-between; align-items: flex-start; }
+.download-row-head > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; min-width: 0; }
+.download-status { flex-shrink: 0; border-radius: 12px; background: var(--brand-soft); color: var(--brand); padding: 3px 8px; font-size: 12px; }
+.download-status[data-status='completed'] { background: #e6f7ed; color: #16834d; }
+.download-status[data-status='failed'], .download-status.wait-retry { background: #fff1eb; color: #9a3412; }
+.download-metrics, .download-file-progress, .download-reason { margin: 7px 0 0; font-size: 12px; }
+.download-metrics { color: var(--text-muted); flex-wrap: wrap; }
+.download-file-progress progress { width: min(100%, 480px); height: 11px; accent-color: var(--brand); }
+.download-file-progress span { flex-shrink: 0; }
+.download-reason { color: var(--text-muted); overflow-wrap: anywhere; }
 
 .fld {
   display: flex;

@@ -436,7 +436,6 @@ onMounted(() => { void load() })
     <header class="page-header">
       <div>
         <h1>商品列表</h1>
-        <p>按账号查看商品的选品、发布和千川素材状态。</p>
       </div>
       <div class="header-actions">
         <button class="btn" :disabled="loading || busy" @click="load">刷新</button>
@@ -485,7 +484,7 @@ onMounted(() => { void load() })
           <button class="btn" :disabled="page >= pageCount || loading" @click="goPage(page + 1)">下一页</button>
         </nav>
       </div>
-      <div class="table-scroll" role="region" aria-label="商品列表，可横向和纵向滚动" tabindex="0" data-workspace-section="product-list">
+      <div :key="[accountFilter, statusFilter, page, searchText].join(':')" class="table-scroll" role="region" aria-label="商品列表，可横向和纵向滚动" tabindex="0" data-workspace-section="product-list">
         <table>
           <thead>
             <tr>
@@ -601,12 +600,13 @@ select,input { height:32px; min-width:135px; padding:0 9px; border:1px solid var
 .search { flex:1 1 220px; min-width:190px; }
 .search input { width:100%; }
 .toolbar-end { margin-left:auto; }
-.table-card { display:flex; flex-direction:column; flex:1; min-height:200px; overflow:hidden; }
+.table-card { display:flex; flex-direction:column; flex:1; min-height:0; overflow:hidden; }
+.table-card > :not(.table-scroll) { flex-shrink: 0; }
 .table-caption { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 14px; border-bottom:1px solid var(--border); }
 .table-caption-summary { display:flex; align-items:baseline; flex-wrap:wrap; gap:5px 9px; }
 .table-caption strong { font-size:13px; }
 .table-caption-summary span { color:var(--text-muted); font-size:11px; }
-.table-scroll { min-height:0; flex:1; overflow:auto; }
+.table-scroll { min-height:0; flex:1; overflow:auto; overscroll-behavior:contain; }
 table { width:100%; min-width:1020px; border-collapse:collapse; table-layout:fixed; }
 thead { position:sticky; top:0; z-index:1; background:#f7f9fc; }
 th { padding:8px 8px; color:var(--text-muted); font-size:11px; font-weight:600; text-align:left; white-space:nowrap; }
@@ -665,7 +665,7 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .quality-pill { flex-shrink:0; padding:3px 8px; border-radius:99px; color:#64748b; background:#f1f5f9; font-size:11px; }.quality-pill.first { color:#168044; background:#e9f8ef; }.quality-pill.moved { color:#b42318; background:#fff0ef; }
 @media (max-width:1100px) { .action-col { width:176px; } }
 @media (max-width:920px) { .page-header { align-items:flex-start; flex-direction:column; }.header-actions { align-self:flex-end; }.toolbar-end { width:100%; justify-content:flex-end; }.action-col { width:160px; }.row-actions { gap:5px; } }
-.product-list-view { min-width: 0; overflow: auto; color: var(--text); gap: 12px; }
+.product-list-view { width: 100%; min-width: 0; overflow: hidden; color: var(--text); gap: 8px; }
 .page-header { padding: 3px 2px 6px; }
 .page-header h1 { font-size: 24px; letter-spacing: -.03em; }
 .card { border-radius: var(--radius); background: var(--bg-panel); box-shadow: var(--shadow-card); }

@@ -2,6 +2,7 @@ export type SelectionErrorClassification =
   | 'BAIYING_RATE_LIMIT'
   | 'BAIYING_NETWORK_ERROR'
   | 'BAIYING_11001_UNCONFIRMED'
+  | 'BAIYING_NAVIGATION_BLOCKED'
   | 'CATEGORY_FILTER_APPLY_FAILED'
   | 'ACCOUNT_SWITCH_CAPTCHA'
   | 'ACCOUNT_SWITCH_LOGIN'
@@ -106,8 +107,14 @@ function classify(input: unknown, raw: string, explicitClassification: string): 
     return 'ACCOUNT_SWITCH_DISCONNECT'
   }
   if (
-    /ACCOUNT_SWITCH_LOGIN|LOGIN REQUIRED|NOT LOGGED IN|UNAUTHORIZED|AUTHENTICATION REQUIRED|需登录|需要登录|尚未登录|未登录|未登陆|登录失效|登陆失效|登录态.{0,10}(?:失效|无法确认|未确认)|登陆态.{0,10}(?:失效|无法确认|未确认)|登录状态.{0,10}(?:无法确认|失效)|登陆状态.{0,10}(?:无法确认|失效)/i.test(combined)
+    /ACCOUNT_SWITCH_LOGIN|LOGIN REQUIRED|NOT LOGGED IN|UNAUTHORIZED|AUTHENTICATION REQUIRED|需登录|需要登录|尚未登录|未登录|未登陆|登录失效|登陆失效|登[录陆](?:态|状态).{0,10}失效/i.test(combined)
   ) {
+    return 'ACCOUNT_SWITCH_LOGIN'
+  }
+  if (/BAIYING_NAVIGATION_BLOCKED|点击百应「选品」导航失败[^\n]{0,90}挡住了点击位置/.test(combined)) {
+    return 'BAIYING_NAVIGATION_BLOCKED'
+  }
+  if (/登[录陆]态.{0,10}(?:无法确认|未确认)|登[录陆]状态.{0,10}无法确认/.test(combined)) {
     return 'ACCOUNT_SWITCH_LOGIN'
   }
   if (/CATEGORY_FILTER_APPLY_FAILED|MATERIAL_LIST_REQUEST_PENDING|FILTER_APPLY_RETRIES_EXHAUSTED/.test(combined)) {
@@ -232,6 +239,13 @@ export function toUserSelectionError(input: unknown): UserSelectionError {
   if (classification === 'CATEGORY_FILTER_APPLY_FAILED') {
     return {
       userMessage: '百应筛选条件经过自动重试仍未确认，请检查当前筛选项后启动新批次。',
+      classification,
+      diagnostic: extracted.diagnostic || undefined
+    }
+  }
+  if (classification === 'BAIYING_NAVIGATION_BLOCKED') {
+    return {
+      userMessage: '百应「选品」导航受遮挡，当前账号暂时无法进入选品广场。',
       classification,
       diagnostic: extracted.diagnostic || undefined
     }

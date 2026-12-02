@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QianchuanOverviewView from './QianchuanOverviewView.vue'
 import QianchuanPlansView from './QianchuanPlansView.vue'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -12,6 +12,7 @@ interface WorkflowBinding {
   qc_name: string | null
   qc_id: string | null
   principal_account_id: number | null
+  principal_name?: string | null
   target_ready?: boolean
   target_error?: string
 }
@@ -33,6 +34,7 @@ interface WorkflowCandidate {
   dailyBudgetYuan?: number
   commissionRate?: number
   roiTarget?: number
+  videoSource?: string
   scheduleState?: string
   scheduledAt?: string
 }
@@ -114,6 +116,25 @@ interface ExecutionProduct {
   lastMaterialId?: string
   remotePlanId?: string
 }
+interface PreviewProduct {
+  candidate: WorkflowCandidate
+  state: 'ready' | 'material' | 'existing' | 'scheduled' | 'blocked'
+  reason: string
+}
+interface PreviewAdvertiser {
+  binding: ExecutionBinding
+  products: Array<PreviewProduct & { binding: ExecutionBinding }>
+  readyCount: number
+  materialCount: number
+  estimatedDailyBudget: number
+}
+const previewStates: Record<PreviewProduct['state'], string> = {
+  ready: '本地建计划条件已齐',
+  material: '待准备素材',
+  existing: '已有发布计划',
+  scheduled: '独立定时处理',
+  blocked: '暂不可建计划'
+}
 
 const emit = defineEmits<{
   (event: 'navigate', value: string): void
@@ -121,24 +142,22 @@ const emit = defineEmits<{
 }>()
 
 type SettingsTab = 'plan' | 'upload' | 'limits'
-type DetailDialog = 'plans' | 'materials' | null
 const settingsDialogOpen = ref(false)
 const settingsTab = ref<SettingsTab>('plan')
-const detailDialogOpen = ref<DetailDialog>(null)
+const workflowView = ref<'plans' | 'candidates' | 'execution'>('plans')
+const materialsDialogOpen = ref(false)
 function openSettingsDialog(): void {
-  detailDialogOpen.value = null
+  executionPreview.value = null
+  materialsDialogOpen.value = false
   settingsTab.value = 'plan'
   settingsDialogOpen.value = true
 }
 function closeSettingsDialog(): void {
   settingsDialogOpen.value = false
 }
-function openDetailDialog(view: Exclude<DetailDialog, null>): void {
+function openMaterialsDialog(): void {
   settingsDialogOpen.value = false
-  detailDialogOpen.value = view
-}
-function closeDetailDialog(): void {
-  detailDialogOpen.value = null
+  materialsDialogOpen.value = true
 }
 
 const workflowBusy = ref(false)
@@ -154,6 +173,9 @@ const executionOptions = ref<ExecutionAccountOption[]>([])
 const chosenTargets = ref<Record<number, number>>({})
 const executionTargets = ref<ExecutionBinding[]>([])
 const executionProducts = ref<Record<number, ExecutionProduct>>({})
+const executionPreview = ref<{ scopeKey: string; advertisers: PreviewAdvertiser[] } | null>(null)
+const previewLoading = ref(false)
+const previewError = ref('')
 const activeQueueId = ref<number>()
 const activeProduct = computed(() => activeQueueId.value === undefined ? undefined : executionProducts.value[activeQueueId.value])
 const chosenAccounts = computed(() => executionOptions.value.filter((account) => account.id in chosenTargets.value))
@@ -176,6 +198,20 @@ const executionGroups = computed(() => {
 const readyToStart = computed(() => chosenAccounts.value.length > 0 && chosenAccounts.value.every(
   (account) => account.bindings.some((binding) => binding.qianchuan_account_id === chosenTargets.value[account.id])
 ))
+const selectedBindings = computed(() => chosenAccounts.value.flatMap((account) =>
+  account.bindings.filter((binding) => binding.qianchuan_account_id === chosenTargets.value[account.id])
+))
+const executionScopeKey = computed(() => JSON.stringify([
+  productSearch.value.trim(), readyToStart.value, selectedBindings.value.map(targetOf)
+]))
+const currentPreview = computed(() => executionPreview.value?.scopeKey === executionScopeKey.value ? executionPreview.value : null)
+const canStartPreviewedRun = computed(() => readyToStart.value && currentPreview.value?.advertisers.some(
+  (advertiser) => advertiser.products.length > 0
+))
+watch(executionScopeKey, () => {
+  executionPreview.value = null
+  previewError.value = ''
+})
 
 function checked(data: Record<string, unknown>): Record<string, unknown> {
   if (data.ok === false) throw new Error(String(data.error ?? '操作失败'))
@@ -203,6 +239,11 @@ function candidateMatchesBinding(candidate: WorkflowCandidate, binding: Executio
 function targetOf(binding: ExecutionBinding) {
   return { accountId: binding.account_id, qianchuanAccountId: binding.qianchuan_account_id,
     principalAccountId: binding.principal_account_id, advertiserId: binding.qc_id }
+}
+
+async function readExecutionCandidates(binding: ExecutionBinding, productId: string): Promise<WorkflowCandidate[]> {
+  const result = checked(await window.api.qianchuan.planCandidates(targetOf(binding)))
+  return rows<WorkflowCandidate>(result).filter((item) => candidateMatchesBinding(item, binding, productId))
 }
 
 function finishWorkflowLoginWait(proceed: boolean): void {
@@ -252,6 +293,79 @@ async function targetConflicts(binding: ExecutionBinding, queueIds: number[]): P
   if (!queueIds.length) return new Map()
   const result = checked(await window.api.qianchuan.checkPostPublishTargets(queueIds, targetOf(binding)))
   return new Map(rows<{ publishQueueId: number; reason: string }>(result).map((item) => [item.publishQueueId, item.reason]))
+}
+
+async function candidateTargetConflicts(binding: ExecutionBinding, candidates: WorkflowCandidate[]): Promise<Map<number, string>> {
+  const queueIds = candidates
+    .filter((item) => item.existingPlanStatus !== 'published' && (!item.scheduleState || item.scheduleState === 'cancelled'))
+    .map((item) => item.publishQueueId)
+  try {
+    return await targetConflicts(binding, queueIds)
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error)
+    return new Map(queueIds.map((id) => [id, reason]))
+  }
+}
+
+function waitsForUploadMaterial(candidate: WorkflowCandidate): boolean {
+  return !candidate.reason || /等待新增可用素材|没有可用的已上传素材/.test(candidate.reason)
+}
+
+function previewProduct(candidate: WorkflowCandidate, conflict?: string): PreviewProduct {
+  if (candidate.existingPlanStatus === 'published') return { candidate, state: 'existing', reason: '可以继续已入队的素材' }
+  if (candidate.scheduleState && candidate.scheduleState !== 'cancelled') {
+    return { candidate, state: 'scheduled', reason: candidate.scheduleState === 'confirm_required'
+      ? '定时设置待重新确认' : (candidate.scheduledAt ?? '').replace('T', ' ') }
+  }
+  if (conflict || candidate.planReviewRequired) {
+    return { candidate, state: 'blocked', reason: conflict || candidate.reason || '该广告主有计划结果待核查' }
+  }
+  if (candidate.canCreate || candidate.existingPlanRunnable) return { candidate, state: 'ready', reason: '' }
+  if (candidate.videoSource !== 'my_video' && waitsForUploadMaterial(candidate)) {
+    const budgetReady = (candidate.dailyBudgetYuan ?? 0) >= 50
+    const roiReady = (candidate.roiTarget ?? 0) > 0
+    if (budgetReady && roiReady) return { candidate, state: 'material', reason: candidate.reason || '' }
+    return { candidate, state: 'blocked', reason: !budgetReady ? '计划日预算未设置或不足 50 元' : '缺少有效佣金率，无法计算保本 ROI' }
+  }
+  return { candidate, state: 'blocked', reason: candidate.reason || '请到计划管理查看处理状态' }
+}
+
+async function loadExecutionPreview(): Promise<void> {
+  if (workflowBusy.value || previewLoading.value || !readyToStart.value) return
+  const scopeKey = executionScopeKey.value
+  const productId = productSearch.value.trim()
+  previewLoading.value = true
+  previewError.value = ''
+  executionPreview.value = null
+  try {
+    await refreshBindingGate()
+    if (!bindingReady.value || scopeKey !== executionScopeKey.value) throw new Error('账号或广告主绑定已变化，请重新选择范围。')
+    const advertisers = new Map<string, PreviewAdvertiser>()
+    for (const binding of selectedBindings.value) {
+      const candidates = await readExecutionCandidates(binding, productId)
+      const conflicts = await candidateTargetConflicts(binding, candidates)
+      const advertiser: PreviewAdvertiser = advertisers.get(binding.qc_id) ?? {
+        binding, products: [], readyCount: 0, materialCount: 0, estimatedDailyBudget: 0
+      }
+      for (const candidate of candidates) {
+        const product = previewProduct(candidate, conflicts.get(candidate.publishQueueId))
+        advertiser.products.push({ ...product, binding })
+        if (product.state === 'ready') advertiser.readyCount++
+        if (product.state === 'material') advertiser.materialCount++
+        if (product.state === 'ready' || product.state === 'material') {
+          advertiser.estimatedDailyBudget += candidate.dailyBudgetYuan ?? 0
+        }
+      }
+      advertisers.set(binding.qc_id, advertiser)
+    }
+    if (scopeKey === executionScopeKey.value && !settingsDialogOpen.value) {
+      executionPreview.value = { scopeKey, advertisers: [...advertisers.values()] }
+    }
+  } catch (error) {
+    previewError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    previewLoading.value = false
+  }
 }
 
 async function requireTarget(binding: ExecutionBinding, queueId: number): Promise<void> {
@@ -306,12 +420,12 @@ function canRetryBaiyingSearchNow(error: string | undefined): boolean {
 }
 
 async function runWorkflow(): Promise<void> {
-  if (workflowBusy.value || !readyToStart.value) return
-  const requestedAccounts = chosenAccounts.value.map((account) => {
-    const choice = account.bindings.find((item) => item.qianchuan_account_id === chosenTargets.value[account.id])
-    return { accountId: account.id, name: account.name, qianchuanId: choice?.qianchuan_account_id, advertiserId: choice?.qc_id }
-  })
+  const preview = currentPreview.value
+  if (workflowBusy.value || previewLoading.value || !canStartPreviewedRun.value || !preview) return
+  const requestedAccounts = selectedBindings.value
+  const previewQueueIds = new Set(preview.advertisers.flatMap(({ products }) => products.map(({ candidate }) => candidate.publishQueueId)))
   const productId = productSearch.value.trim()
+  executionPreview.value = null
   workflowBusy.value = true
   workflowMessage.value = ''
   workflowProgress.value = '正在核对已发布商品、千川账户和计划配置…'
@@ -336,10 +450,11 @@ async function runWorkflow(): Promise<void> {
       return
     }
     const bindings: ExecutionBinding[] = []
-    for (const { accountId, name, qianchuanId, advertiserId } of requestedAccounts) {
-      const option = executionOptions.value.find((account) => account.id === accountId)
-      const binding = option?.bindings.find((item) => item.qianchuan_account_id === qianchuanId && item.qc_id === advertiserId)
-      if (!binding) throw new Error(`「${name}」所选广告主的绑定已变化，请重新确认。`)
+    for (const requested of requestedAccounts) {
+      const option = executionOptions.value.find((account) => account.id === requested.account_id)
+      const binding = option?.bindings.find((item) => item.qianchuan_account_id === requested.qianchuan_account_id &&
+        item.qc_id === requested.qc_id && item.principal_account_id === requested.principal_account_id)
+      if (!binding) throw new Error(`「${requested.account_name}」所选广告主的绑定已变化，请重新预览。`)
       bindings.push(binding)
     }
     if (!bindings.length) throw new Error('请勾选本轮执行账号。')
@@ -356,18 +471,8 @@ async function runWorkflow(): Promise<void> {
         const settings = config.settings as Record<string, unknown> | undefined
         videoSources.set(target.qianchuanAccountId, String(settings?.video_source ?? 'uploaded'))
       }
-        const candidateResult = checked(await window.api.qianchuan.planCandidates(target))
-      const candidates = rows<WorkflowCandidate>(candidateResult).filter((item) => candidateMatchesBinding(item, binding, productId))
-      const toCheck = candidates
-        .filter((item) => item.existingPlanStatus !== 'published' && (!item.scheduleState || item.scheduleState === 'cancelled'))
-        .map((item) => item.publishQueueId)
-      let conflicts: Map<number, string>
-      try {
-        conflicts = await targetConflicts(binding, toCheck)
-      } catch (error) {
-        const reason = error instanceof Error ? error.message : String(error)
-        conflicts = new Map(toCheck.map((id) => [id, reason]))
-      }
+      const candidates = (await readExecutionCandidates(binding, productId)).filter((item) => previewQueueIds.has(item.publishQueueId))
+      const conflicts = await candidateTargetConflicts(binding, candidates)
       for (const candidate of candidates) {
         const queueId = candidate.publishQueueId
         executionProducts.value[queueId] = {
@@ -421,9 +526,8 @@ async function runWorkflow(): Promise<void> {
       for (const binding of bindings) {
         const qcId = Number(binding.qianchuan_account_id)
         const usesUploadedVideo = videoSources.get(qcId) !== 'my_video'
-        const candidateResult = checked(await window.api.qianchuan.planCandidates(targetOf(binding)))
-        const candidates = rows<WorkflowCandidate>(candidateResult).filter((item) =>
-          Boolean(executionProducts.value[item.publishQueueId]) && candidateMatchesBinding(item, binding, productId))
+        const candidates = (await readExecutionCandidates(binding, productId)).filter((item) =>
+          Boolean(executionProducts.value[item.publishQueueId]))
         const jobs = usesUploadedVideo
           ? rows<WorkflowJob>(checked(await window.api.qianchuan.uploadJobs(binding.account_id))) : []
         const currentCandidateIds = new Set(candidates.map((item) => item.publishQueueId))
@@ -494,7 +598,7 @@ async function runWorkflow(): Promise<void> {
             continue
           }
           if (alreadyPublished) continue
-          if (!usesUploadedVideo || (candidate.reason && !/等待新增可用素材|没有可用的已上传素材/.test(candidate.reason))) {
+          if (!usesUploadedVideo || !waitsForUploadMaterial(candidate)) {
             if (candidate.reason) blockCandidate(binding, candidate, candidate.reason)
             continue
           }
@@ -751,7 +855,6 @@ onBeforeUnmount(() => {
     <header class="workflow-heading">
       <div>
         <h1>千川投放</h1>
-        <p>进入商品全域投放，先选投放商品与控成本投放，再为同一商品添加视频、确认预算并发布计划。</p>
       </div>
       <div class="workflow-actions">
         <button class="btn" type="button" data-workspace-section-trigger="qc-publish-settings" data-workspace-section-stage="0" @click="openSettingsDialog">发布设置</button>
@@ -760,94 +863,150 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
-    <div class="binding-gate" :class="{ ready: bindingReady }">
-      <strong>{{ bindingReady ? '千川 ID 已绑定' : '必须先绑定千川 ID' }}</strong>
-      <span>{{ bindingMessage }}</span>
-      <button v-if="!bindingReady" class="btn" type="button" @click="emit('open-qianchuan-accounts')">去绑定千川 ID</button>
+    <div class="workflow-actions workflow-views" role="group" aria-label="千川工作区">
+      <button class="btn" type="button" :aria-pressed="workflowView === 'plans'"
+        data-workspace-section-trigger="qc-plan-list" data-workspace-section-stage="0"
+        @click="workflowView = 'plans'">计划列表</button>
+      <button class="btn" type="button" :aria-pressed="workflowView === 'candidates'"
+        data-workspace-section-trigger="qc-new-plan" data-workspace-section-stage="0"
+        @click="workflowView = 'candidates'">待建计划商品</button>
+      <button class="btn" type="button" :aria-pressed="workflowView === 'execution'"
+        data-workspace-section-trigger="qc-scope" data-workspace-section-stage="0"
+        @click="workflowView = 'execution'">本轮执行{{ waitingForWorkflowLogin ? '（等待登录）' : workflowBusy ? '（进行中）' : '' }}</button>
+      <button class="btn" type="button" data-workspace-section-trigger="qc-upload-records qc-manual-assets" data-workspace-section-stage="0"
+        @click="openMaterialsDialog">素材与上传</button>
     </div>
 
-    <section v-if="bindingReady" class="execution-panel" aria-label="千川本轮执行范围" data-workspace-section="qc-scope">
-      <header class="execution-head">
-        <div>
-          <h2>本轮执行范围</h2>
-          <small>已选 {{ chosenAccounts.length }} 个抖音账号</small>
-        </div>
-        <div class="workflow-actions">
-          <label class="product-search">限定商品 ID
-            <input v-model="productSearch" :disabled="workflowBusy" inputmode="numeric" maxlength="20" placeholder="留空处理所选账号的商品" @input="productSearch = productSearch.replace(/\D/g, '').slice(0, 20)" />
-          </label>
-          <button class="btn primary" type="button" :disabled="workflowBusy || !readyToStart" @click="runWorkflow">
-            {{ workflowBusy ? '本轮执行中…' : '开始执行本轮' }}
-          </button>
-        </div>
-      </header>
-      <div class="execution-options">
-        <div v-for="account in executionOptions" :key="account.id" class="execution-option">
-          <label class="execution-account">
-            <input
-              type="checkbox" :checked="account.id in chosenTargets" :disabled="workflowBusy"
-              @change="toggleExecutionAccount(account, ($event.target as HTMLInputElement).checked)"
-            />
-            <strong>{{ account.name }}</strong>
-          </label>
-          <label class="execution-advertiser">
-            <span>千川广告主</span>
-            <select v-model.number="chosenTargets[account.id]" :disabled="workflowBusy || !(account.id in chosenTargets)">
-              <option :value="account.id in chosenTargets ? 0 : undefined" disabled>请选择广告主</option>
-              <option v-for="binding in account.bindings" :key="binding.qianchuan_account_id" :value="binding.qianchuan_account_id">
-                {{ binding.qc_name || '千川账户' }} · {{ binding.qc_id }}
-              </option>
-            </select>
-          </label>
+    <div v-show="workflowView === 'execution'" class="qc-execution-workspace">
+      <div v-if="!bindingReady" class="binding-gate">
+        <strong>账号与广告主绑定</strong>
+        <span>{{ bindingMessage }}</span>
+        <button class="btn" type="button" @click="emit('open-qianchuan-accounts')">去绑定千川 ID</button>
+      </div>
+
+      <section v-if="bindingReady" class="execution-panel" aria-label="千川本轮执行范围" data-workspace-section="qc-scope">
+        <header class="execution-head">
+          <details class="execution-scope-menu">
+            <summary>账号与广告主（已选 {{ chosenAccounts.length }}）</summary>
+            <div class="execution-options">
+              <div v-for="account in executionOptions" :key="account.id" class="execution-option">
+                <label class="execution-account">
+                  <input
+                    type="checkbox" :checked="account.id in chosenTargets" :disabled="workflowBusy || previewLoading"
+                    @change="toggleExecutionAccount(account, ($event.target as HTMLInputElement).checked)"
+                  />
+                  <strong>{{ account.name }}</strong>
+                </label>
+                <label class="execution-advertiser">
+                  <span>千川广告主</span>
+                  <select v-model.number="chosenTargets[account.id]" :disabled="workflowBusy || previewLoading || !(account.id in chosenTargets)">
+                    <option :value="account.id in chosenTargets ? 0 : undefined" disabled>请选择广告主</option>
+                    <option v-for="binding in account.bindings" :key="binding.qianchuan_account_id" :value="binding.qianchuan_account_id">
+                      {{ binding.qc_name || '千川账户' }} · {{ binding.qc_id }}
+                    </option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </details>
+          <span v-if="readyToStart && selectedBindings.length === 1" class="execution-scope-label">
+            {{ selectedBindings[0].account_name }} · {{ selectedBindings[0].qc_id }}
+          </span>
+          <div class="workflow-actions">
+            <label class="product-search">限定商品 ID
+              <input v-model="productSearch" :disabled="workflowBusy || previewLoading" inputmode="numeric" maxlength="20" placeholder="留空处理所选账号的商品" @input="productSearch = productSearch.replace(/\D/g, '').slice(0, 20)" />
+            </label>
+            <button class="btn" :class="{ primary: !currentPreview }" type="button" :disabled="workflowBusy || previewLoading || !readyToStart" @click="loadExecutionPreview">
+              {{ previewLoading ? '正在读取预览…' : currentPreview ? '刷新预览' : '预览本轮' }}
+            </button>
+            <button v-if="currentPreview || workflowBusy" class="btn primary" type="button" :disabled="workflowBusy || previewLoading || !canStartPreviewedRun" @click="runWorkflow">
+              {{ workflowBusy ? '本轮执行中…' : '开始执行本轮' }}
+            </button>
+          </div>
+        </header>
+        <p v-if="previewError" class="preview-error" role="alert">{{ previewError }}</p>
+      </section>
+
+      <div v-if="workflowProgress || workflowMessage" class="workflow-feedback" aria-live="polite">
+        <strong v-if="workflowProgress">{{ workflowProgress }}</strong>
+        <span v-if="workflowMessage">{{ workflowMessage }}</span>
+        <div v-if="waitingForWorkflowLogin" class="workflow-actions">
+          <button class="btn primary" type="button" @click="finishWorkflowLoginWait(true)">登录后继续</button>
+          <button class="btn" type="button" @click="finishWorkflowLoginWait(false)">结束本轮</button>
         </div>
       </div>
-    </section>
 
-    <div v-if="workflowProgress || workflowMessage" class="workflow-feedback" aria-live="polite">
-      <strong v-if="workflowProgress">{{ workflowProgress }}</strong>
-      <span v-if="workflowMessage">{{ workflowMessage }}</span>
-      <div v-if="waitingForWorkflowLogin" class="workflow-actions">
-        <button class="btn primary" type="button" @click="finishWorkflowLoginWait(true)">登录后继续</button>
-        <button class="btn" type="button" @click="finishWorkflowLoginWait(false)">结束本轮</button>
+      <div class="qc-execution-list" role="region" aria-label="本轮商品列表" tabindex="0">
+        <p v-if="!currentPreview && !executionGroups.length && bindingReady" class="execution-empty">选择账号与广告主后，点击「预览本轮」查看商品。</p>
+        <section v-if="currentPreview" class="execution-panel" aria-labelledby="qc-preview-title">
+          <header class="execution-head">
+            <div>
+              <h2 id="qc-preview-title">本轮执行预览</h2>
+              <small>预计金额为当前可建和待素材商品的计划日预算合计。实际提交前会再次列出计划、预算和 ROI 供确认。</small>
+            </div>
+          </header>
+          <details v-for="advertiser in currentPreview.advertisers" :key="advertiser.binding.qc_id" class="execution-group" :open="currentPreview.advertisers.length === 1">
+            <summary>
+              <strong>{{ advertiser.binding.qc_name || '千川广告主' }} · {{ advertiser.binding.qc_id }}</strong>
+              <span>{{ advertiser.products.length }} 件商品 · {{ advertiser.readyCount }} 件已具备本地条件 · {{ advertiser.materialCount }} 件待素材</span>
+              <span>预计 {{ advertiser.readyCount + advertiser.materialCount }} 条计划 · 日预算合计 {{ advertiser.estimatedDailyBudget.toLocaleString('zh-CN') }} 元</span>
+            </summary>
+            <p v-if="!advertiser.products.length" class="execution-empty">所选范围内没有已确认抖音发布的商品。</p>
+            <div v-for="item in advertiser.products" :key="item.candidate.publishQueueId" class="execution-product">
+              <div>
+                <strong>{{ item.candidate.productName || item.candidate.productId }}</strong>
+                <small>商品 ID {{ item.candidate.productId }} · {{ item.binding.account_name }} · 千川主体 {{ item.binding.principal_name || '#' + item.binding.principal_account_id }}</small>
+              </div>
+              <div>
+                <span class="execution-status" :class="item.state">{{ previewStates[item.state] }}</span>
+                <small v-if="item.state === 'ready' || item.state === 'material'">
+                  计划日预算 {{ item.candidate.dailyBudgetYuan }} 元 · 保本 ROI {{ Number(item.candidate.roiTarget).toFixed(2) }}
+                </small>
+                <small v-if="item.reason">{{ item.reason }}</small>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section v-if="executionGroups.length" class="execution-panel" aria-label="千川本轮执行进度">
+          <header class="execution-head">
+            <div>
+              <h2>本轮执行进度</h2>
+              <small v-if="activeProduct && workflowBusy">{{ activeProduct.name }} · {{ executionStages[activeProduct.stage] }}</small>
+            </div>
+            <strong>已回读 {{ executionGroups.reduce((sum, group) => sum + group.published, 0) }} 个计划 ID</strong>
+          </header>
+          <ol class="execution-stages" aria-label="执行阶段">
+            <li v-for="(name, stage) in executionStages" :key="stage" :class="{ current: workflowBusy && activeProduct?.stage === stage }">
+              {{ name }}
+            </li>
+          </ol>
+          <details v-for="group in executionGroups" :key="group.binding.account_id" class="execution-group">
+            <summary>
+              <strong>{{ group.binding.account_name }}</strong>
+              <span>{{ group.binding.qc_name || '千川账户' }} · {{ group.binding.qc_id }}</span>
+              <span>{{ group.products.length }} 件商品 · 本轮发布 {{ group.published }} · 有阻断 {{ group.blocked }}</span>
+            </summary>
+            <p v-if="!group.products.length" class="execution-empty">本轮范围内没有可处理商品。</p>
+            <div v-for="item in group.products" :key="item.queueId" class="execution-product">
+              <div>
+                <strong>{{ item.name }}</strong>
+                <small>商品 ID {{ item.productId }} · 发布队列 #{{ item.queueId }}</small>
+                <small v-if="item.materialCount || item.lastMaterialId">
+                  可用素材 {{ item.materialCount }} 条<template v-if="item.lastMaterialId"> · 本轮素材 ID {{ item.lastMaterialId }}</template>
+                </small>
+              </div>
+              <div>
+                <span class="execution-status" :class="item.state">{{ executionStages[item.stage] }} · {{ executionStates[item.state] }}</span>
+                <small v-if="item.remotePlanId">千川计划 ID {{ item.remotePlanId }}</small>
+                <small v-else-if="item.reason">{{ item.reason }}</small>
+              </div>
+            </div>
+          </details>
+        </section>
+
       </div>
     </div>
-
-    <section v-if="executionGroups.length" class="execution-panel" aria-label="千川本轮执行进度">
-      <header class="execution-head">
-        <div>
-          <h2>本轮执行进度</h2>
-          <small v-if="activeProduct && workflowBusy">{{ activeProduct.name }} · {{ executionStages[activeProduct.stage] }}</small>
-        </div>
-        <strong>已回读 {{ executionGroups.reduce((sum, group) => sum + group.published, 0) }} 个计划 ID</strong>
-      </header>
-      <ol class="execution-stages" aria-label="执行阶段">
-        <li v-for="(name, stage) in executionStages" :key="stage" :class="{ current: workflowBusy && activeProduct?.stage === stage }">
-          {{ name }}
-        </li>
-      </ol>
-      <details v-for="group in executionGroups" :key="group.binding.account_id" class="execution-group">
-        <summary>
-          <strong>{{ group.binding.account_name }}</strong>
-          <span>{{ group.binding.qc_name || '千川账户' }} · {{ group.binding.qc_id }}</span>
-          <span>{{ group.products.length }} 件商品 · 本轮发布 {{ group.published }} · 有阻断 {{ group.blocked }}</span>
-        </summary>
-        <p v-if="!group.products.length" class="execution-empty">本轮范围内没有可处理商品。</p>
-        <div v-for="item in group.products" :key="item.queueId" class="execution-product">
-          <div>
-            <strong>{{ item.name }}</strong>
-            <small>商品 ID {{ item.productId }} · 发布队列 #{{ item.queueId }}</small>
-            <small v-if="item.materialCount || item.lastMaterialId">
-              可用素材 {{ item.materialCount }} 条<template v-if="item.lastMaterialId"> · 本轮素材 ID {{ item.lastMaterialId }}</template>
-            </small>
-          </div>
-          <div>
-            <span class="execution-status" :class="item.state">{{ executionStages[item.stage] }} · {{ executionStates[item.state] }}</span>
-            <small v-if="item.remotePlanId">千川计划 ID {{ item.remotePlanId }}</small>
-            <small v-else-if="item.reason">{{ item.reason }}</small>
-          </div>
-        </div>
-      </details>
-    </section>
 
     <Teleport to="body">
       <div v-show="settingsDialogOpen" class="qc-settings-backdrop" @click.self="closeSettingsDialog" />
@@ -875,60 +1034,48 @@ onBeforeUnmount(() => {
       </section>
     </Teleport>
 
+    <QianchuanPlansView v-show="workflowView !== 'execution'" :show-candidates="workflowView === 'candidates'"
+      :settings-dialog-open="settingsDialogOpen" :settings-tab="settingsTab"
+      @open-qianchuan-accounts="emit('open-qianchuan-accounts')" />
+
     <Teleport to="body">
-      <div v-show="detailDialogOpen !== null" class="qc-detail-backdrop" @click.self="closeDetailDialog" />
-      <section
-        v-show="detailDialogOpen !== null"
-        class="qc-detail-dialog"
-        role="dialog"
-        aria-modal="true"
-        :aria-labelledby="detailDialogOpen === 'plans' ? 'qc-plan-detail-title' : 'qc-material-detail-title'"
-        tabindex="-1"
-        @keydown.esc.window.stop="closeDetailDialog"
-      >
+      <div v-show="materialsDialogOpen" class="qc-detail-backdrop" @click.self="materialsDialogOpen = false" />
+      <section v-show="materialsDialogOpen" class="qc-detail-dialog" role="dialog" aria-modal="true"
+        aria-labelledby="qc-material-detail-title" tabindex="-1" @keydown.esc.window.stop="materialsDialogOpen = false">
         <header class="qc-detail-dialog-head">
-          <div v-if="detailDialogOpen === 'plans'"><h2 id="qc-plan-detail-title">计划管理</h2><p>查看计划列表、新建待发布计划，并核对预算、ROI 与定时任务。</p></div>
-          <div v-else><h2 id="qc-material-detail-title">素材获取与上传</h2><p>查看发布后素材获取进度、千川上传回读、上传记录和可入队素材。</p></div>
+          <h2 id="qc-material-detail-title">素材获取与上传</h2>
           <div class="qc-detail-dialog-actions">
             <button class="btn" type="button" @click="openSettingsDialog">发布设置</button>
-            <button class="qc-settings-close" type="button" aria-label="关闭详细工作区" @click="closeDetailDialog">×</button>
+            <button class="qc-settings-close" type="button" aria-label="关闭素材工作区" @click="materialsDialogOpen = false">×</button>
           </div>
         </header>
-        <div v-show="detailDialogOpen === 'plans'" class="qc-detail-dialog-content">
-          <QianchuanPlansView :settings-dialog-open="settingsDialogOpen" :settings-tab="settingsTab" @open-qianchuan-accounts="emit('open-qianchuan-accounts')" />
-        </div>
-        <div v-show="detailDialogOpen === 'materials'" class="qc-detail-dialog-content">
+        <div class="qc-detail-dialog-content">
           <QianchuanOverviewView :settings-dialog-open="settingsDialogOpen" :settings-tab="settingsTab" @navigate="emit('navigate', $event)" @open-qianchuan-accounts="emit('open-qianchuan-accounts')" />
         </div>
       </section>
     </Teleport>
-
-    <section class="workflow-shortcuts" aria-label="千川详细工作区">
-      <button class="workflow-shortcut" type="button" data-workspace-section-trigger="qc-plan-list qc-new-plan" data-workspace-section-stage="0" @click="openDetailDialog('plans')">
-        <span class="workflow-shortcut-icon">1</span>
-        <span class="workflow-shortcut-copy"><strong>计划管理</strong><small>计划列表、新建计划、预算 ROI 与定时发布</small></span>
-        <span class="workflow-shortcut-action">打开大窗口 →</span>
-      </button>
-      <button class="workflow-shortcut" type="button" data-workspace-section-trigger="qc-upload-records qc-manual-assets" data-workspace-section-stage="0" @click="openDetailDialog('materials')">
-        <span class="workflow-shortcut-icon">2</span>
-        <span class="workflow-shortcut-copy"><strong>素材获取与上传</strong><small>发布后获取进度、上传记录和手动添加素材</small></span>
-        <span class="workflow-shortcut-action">打开大窗口 →</span>
-      </button>
-    </section>
   </section>
 </template>
 
 <style scoped>
-.qianchuan-workflow { display:flex; flex:1 1 auto; flex-direction:column; gap:10px; width:100%; height:100%; min-width:0; min-height:0; overflow:auto; padding:2px 2px 14px; color:var(--text); }
+.qianchuan-workflow { display:flex; flex:1 1 auto; flex-direction:column; gap:10px; width:100%; height:100%; min-width:0; min-height:0; overflow:hidden; padding:2px 2px 14px; color:var(--text); }
 .workflow-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; }
 .workflow-heading h1 { margin:0; font-size:21px; }
-.workflow-heading p { margin:4px 0 0; color:var(--text-muted); font-size:12px; line-height:1.5; }
+.workflow-heading, .workflow-views { flex:0 0 auto; }
+.workflow-views .btn[aria-pressed="true"] { color:var(--brand); border-color:var(--brand); background:var(--brand-soft); }
+.qc-execution-workspace { display:flex; flex:1 1 auto; flex-direction:column; min-height:0; min-width:0; gap:7px; }
+.qc-execution-workspace > :not(.qc-execution-list) { flex-shrink:0; }
+.qc-execution-list { display:flex; flex:1 1 auto; flex-direction:column; min-height:0; gap:8px; overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable; }
+.qc-execution-list > * { flex-shrink:0; }
+.execution-scope-menu { position:relative; z-index:5; }
+.execution-scope-menu summary { cursor:pointer; padding:6px 9px; border:1px solid var(--border); border-radius:var(--radius-control); font-size:12px; }
+.execution-scope-menu .execution-options { position:absolute; top:calc(100% + 4px); left:0; width:min(420px, 68vw); max-height:45vh; overflow:auto; padding:8px; border:1px solid var(--border); border-radius:var(--radius); background:var(--bg-panel); box-shadow:var(--shadow-float); }
+.execution-scope-label { margin-right:auto; color:var(--text-muted); font-size:12px; }
 .workflow-actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
 .product-search { display:flex; align-items:center; gap:6px; color:var(--text-muted); font-size:12px; }
 .product-search input { width:170px; min-height:30px; border:1px solid var(--border); border-radius:5px; padding:4px 8px; color:var(--text); background:#fff; }
 .workflow-feedback { display:flex; flex-direction:column; gap:4px; flex:0 0 auto; padding:9px 11px; border:1px solid #c9dcff; border-radius:7px; background:#f3f7ff; color:#285bad; font-size:12px; line-height:1.45; }
 .binding-gate { display:flex; align-items:center; flex-wrap:wrap; gap:8px; padding:9px 11px; border:1px solid #f0c5c0; border-radius:7px; background:#fff4f2; color:#a23d35; font-size:12px; line-height:1.45; }
-.binding-gate.ready { border-color:#bfe3ce; background:#f1fbf5; color:#197044; }
 .binding-gate span { color:inherit; opacity:.9; }
 .execution-panel { display:grid; gap:10px; min-width:0; padding:12px 14px; border:1px solid var(--border); border-radius:var(--radius); background:#fff; }
 .execution-head { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px 14px; }
@@ -952,18 +1099,11 @@ onBeforeUnmount(() => {
 .execution-status.running, .execution-status.ready, .execution-status.published { color:var(--brand); }
 .execution-status.blocked { color:#a6382f; }
 .execution-empty { margin:0; padding:6px 10px 9px; color:var(--text-muted); font-size:12px; }
+.preview-error { margin:0; color:#a6382f; font-size:12px; }
 @media (max-width:640px) {
   .execution-stages { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .execution-product { grid-template-columns:minmax(0,1fr); }
 }
-.workflow-shortcuts { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; min-width:0; }
-.workflow-shortcut { display:flex; align-items:center; gap:11px; min-width:0; min-height:72px; padding:10px 13px; border:1px solid var(--border); border-radius:var(--radius); background:#fff; color:var(--text); text-align:left; cursor:pointer; box-shadow:var(--shadow-card); }
-.workflow-shortcut:hover { border-color:var(--brand); background:var(--brand-soft); }
-.workflow-shortcut-icon { display:inline-flex; flex:0 0 30px; align-items:center; justify-content:center; width:30px; height:30px; border-radius:50%; background:var(--brand-soft); color:var(--brand); font-weight:700; }
-.workflow-shortcut-copy { display:flex; flex:1 1 auto; flex-direction:column; gap:3px; min-width:0; }
-.workflow-shortcut-copy strong { font-size:13px; }
-.workflow-shortcut-copy small { color:var(--text-muted); font-size:11px; line-height:1.4; }
-.workflow-shortcut-action { flex:0 0 auto; color:var(--brand); font-size:11px; font-weight:600; }
 .qc-detail-backdrop { position:fixed; inset:0; z-index:1278; background:rgb(29 29 31 / 42%); }
 .qc-detail-dialog { position:fixed; inset:4vh 16px; z-index:1279; display:flex; flex-direction:column; width:min(1680px,calc(100vw - 32px)); height:min(92vh,900px); max-height:calc(100vh - 20px); min-height:0; margin:auto; overflow:hidden; border:1px solid var(--border); border-radius:var(--radius); background:var(--bg-panel); color:var(--text); box-shadow:0 24px 72px rgb(15 23 42 / 30%); }
 .qc-detail-dialog-head { display:flex; flex:0 0 auto; align-items:flex-start; justify-content:space-between; gap:16px; padding:15px 18px 12px; border-bottom:1px solid var(--border); }
@@ -971,8 +1111,8 @@ onBeforeUnmount(() => {
 .qc-detail-dialog-head p { margin:4px 0 0; color:var(--text-muted); font-size:12px; line-height:1.45; }
 .qc-detail-dialog-actions { display:flex; flex:0 0 auto; align-items:center; gap:8px; }
 .qc-detail-dialog-content { display:flex; flex:1 1 auto; min-width:0; min-height:0; overflow:hidden; }
-.qc-detail-dialog-content > :deep(.plans-page), .qc-detail-dialog-content > :deep(.qc-page) { flex:1 1 auto; height:100%; min-height:0; overflow:auto; padding:12px 16px 16px; }
-@media(max-width:760px){.workflow-shortcuts{grid-template-columns:1fr}.qc-detail-dialog{inset:2vh 8px;width:calc(100vw - 16px);height:96vh}}
+.qc-detail-dialog-content > :deep(.qc-page) { flex:1 1 auto; height:100%; min-height:0; overflow:auto; padding:12px 16px 16px; }
+@media(max-width:760px){.qc-detail-dialog{inset:2vh 8px;width:calc(100vw - 16px);height:96vh}}
 .btn { min-height:32px; border:1px solid var(--border); border-radius:6px; padding:5px 11px; background:#fff; color:var(--text); cursor:pointer; font-size:12px; }
 .btn.primary { border-color:var(--brand); background:var(--brand); color:#fff; }
 .btn:disabled { opacity:.55; cursor:not-allowed; }

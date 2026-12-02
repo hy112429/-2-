@@ -1,8 +1,9 @@
 import { clipboard, ipcMain, type WebContents } from 'electron'
+import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { onProductCaptured } from './probe'
-import { runEngineCommand, runScript } from './engine'
+import { appendProductDownloadLog, runEngineCommand, runScript } from './engine'
 import {
   commandManagedBrowser,
   inspectManagedBrowserPages,
@@ -10,6 +11,7 @@ import {
 } from './external_browser'
 import { getClientPaths, getDownloadDir } from './app-dirs'
 import { withCartDownloadSlot } from './cart_download_slots'
+import { failActiveMaterialDownload, reportMaterialDownloadFile, startMaterialDownload, updateMaterialDownload } from './assets'
 
 /**
  * 百应「半自动批量浏览」驱动（T-15）
@@ -479,6 +481,8 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
   if (!Number.isSafeInteger(accountId) || accountId < 1 || !/^\d{8,20}$/.test(productId)) {
     throw new Error('加车下载的账号或商品 ID 无效')
   }
+  const downloadId = `cart:${accountId}:${productId}`
+  updateMaterialDownload(downloadId, { status: 'preparing' })
   const dbPath = getClientPaths().databasePath
   const quota = await getPromotionVideoQuota(accountId)
   const target = Math.min(500, Math.max(quota, minimumUniqueCount))
@@ -486,16 +490,24 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
   await cartState('schedule', accountId, productId,
     ['--commodity-id', validCommodityId, '--target-count', String(target)])
   const claim = await cartState('start', accountId, productId)
-  if (claim['started'] !== true) return
-  const job = claim['job'] as { attemptCount?: number; commodityId?: string } | undefined
+  const job = claim['job'] as { attemptCount?: number; commodityId?: string; uniqueCount?: number; targetCount?: number; status?: string } | undefined
+  updateMaterialDownload(downloadId, { targetCount: job?.targetCount ?? target, completedCount: Number(job?.uniqueCount ?? 0) })
+  if (claim['started'] !== true) {
+    updateMaterialDownload(downloadId, job?.status === 'completed'
+      ? { status: 'completed', reason: '已达到素材数量目标' }
+      : { status: 'skipped', reason: '已有下载运行记录，本次未领取' })
+    return
+  }
   let uniqueCount = 0
   let availableCount = 0
   let failure = ''
+  let downloadIssue = ''
   let sourceExhausted = false
   try {
     const accounts = (await loadBaiyingCaptureAccounts()).sort((a, b) => a.id - b.id)
     const owner = accounts.find((row) => row.id === accountId)
     if (!owner) throw new Error(`素材归属账号 ${accountId} 已停用或不存在`)
+    updateMaterialDownload(downloadId, { accountName: owner.name })
     const existing = await existingCartVideos(dbPath, accountId, productId)
     const downloadedIds = new Set(existing.videoIds)
     if (existing.files.length) {
@@ -517,6 +529,7 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
       }
       uniqueCount = result.acceptedIds.length
     }
+    updateMaterialDownload(downloadId, { completedCount: uniqueCount })
     if (uniqueCount < target) {
       const attempt = Number(job?.attemptCount ?? 1)
       const candidateLimit = Math.min(500, target + 40 * Math.max(1, attempt))
@@ -586,17 +599,25 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
             dest: cartDownloadDestination(folder, productId, video.videoId, index + 1, video.publishTime)
           }
           let skipReason = ''
+          let taskIssue = ''
+          updateMaterialDownload(downloadId, { status: 'downloading', fileIndex: index + 1,
+            fileTotal: videos.length, filePercent: undefined, reason: '' })
           const outcome = await runScript('download_queue.py', {
             internal: true, args: ['--db', dbPath, '--workers', '1', '--max-retries', '2'],
             stdinJson: [task],
             onEvent: (event) => {
-              const taskEvent = event as unknown as { type: string; status?: string; message?: string }
+              const taskEvent = event as unknown as { type: string; status?: string; message?: string; percent?: number }
+              reportMaterialDownloadFile(downloadId, taskEvent, index + 1, videos.length)
               if (taskEvent.type === 'task' && taskEvent.status === 'skipped') {
                 skipReason = taskEvent.message ?? ''
+              }
+              if (taskEvent.type === 'asset_registration_warning' || (taskEvent.type === 'task' && taskEvent.status === 'failed')) {
+                taskIssue ||= taskEvent.message ?? ''
               }
             }
           }).promise
           if (!outcome.ok) {
+            if (!failure) downloadIssue = taskIssue
             failure ||= outcome.error ?? `视频 ${video.videoId} 下载失败`
             continue
           }
@@ -607,16 +628,19 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
             continue
           }
           if (queue?.data?.success !== 1) {
+            if (!failure) downloadIssue = taskIssue
             failure ||= `视频 ${video.videoId} 没有取得明确的下载成功结果`
             continue
           }
           const registered = await existingCartVideos(dbPath, accountId, productId)
           if (!registered.videoIds.includes(video.videoId)) {
+            if (!failure) downloadIssue = taskIssue
             failure ||= `视频 ${video.videoId} 文件未登记到同账号素材库`
             continue
           }
           downloadedIds.add(video.videoId)
           uniqueCount += 1
+          updateMaterialDownload(downloadId, { completedCount: uniqueCount })
         }
       }
     }
@@ -624,10 +648,18 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
   } catch (error) {
     failure ||= error instanceof Error ? error.message : String(error)
   }
-  await cartState('finish', accountId, productId, [
+  const finished = await cartState('finish', accountId, productId, [
     '--unique-count', String(uniqueCount), '--available-count', String(availableCount), '--error', failure,
     ...(sourceExhausted ? ['--source-exhausted'] : [])
   ])
+  const checkpoint = finished['job'] as { status?: string; nextRetryAt?: string } | undefined
+  const status = checkpoint?.status
+  updateMaterialDownload(downloadId, {
+    status: status === 'completed' || status === 'partial' || status === 'exhausted' ? status : 'failed',
+    completedCount: uniqueCount, fileIndex: undefined, fileTotal: undefined, filePercent: undefined,
+    retryAt: checkpoint?.nextRetryAt,
+    reason: status === 'completed' ? '' : downloadIssue || failure || (status === 'exhausted' ? '候选视频已耗尽' : '素材数量尚未达标')
+  })
   if (failure && uniqueCount < target) throw new Error(failure)
 }
 
@@ -637,10 +669,18 @@ export function fireCartVideoDownload(accountId: number, productId: string, comm
   sessionCartDownloads.set(key, { accountId, productId })
   if (CART_DOWNLOAD_ACTIVE.has(key)) return
   CART_DOWNLOAD_ACTIVE.add(key)
+  const downloadId = `cart:${key}`
+  if (Number.isSafeInteger(accountId) && accountId > 0 && /^\d{8,20}$/.test(productId)) {
+    startMaterialDownload({ id: downloadId, source: 'cart', accountId, productId, status: 'queued' })
+  }
   const previous = CART_DOWNLOAD_TAILS.get(accountId) ?? Promise.resolve()
   const current = previous.then(() => withCartDownloadSlot(
     () => runCartVideoDownload(accountId, productId, commodityId, minimumUniqueCount)))
-    .catch((error) => console.error(`[加车后视频] 账号 ${accountId} 商品 ${productId}：${error instanceof Error ? error.message : String(error)}`))
+    .catch((error) => {
+      const reason = error instanceof Error ? error.message : String(error)
+      failActiveMaterialDownload(downloadId, reason)
+      console.error(`[加车后视频] 账号 ${accountId} 商品 ${productId}：${reason}`)
+    })
     .finally(() => {
       CART_DOWNLOAD_ACTIVE.delete(key)
       if (CART_DOWNLOAD_TAILS.get(accountId) === current) CART_DOWNLOAD_TAILS.delete(accountId)
@@ -754,27 +794,53 @@ export function registerBaiyingBatchIpc(): void {
   })
 
   ipcMain.handle('baiying:promotionVideos', async (_event, params: { productId?: string }) => {
+    const productId = String(params?.productId ?? '').trim()
+    if (!/^\d{8,20}$/.test(productId)) return { ok: false, error: '商品 ID 格式无效' }
+    const diagnosticId = randomUUID()
+    const logContext = { diagnosticId, productId }
+    const startedAt = Date.now()
+    let failedStage = 'resolve_account'
+    appendProductDownloadLog(logContext, { stage: 'product_search_started' })
     try {
-      const productId = String(params?.productId ?? '').trim()
-      if (!/^\d{8,20}$/.test(productId)) throw new Error('商品 ID 格式无效')
       const accounts = (await loadBaiyingCaptureAccounts()).sort((a, b) => a.id - b.id)
       if (accounts.length === 0) throw new Error('没有启用的百应账号，请先启用并登录账号')
       const owner = await resolvePromotionOwner(productId, accounts, true)
       const candidates = owner ? [owner.account] : accounts
+      appendProductDownloadLog(logContext, {
+        stage: 'account_candidates', candidateCount: candidates.length, hasOwner: !!owner
+      })
+      failedStage = 'read_sale_list'
       const failures: string[] = []
       for (const account of candidates) {
         const accountId = account.id
+        const accountLog = { ...logContext, accountId }
+        const attemptStartedAt = Date.now()
+        appendProductDownloadLog(accountLog, {
+          stage: 'account_lookup_started', accountName: account.name, hasSavedPromotionId: !!owner?.commodityId
+        })
         try {
           const options = { profileKey: `account-${accountId}`, profilePath: account.profilePath }
           // 下载只连接已运行的专属 Chrome；登录预检会自动启动可见浏览器窗口。
           // Python 在账号自己的后台标签中校验百应登录与商品身份。
           const profilePath = validateManagedProfilePath(options.profileKey, options.profilePath)
-          const args = ['--account-id', String(accountId), '--product-id', productId, '--profile-path', profilePath]
+          const args = ['--account-id', String(accountId), '--product-id', productId, '--profile-path', profilePath, '--diagnostics']
           if (owner?.commodityId) args.push('--commodity-id', owner.commodityId)
-          const outcome = await runScript('baiying_promotion_videos.py', { args, onEvent: () => undefined }).promise
+          const outcome = await runScript('baiying_promotion_videos.py', {
+            args,
+            onEvent: (event) => {
+              if (event.type === 'product_video_diagnostic' && event.data && typeof event.data === 'object') {
+                appendProductDownloadLog(accountLog, event.data as Record<string, unknown>)
+              }
+            }
+          }).promise
           if (!outcome.ok || !outcome.result) throw new Error(outcome.error ?? '读取百应同款带货作品失败')
-          const result = outcome.result as { commodityId?: string; videos?: unknown[] }
-          if (!owner && (!Array.isArray(result.videos) || result.videos.length === 0)) {
+          const result = outcome.result as { commodityId?: string; videos?: unknown[]; available?: number }
+          const videoCount = Array.isArray(result.videos) ? result.videos.length : 0
+          appendProductDownloadLog(accountLog, {
+            stage: 'account_lookup_finished', result: videoCount ? 'found' : 'empty',
+            videoCount, available: result.available, elapsedMs: Date.now() - attemptStartedAt
+          })
+          if (!owner && videoCount === 0) {
             failures.push(`账号-${accountId}：已找到商品但百应未返回同款视频`)
             continue
           }
@@ -787,16 +853,30 @@ export function registerBaiyingBatchIpc(): void {
               ],
               onEvent: () => undefined
             }).promise
-            if (!saved.ok) cacheWarning = saved.error ?? '推广 ID 缓存失败'
+            if (!saved.ok) {
+              cacheWarning = saved.error ?? '推广 ID 缓存失败'
+              appendProductDownloadLog(accountLog, { stage: 'promotion_id_cache_failed', exitCode: saved.code })
+            }
           }
+          appendProductDownloadLog(accountLog, {
+            stage: 'product_search_finished', result: videoCount ? 'found' : 'empty',
+            videoCount, elapsedMs: Date.now() - startedAt
+          })
           return {
             ...(outcome.result as Record<string, unknown>), accountId, accountName: account.name,
-            downloadPath: account.downloadPath ?? '',
+            downloadPath: account.downloadPath ?? '', diagnosticId,
             accountSource: owner?.source ?? '按账号顺序在百应核验',
             ...(cacheWarning ? { cacheWarning } : {})
           }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
+          appendProductDownloadLog(accountLog, {
+            stage: 'account_lookup_failed', elapsedMs: Date.now() - attemptStartedAt,
+            reason: /11001|限流|风控/i.test(reason) ? '平台限制'
+              : /安全验证|验证码/.test(reason) ? '需要安全验证'
+              : /登录态|登录百应/.test(reason) ? '登录会话不可用'
+              : /权限/.test(reason) ? '权限或页面不可用' : '未核验到可用列表'
+          })
           if (owner || /11001|限流|验证码|安全验证|风控/i.test(reason)) {
             throw new Error(`账号“${account.name}”：${reason}`)
           }
@@ -805,7 +885,10 @@ export function registerBaiyingBatchIpc(): void {
       }
       throw new Error(`所有已启用账号都未找到可下载的同款作品；${failures.slice(0, 7).join('；')}`)
     } catch (error) {
-      return { ok: false, error: error instanceof Error ? error.message : String(error) }
+      appendProductDownloadLog(logContext, {
+        stage: 'product_search_failed', failedStage, elapsedMs: Date.now() - startedAt
+      })
+      return { ok: false, diagnosticId, error: error instanceof Error ? error.message : String(error) }
     }
   })
 

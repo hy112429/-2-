@@ -1,5 +1,121 @@
-import { ipcMain, shell } from 'electron'
+import { BrowserWindow, ipcMain, shell } from 'electron'
 import { readFileSync } from 'fs'
+
+export interface MaterialDownloadProgress {
+  id: string
+  source: 'cart' | 'postPublish'
+  accountId: number
+  accountName?: string
+  productId: string
+  status: 'queued' | 'preparing' | 'downloading' | 'verifying' | 'retrying' | 'completed' | 'partial' | 'failed' | 'skipped' | 'exhausted'
+  completedCount: number
+  targetCount?: number
+  fileIndex?: number
+  fileTotal?: number
+  filePercent?: number
+  retryAt?: string
+  reason?: string
+  updatedAt: number
+}
+
+export interface MaterialDownloadSnapshot {
+  revision: number
+  rows: MaterialDownloadProgress[]
+}
+
+export interface MaterialDownloadUpdate extends MaterialDownloadSnapshot {
+  removedIds: string[]
+}
+
+const materialDownloads = new Map<string, MaterialDownloadProgress>()
+const changedDownloads = new Set<string>()
+const finishedDownloadStatuses = new Set(['completed', 'partial', 'failed', 'skipped', 'exhausted'])
+let downloadRevision = 0
+let downloadUpdateTimer: ReturnType<typeof setTimeout> | undefined
+
+function queueDownloadUpdate(id: string): void {
+  changedDownloads.add(id)
+  downloadRevision += 1
+  if (downloadUpdateTimer) return
+  downloadUpdateTimer = setTimeout(() => {
+    downloadUpdateTimer = undefined
+    const update: MaterialDownloadUpdate = { revision: downloadRevision, rows: [], removedIds: [] }
+    for (const key of changedDownloads) {
+      const row = materialDownloads.get(key)
+      if (row) update.rows.push(row)
+      else update.removedIds.push(key)
+    }
+    changedDownloads.clear()
+    for (const window of BrowserWindow.getAllWindows()) {
+      if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+        window.webContents.send('assets:downloadProgress', update)
+      }
+    }
+  }, 250)
+}
+
+export function startMaterialDownload(task: Pick<MaterialDownloadProgress, 'id' | 'source' | 'accountId' | 'productId' | 'status'>): void {
+  materialDownloads.set(task.id, { ...task, completedCount: 0, updatedAt: Date.now() })
+  queueDownloadUpdate(task.id)
+}
+
+type MaterialDownloadPatch = Partial<Omit<MaterialDownloadProgress, 'id' | 'source' | 'accountId' | 'productId' | 'updatedAt'>>
+
+export function updateMaterialDownload(id: string, patch: MaterialDownloadPatch): void {
+  const row = materialDownloads.get(id)
+  if (!row) return
+  if (patch.reason) {
+    patch = { ...patch, reason: patch.reason
+      .replace(/https?:\/\/[^\s"'<>]+/gi, '[链接已省略]')
+      .replace(/[\w.-]*(?:authorization|cookie|token|secret|password|signature)[\w.-]*["']?\s*[:=][^\r\n]*/gi, '[凭证已省略]')
+      .replace(/\bBearer\s+\S+/gi, '[凭证已省略]')
+      .replace(/\s+/g, ' ').slice(0, 240) }
+  }
+  if ((Object.keys(patch) as Array<keyof MaterialDownloadPatch>).every(key => row[key] === patch[key])) return
+  materialDownloads.set(id, { ...row, ...patch, updatedAt: Date.now() })
+  queueDownloadUpdate(id)
+  if (!patch.status || !finishedDownloadStatuses.has(patch.status)) return
+  const finished = [...materialDownloads.values()].filter(item => finishedDownloadStatuses.has(item.status))
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+  for (const item of finished.slice(40)) {
+    materialDownloads.delete(item.id)
+    queueDownloadUpdate(item.id)
+  }
+}
+
+export function failActiveMaterialDownload(id: string, reason: string): void {
+  const row = materialDownloads.get(id)
+  if (row && !finishedDownloadStatuses.has(row.status)) {
+    updateMaterialDownload(id, { status: 'failed', reason, filePercent: undefined })
+  }
+}
+
+export function reportMaterialDownloadFile(
+  id: string, event: { type?: unknown; status?: unknown; percent?: unknown; message?: unknown },
+  fileIndex: number, fileTotal: number
+): void {
+  if (event.type !== 'task') return
+  const message = typeof event.message === 'string' ? event.message : ''
+  const file = { fileIndex, fileTotal, filePercent: undefined }
+  switch (event.status) {
+    case 'running': {
+      const percent = typeof event.percent === 'number' && Number.isFinite(event.percent) ? event.percent : 0
+      updateMaterialDownload(id, { ...file, status: percent >= 100 ? 'verifying' : 'downloading',
+        filePercent: percent > 0 && percent < 100 ? percent : undefined, reason: '' })
+      break
+    }
+    case 'retrying':
+      updateMaterialDownload(id, { ...file, status: 'retrying', reason: message })
+      break
+    case 'success':
+      updateMaterialDownload(id, { ...file, status: 'verifying', reason: '' })
+      break
+    case 'failed':
+    case 'skipped':
+      updateMaterialDownload(id, { ...file, status: 'preparing', reason: message })
+      break
+  }
+}
 
 /**
  * 素材库辅助 IPC（AssetLibraryView 用）：
@@ -7,6 +123,11 @@ import { readFileSync } from 'fs'
  *  - assets:openFolder 打开素材所在文件夹并选中该文件（shell.showItemInFolder）
  */
 export function registerAssetsIpc(): void {
+  ipcMain.handle('assets:downloadSnapshot', (): MaterialDownloadSnapshot => ({
+    revision: downloadRevision,
+    rows: [...materialDownloads.values()]
+  }))
+
   ipcMain.handle('assets:getThumb', (_event, filePath: string) => {
     try {
       const buf = readFileSync(filePath)

@@ -30,6 +30,7 @@ const MAIN_ITEMS: NavItem[] = [
     { value: 'publish-create', label: '新建视频计划' },
     { value: 'publish-records', label: '发布记录' }
   ] },
+  { value: '素材下载进度', label: '素材下载进度', icon: '↓', sections: [] },
   { value: '千川计划', label: '千川投放', icon: '▣', sections: [
     { value: 'qc-scope', label: '本轮执行范围' },
     { value: 'qc-publish-settings', label: '发布设置' },
@@ -102,10 +103,10 @@ function selectSection(nav: string, section: string): void {
               <span class="nav-icon" aria-hidden="true">{{ item.icon }}</span>
               <span class="label">{{ item.label }}</span>
             </button>
-            <button type="button" class="nav-disclosure" :aria-label="`${expandedPage === item.value ? '收起' : '展开'}${item.label}分区`"
+            <button v-if="item.sections.length" type="button" class="nav-disclosure" :aria-label="`${expandedPage === item.value ? '收起' : '展开'}${item.label}分区`"
               :aria-expanded="expandedPage === item.value" @click="togglePage(item.value)">⌄</button>
           </div>
-          <div v-if="expandedPage === item.value" class="nav-sections">
+          <div v-if="item.sections.length && expandedPage === item.value" class="nav-sections">
             <button v-for="section in item.sections" :key="section.value" type="button" class="nav-section"
               :class="{ active: props.active === item.value && props.activeSection === section.value }"
               :aria-current="props.active === item.value && props.activeSection === section.value ? 'location' : undefined"
