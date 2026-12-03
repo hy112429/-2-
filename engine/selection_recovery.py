@@ -1595,6 +1595,52 @@ def _product_cart_state(item: Optional[Dict[str, Any]]) -> tuple[str, str]:
     return "pending", reason
 
 
+def _product_list_cart_evidence(
+    connection: sqlite3.Connection,
+) -> tuple[dict[str, set[int]], set[tuple[int, str]]]:
+    owners: dict[str, set[int]] = {}
+    unresolved: set[tuple[int, str]] = set()
+    for account_id, product_id in connection.execute(
+        "SELECT DISTINCT account_id, product_id FROM selection_quota_events WHERE event_type = 'cart'"
+    ):
+        owners.setdefault(str(product_id), set()).add(int(account_id))
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'selection_local_registry'"
+    ).fetchone():
+        for product_id, account_key, state in connection.execute(
+            "SELECT product_id, account_key, state FROM selection_local_registry "
+            "WHERE state IN ('COMMITTED', 'ATTEMPTING', 'UNCERTAIN')"
+        ):
+            match = re.fullmatch(r"local:([1-9][0-9]*)", str(account_key))
+            if not match:
+                continue
+            account_id = int(match[1])
+            product_id = str(product_id)
+            if state == "COMMITTED":
+                owners.setdefault(product_id, set()).add(account_id)
+            else:
+                unresolved.add((account_id, product_id))
+    return owners, unresolved
+
+
+def _pending_product_belongs_to_another_account(
+    key: tuple[int, str], owners: dict[str, set[int]], unresolved: set[tuple[int, str]],
+) -> bool:
+    account_id, product_id = key
+    confirmed = owners.get(product_id, set())
+    return len(confirmed) == 1 and account_id not in confirmed and key not in unresolved
+
+
+def _is_unattempted_product_list_candidate(status: str, item: Optional[Dict[str, Any]]) -> bool:
+    if item and (item.get("cartAttempted") is True or item.get("cartAdded") is True or item.get("publishQueueTaskId")):
+        return False
+    # 旧检查点把详情失败后跳过的候选也标记为 needs_review。
+    return status == "pending" or bool(
+        status == "needs_review" and item and item.get("skipped") is True
+        and (item.get("cartAttempted") is False or item.get("mutualExclusionSkipped") is True)
+    )
+
+
 def sync_product_list_rows(
     connection: sqlite3.Connection, batch_id: str, account_id: int, state: Dict[str, Any]
 ) -> None:
@@ -1604,7 +1650,7 @@ def sync_product_list_rows(
     candidates = state.get("candidates")
     indexes = state.get("selectedIndexes")
     completed = state.get("completed")
-    if not isinstance(candidates, list) or not isinstance(indexes, list):
+    if not isinstance(candidates, list) or not isinstance(indexes, list) or not indexes:
         return
     account_row = connection.execute(
         "SELECT account_name FROM selection_run_accounts WHERE batch_id = ? AND account_id = ?",
@@ -1624,6 +1670,7 @@ def sync_product_list_rows(
         str(item.get("productId") or "").strip(): item
         for item in completed if isinstance(item, dict) and str(item.get("productId") or "").strip()
     } if isinstance(completed, list) else {}
+    owners, unresolved = _product_list_cart_evidence(connection)
     timestamp = now_text()
     for raw_index in indexes:
         try:
@@ -1637,6 +1684,11 @@ def sync_product_list_rows(
             continue
         item = completed_by_id.get(product_id)
         status, reason = _product_cart_state(item)
+        if (
+            _is_unattempted_product_list_candidate(status, item)
+            and _pending_product_belongs_to_another_account((account_id, product_id), owners, unresolved)
+        ):
+            continue
         category_labels = _candidate_category_labels(candidate)
         cover_url = str(candidate.get("coverUrl") or candidate.get("cover_url") or candidate.get("imageUrl") or "")
         source_url = str(candidate.get("productUrl") or candidate.get("product_url") or candidate.get("sourceUrl") or "")
@@ -1746,8 +1798,10 @@ def list_product_rows(
                 "materialMovedCount": moved, "materialPendingCount": pending,
                 "materialOtherCount": len(jobs) - first - moved - pending}
 
+    owners, unresolved = _product_list_cart_evidence(connection)
     products = []
     existing_keys: set[tuple[int, str]] = set()
+    saved_cart_outcomes: dict[tuple[str, int], dict[str, Dict[str, Any]]] = {}
     for row in rows:
         key = (int(row["account_id"]), str(row["product_id"]))
         existing_keys.add(key)
@@ -1771,6 +1825,24 @@ def list_product_rows(
             effective = "needs_review"
             reason = platform_error or "发布结果待核查，请到发布队列查看详情。"
             updated_at = publish_updated_at or updated_at
+        if (
+            effective in {"pending", "needs_review"} and key not in publish_status
+            and _pending_product_belongs_to_another_account(key, owners, unresolved)
+        ):
+            checkpoint_key = (str(row["batch_id"]), key[0])
+            if checkpoint_key not in saved_cart_outcomes:
+                checkpoint = connection.execute(
+                    "SELECT completed_json FROM selection_run_accounts WHERE batch_id = ? AND account_id = ?",
+                    checkpoint_key,
+                ).fetchone()
+                completed = decode_json(checkpoint["completed_json"], []) if checkpoint else []
+                saved_cart_outcomes[checkpoint_key] = {
+                    str(item.get("productId") or ""): item
+                    for item in completed if isinstance(item, dict)
+                } if isinstance(completed, list) else {}
+            item = saved_cart_outcomes[checkpoint_key].get(key[1])
+            if _is_unattempted_product_list_candidate(effective, item):
+                continue
         if status and effective != status:
             continue
         try:

@@ -48,6 +48,35 @@ def valid_id(value: object) -> str:
     return text if re.fullmatch(r"\d{8,20}", text) else ""
 
 
+def _candidate_pool_commodity_id(connection: sqlite3.Connection, account_id: int, product_id: str) -> str:
+    """同账号候选池只提供已知商品的定位线索。多个推广 ID 时继续走现有搜索。"""
+    matches: set[str] = set()
+    snapshots = connection.execute(
+        "SELECT payload_json FROM selection_run_batches WHERE payload_json LIKE ?",
+        (f"%{product_id}%",),
+    )
+    for (raw,) in snapshots:
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        pool = payload.get("candidatePool") if isinstance(payload, dict) else None
+        rows = pool.get("rows") if isinstance(pool, dict) else None
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or valid_id(row.get("productId")) != product_id:
+                continue
+            if str(row.get("collectedByAccountId")) != str(account_id):
+                continue
+            commodity_id = valid_id(row.get("commodityId"))
+            if commodity_id:
+                matches.add(commodity_id)
+                if len(matches) > 1:
+                    return ""
+    return next(iter(matches), "")
+
+
 def resolve_account(db_path: str, product_id: str) -> dict:
     """按选品记录确定账号；浏览缓存只在没有选品归属时兜底。"""
     database = Path(db_path)
@@ -126,6 +155,8 @@ def resolve_account(db_path: str, product_id: str) -> dict:
                 ).fetchone()
                 if row:
                     commodity_id = valid_id(row[0])
+            if not commodity_id and source != "百应浏览缓存" and "selection_run_batches" in tables:
+                commodity_id = _candidate_pool_commodity_id(connection, account_id, product_id)
             return {
                 "ok": True, "found": True, "accountId": account_id,
                 "commodityId": commodity_id, "accountSource": source,
@@ -135,18 +166,42 @@ def resolve_account(db_path: str, product_id: str) -> dict:
         connection.close()
 
 
+def _active_profile_browser(profile_path: str) -> tuple[str, str] | None:
+    """核对端口当前仍属于该账号的 Chrome，避免读到上次退出留下的端口。"""
+    port_file = Path(profile_path) / "DevToolsActivePort"
+    try:
+        port_text, browser_path = port_file.read_text(encoding="utf-8").splitlines()[:2]
+        port = int(port_text)
+        if not 1 <= port <= 65535 or not browser_path.startswith("/devtools/browser/"):
+            return None
+        base = f"http://127.0.0.1:{port}"
+        with urlopen(f"{base}/json/version", timeout=1.5) as response:
+            payload = json.load(response)
+        debugger = payload.get("webSocketDebuggerUrl") if isinstance(payload, dict) else None
+        if not isinstance(debugger, str):
+            return None
+        endpoint = urlparse(debugger)
+        if (
+            endpoint.scheme == "ws" and endpoint.hostname in {"127.0.0.1", "localhost"}
+            and endpoint.port == port and endpoint.path == browser_path
+            and not (endpoint.username or endpoint.password or endpoint.query or endpoint.fragment)
+        ):
+            return base, debugger
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def find_open_product(profile_path: str, product_id: str) -> dict:
     """只查现有 Chrome 标签，不启动浏览器、不访问商品接口。"""
-    port_file = Path(profile_path) / "DevToolsActivePort"
-    if not port_file.is_file():
+    active = _active_profile_browser(profile_path)
+    if active is None:
         return {"ok": True, "found": False}
+    base, _ = active
     try:
-        port = int(port_file.read_text(encoding="utf-8").splitlines()[0])
-        if not 1 <= port <= 65535:
-            return {"ok": True, "found": False}
-        with urlopen(f"http://127.0.0.1:{port}/json/list", timeout=3) as response:
+        with urlopen(f"{base}/json/list", timeout=3) as response:
             targets = json.load(response)
-    except (OSError, ValueError, IndexError):
+    except (OSError, ValueError):
         return {"ok": True, "found": False}
     for target in targets if isinstance(targets, list) else []:
         if not isinstance(target, dict) or target.get("type") != "page":
@@ -662,16 +717,15 @@ def discover(
 ) -> dict:
     if diagnostics:
         diagnostics.step("browser_connect")
-    profile = Path(profile_path)
-    port_file = profile / "DevToolsActivePort"
-    if not port_file.is_file():
-        raise RuntimeError("该账号专属 Chrome 尚未启动，请先打开账号浏览器并登录百应")
-    port = int(port_file.read_text(encoding="utf-8").splitlines()[0])
-    if not 1 <= port <= 65535:
-        raise RuntimeError("账号浏览器调试端口无效")
+    active = _active_profile_browser(profile_path)
+    if active is None:
+        raise RuntimeError("该账号专属 Chrome 未开启或连接已失效，请从账号管理打开该账号的百应浏览器后重试")
 
     with sync_playwright() as playwright:
-        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
+        try:
+            browser = playwright.chromium.connect_over_cdp(active[1], timeout=15_000)
+        except PlaywrightError as error:
+            raise RuntimeError("该账号专属 Chrome 连接失败，请从账号管理重新打开该账号的百应浏览器后重试") from error
         temporary_page = None
         try:
             if not browser.contexts:

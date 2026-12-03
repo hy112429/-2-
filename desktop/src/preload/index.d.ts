@@ -368,7 +368,7 @@ declare global {
           options?: { profileKey?: string; profilePath?: string }
         ): Promise<{ ok: boolean; url: string; external: boolean; profilePath?: string; port?: number; title?: string; error?: string }>
         inspectBaiyingSelection(options: { profileKey: string; profilePath?: string; includeCategoryTree?: boolean }): Promise<Record<string, unknown>>
-        checkAccountLogins(params: { accountId: number; profilePath?: string; closeAfterAutomation?: boolean }): Promise<Record<string, unknown>>
+        checkAccountLogins(params: { accountId: number; profilePath?: string; closeAfterAutomation?: boolean; publishOnly?: boolean }): Promise<Record<string, unknown>>
         inspectAccountPages(params: { accountId: number; profilePath?: string }): Promise<{
           ok: boolean
           inspectable: boolean

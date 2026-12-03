@@ -62,6 +62,66 @@ class SelectionRecoveryTests(unittest.TestCase):
         self.assertEqual(selection_recovery.list_product_rows(self.connection, query='222222')['total'], 1)
         self.assertEqual(selection_recovery.list_product_rows(self.connection, status='pending')['total'], 0)
 
+    def test_product_list_hides_stale_unattempted_rows_after_another_account_adds(self):
+        pending = "3749180760217747632"
+        skipped = "3749180760217747633"
+        uncertain = "3749180760217747634"
+        products = (pending, skipped, uncertain)
+        selection_recovery.update_account(self.connection, "batch-a", 11, {
+            "stage": "cart_pending",
+            "candidates": [{"productId": pid, "cardIndex": i} for i, pid in enumerate(products)],
+            "selectedIndexes": [0, 1, 2],
+            "completed": [
+                {"productId": skipped, "skipped": True, "cartAttempted": False},
+                {"productId": uncertain, "cartAttempted": True},
+            ],
+        })
+        self.assertEqual(selection_recovery.list_product_rows(self.connection, account_id=11)["total"], 3)
+        for pid in products:
+            selection_recovery.record_quota_once(self.connection, "batch-a", 12, pid, "cart", 0)
+        self.connection.execute(
+            "INSERT INTO product_list_rows "
+            "(account_id, account_name, product_id, status, batch_id, selected_at, updated_at) "
+            "VALUES (12, '归属账号', ?, 'cart_added', 'batch-a', '2026-11-08T10:00:00', '2026-11-08T10:00:00')",
+            (pending,),
+        )
+
+        self.assertEqual(selection_recovery.list_product_rows(self.connection, account_id=11, status="pending")["total"], 0)
+        rows = selection_recovery.list_product_rows(self.connection)["rows"]
+        self.assertEqual({(row["accountId"], row["productId"], row["status"]) for row in rows},
+                         {(11, uncertain, "needs_review"), (12, pending, "cart_added")})
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM product_list_rows").fetchone()[0], 4)
+        account = selection_recovery.get_account(self.connection, "batch-a", 11)
+        self.assertEqual(account["selectedIndexes"], [0, 1, 2])
+
+    def test_product_list_write_filters_only_candidates_with_single_confirmed_owner(self):
+        owned = "3749180760217747632"
+        conflicting = "3749180760217747633"
+        uncertain = "3749180760217747634"
+        unowned = "3749180760217747635"
+        products = (owned, conflicting, uncertain, unowned)
+        self.connection.execute(
+            "CREATE TABLE selection_local_registry (product_id TEXT PRIMARY KEY, account_key TEXT, state TEXT)"
+        )
+        self.connection.executemany("INSERT INTO selection_local_registry VALUES (?, ?, ?)", [
+            (owned, "local:12", "COMMITTED"),
+            (conflicting, "local:12", "COMMITTED"),
+            (uncertain, "local:11", "UNCERTAIN"),
+            (unowned, "legacy:unknown", "COMMITTED"),
+        ])
+        selection_recovery.record_quota_once(self.connection, "batch-a", 13, conflicting, "cart", 0)
+        selection_recovery.record_quota_once(self.connection, "batch-a", 12, uncertain, "cart", 0)
+        selection_recovery.update_account(self.connection, "batch-a", 11, {
+            "stage": "cart_pending",
+            "candidates": [{"productId": pid, "cardIndex": i} for i, pid in enumerate(products)],
+            "selectedIndexes": [0, 1, 2, 3],
+        })
+
+        stored = {row["product_id"] for row in self.connection.execute("SELECT product_id FROM product_list_rows")}
+        self.assertEqual(stored, {conflicting, uncertain, unowned})
+        listed = selection_recovery.list_product_rows(self.connection, account_id=11, status="pending")
+        self.assertEqual({row["productId"] for row in listed["rows"]}, stored)
+
     def test_running_batch_and_candidate_checkpoint_survive_reopen(self):
         selection_recovery.update_account(self.connection, "batch-a", 11, {
             "state": "in_progress",

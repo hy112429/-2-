@@ -667,7 +667,7 @@ export function registerLoginIpc(): void {
     return commandManagedBrowser('inspect-selection', { includeCategoryTree: options.includeCategoryTree === true }, options)
   })
 
-  ipcMain.handle('browser:checkAccountLogins', async (_e, params: { accountId: number; profilePath?: string; closeAfterAutomation?: boolean }) => {
+  ipcMain.handle('browser:checkAccountLogins', async (_e, params: { accountId: number; profilePath?: string; closeAfterAutomation?: boolean; publishOnly?: boolean }) => {
     if (!params || !Number.isInteger(params.accountId) || params.accountId < 1) {
       throw new Error('登录预检账号 ID 无效')
     }
@@ -676,7 +676,8 @@ export function registerLoginIpc(): void {
       profilePath: params.profilePath
     }
     const result = await commandManagedBrowser('check-account-logins', {
-      accountId: params.accountId
+      accountId: params.accountId,
+      publishOnly: params.publishOnly === true
     }, options)
     const loginConfirmed = [result['baiying'], result['creatorCenter']].every((item) =>
       item && typeof item === 'object' && (item as Record<string, unknown>)['state'] === 'logged_in'

@@ -273,6 +273,15 @@ test('新建和恢复选品直接执行，登录校验与已保存的设置仍�
   assert.match(settingsViewSource, /async function abandonStaleBatch\b[\s\S]*?window\.confirm\(/)
 })
 
+test('统一发布的首次登录预检、重连和重新检查均保留选品车模式', () => {
+  assert.match(settingsViewSource, /const target: LoginPreflightTarget = \{[\s\S]{0,260}publishOnly: batchPhase === 'publish'/)
+  assert.match(settingsViewSource, /await collectAccountSwitchFailures\(\s*\[target\]/)
+  assert.match(settingsViewSource, /const retried = await checkLoginTargets\(\[target\], false\)/)
+  assert.match(settingsViewSource, /window\.api\.browser\.checkAccountLogins\(\{[\s\S]{0,200}publishOnly: target\.publishOnly/)
+  assert.match(settingsViewSource, /const targets = current\.accounts\.map\(\(\{[^}]*publishOnly \}\)/)
+  assert.match(settingsViewSource, /publishOnly: item\.publishOnly === true/)
+})
+
 test('排除类目切换父类目后，全选、反选、清空保留其他分支的勾选', () => {
   const firstBranch = ['child-a1', 'child-a2']
   const secondBranch = ['child-b1', 'child-b2']

@@ -59,7 +59,7 @@ const browser = {
     ipcRenderer.invoke('browser:inspectBaiyingSelection', options),
 
   /** 复用账号专属外部 Chrome profile，只读核验百应和创作者中心登录态。 */
-  checkAccountLogins: (params: { accountId: number; profilePath?: string; closeAfterAutomation?: boolean }): Promise<Record<string, unknown>> =>
+  checkAccountLogins: (params: { accountId: number; profilePath?: string; closeAfterAutomation?: boolean; publishOnly?: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('browser:checkAccountLogins', toPlainIpcPayload(params)),
 
   /** 只读读取账号专属 Chrome 中百应与创作者中心页面是否已打开；不会启动浏览器或检查登录态。 */

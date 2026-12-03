@@ -178,7 +178,7 @@ function queryCachedProduct(id: string): Promise<{ found: boolean; product?: Cac
 }
 
 async function search(): Promise<void> {
-  if (searchBusy.value) return
+  if (searchBusy.value || queueRunning.value) return
   const id = productId.value.trim()
   if (!/^\d{8,20}$/.test(id)) {
     error.value = '请输入 8–20 位数字商品 ID'
@@ -186,6 +186,7 @@ async function search(): Promise<void> {
   }
   searchBusy.value = true
   error.value = ''
+  queueSummary.value = ''
   searchStatus.value = '正在按账号顺序核验商品并查找同款带货作品…'
   foundProduct.value = null
   promotionVideos.value = []

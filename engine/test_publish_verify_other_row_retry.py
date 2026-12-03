@@ -14,103 +14,154 @@ from browser_cdp import PublishVerificationIsolated, WrongBaiyingProductRow
 
 
 class PublishVerifyOtherRowRetryTests(unittest.TestCase):
-    def _page(self):
-        page = MagicMock()
-        old_confirmation = MagicMock()
-        old_confirmation.count.return_value = 0
-        copied_confirmation = MagicMock()
-        copied_confirmation.count.return_value = 1
-        copied_confirmation.nth.return_value = MagicMock()
-        page.get_by_text.side_effect = [old_confirmation, copied_confirmation]
-        field = MagicMock()
-        field.input_value.return_value = "target-1"
-        query_button = MagicMock()
-        return page, field, query_button
+    def setUp(self):
+        self.page = MagicMock()
+        self.page.get_by_text.return_value.count.return_value = 0
+        self.page.reload.return_value = None
+        self.field = MagicMock()
+        self.progress = []
+        self.now = 0
+        self.page.wait_for_timeout.side_effect = self.advance_clock
+        self.patch_browser("_baiying_cart_page", return_value=self.page)
+        self.patch_browser("_baiying_publish_cart_search_field", return_value=self.field)
+        self.patch_browser("_check_baiying_publish_cart_page")
+        self.patch_browser("_baiying_row_snapshot", return_value="可见行=1")
+        self.patch_browser("_visible_cart_error_message", return_value="")
+        self.copy_link = self.patch_browser("_capture_baiying_promotion_url")
+        clock = patch.object(browser_cdp.time, "monotonic", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
 
-    def test_wrong_row_retry_then_correct_row_continues_to_copy(self):
-        page, field, query_button = self._page()
-        progress = []
-        with (
-            patch.object(browser_cdp, "_baiying_cart_page", return_value=page),
-            patch.object(browser_cdp, "_baiying_product_search_field", return_value=field),
-            patch.object(browser_cdp, "_baiying_row_snapshot", return_value="可见行=1"),
-            patch.object(browser_cdp, "_visible_exact_text", return_value=[query_button]),
-            patch.object(
-                browser_cdp,
-                "_locate_baiying_product_row",
-                side_effect=[
-                    WrongBaiyingProductRow("target-1", "按商品 ID 查询后只看到其他商品行（可见商品 ID：other-2）"),
-                    (MagicMock(), "按商品 ID 命中 1 行"),
-                ],
-            ) as locate,
-            patch.object(browser_cdp, "_open_baiying_product_content_menu") as open_menu,
-            patch.object(browser_cdp, "_is_visible", return_value=True),
-            patch.object(browser_cdp, "_extract_copied_product_url", return_value="https://haohuo.jinritemai.com/views/product/item2?id=target-1"),
-            patch.object(browser_cdp, "_read_windows_clipboard_text", return_value="copied"),
-        ):
-            result_page, product_url = browser_cdp._copy_baiying_product_link(
-                MagicMock(), "target-1", "目标商品", progress.append
-            )
+    def advance_clock(self, wait_ms):
+        self.now += wait_ms / 1000
 
-        self.assertIs(result_page, page)
-        self.assertIn("id=target-1", product_url)
-        self.assertEqual(locate.call_count, 2)
-        self.assertEqual(query_button.click.call_count, 2)
-        open_menu.assert_called_once()
-        self.assertTrue(any(item["stage"] == "百应商品核验重查成功" for item in progress))
+    def patch_browser(self, name, **kwargs):
+        mocked = patch.object(browser_cdp, name, **kwargs)
+        self.addCleanup(mocked.stop)
+        return mocked.start()
 
-    def test_wrong_row_retry_exhaustion_returns_isolation_not_hard_skip(self):
-        page, field, query_button = self._page()
-        page.get_by_text.side_effect = [page.get_by_text.return_value]
-        page.get_by_text.return_value.count.return_value = 0
-        wrong_row = WrongBaiyingProductRow(
-            "target-1", "按商品 ID 查询后只看到其他商品行（可见商品 ID：other-2）"
+    def verify(self):
+        return browser_cdp._copy_baiying_product_link(MagicMock(), "target-1", "目标商品", self.progress.append)
+
+    def wrong_row(self):
+        return WrongBaiyingProductRow("target-1", "只看到其他商品行（可见商品 ID：other-2）")
+
+    def test_same_query_waits_for_delayed_exact_row_without_requery(self):
+        query = self.patch_browser("_query_baiying_publish_cart", return_value=(1, ""))
+        row = MagicMock()
+        locate = self.patch_browser(
+            "_locate_baiying_product_row", side_effect=[self.wrong_row(), (row, "按商品 ID 命中 1 行")],
         )
-        progress = []
-        with (
-            patch.object(browser_cdp, "_baiying_cart_page", return_value=page),
-            patch.object(browser_cdp, "_baiying_product_search_field", return_value=field),
-            patch.object(browser_cdp, "_baiying_row_snapshot", return_value="可见行=other-2"),
-            patch.object(browser_cdp, "_visible_exact_text", return_value=[query_button]),
-            patch.object(browser_cdp, "_locate_baiying_product_row", side_effect=wrong_row) as locate,
-        ):
-            with self.assertRaises(PublishVerificationIsolated) as raised:
-                browser_cdp._copy_baiying_product_link(
-                    MagicMock(), "target-1", "目标商品", progress.append
-                )
+        self.copy_link.return_value = "verified-link"
 
-        self.assertEqual(locate.call_count, browser_cdp.BAIYING_PUBLISH_VERIFY_RECHECKS + 1)
-        self.assertEqual(query_button.click.call_count, browser_cdp.BAIYING_PUBLISH_VERIFY_RECHECKS + 1)
+        result_page, product_url = self.verify()
+
+        self.assertIs(result_page, self.page)
+        self.assertEqual(product_url, "verified-link")
+        query.assert_called_once_with(self.page, self.field, "target-1")
+        self.assertEqual(locate.call_count, 2)
+        self.assertTrue(all(call.kwargs["require_exact_product_id"] for call in locate.call_args_list))
+        self.page.reload.assert_not_called()
+        self.copy_link.assert_called_once()
+
+    def test_verified_promotion_id_is_used_for_render_and_final_click_checks(self):
+        promotion_id = "3856902426871333328"
+        self.patch_browser("_query_baiying_publish_cart", return_value=(1, promotion_id))
+        row = MagicMock()
+        locate = self.patch_browser("_locate_baiying_product_row", return_value=(row, "推广行"))
+        self.verify()
+        self.assertEqual(locate.call_args.kwargs["verified_promotion_id"], promotion_id)
+        self.assertEqual(self.copy_link.call_args.kwargs["verified_promotion_id"], promotion_id)
+
+    def test_wrong_row_then_refresh_continues_to_copy(self):
+        query = self.patch_browser("_query_baiying_publish_cart", return_value=(1, ""))
+
+        def locate(*args, **kwargs):
+            if not self.page.reload.called:
+                raise self.wrong_row()
+            return MagicMock(), "按商品 ID 命中 1 行"
+
+        self.patch_browser("_locate_baiying_product_row", side_effect=locate)
+        self.verify()
+
+        self.assertEqual(query.call_count, 2)
+        self.page.reload.assert_called_once()
+        self.copy_link.assert_called_once()
+
+    def test_wrong_row_retry_exhaustion_returns_isolation(self):
+        query = self.patch_browser("_query_baiying_publish_cart", return_value=(1, ""))
+        self.patch_browser("_locate_baiying_product_row", side_effect=self.wrong_row())
+
+        with self.assertRaises(PublishVerificationIsolated) as raised:
+            self.verify()
+
+        self.assertEqual(query.call_count, browser_cdp.BAIYING_PUBLISH_VERIFY_RECHECKS + 1)
+        self.page.reload.assert_called_once()
+        self.copy_link.assert_not_called()
         self.assertEqual(raised.exception.classification, "PUBLISH_VERIFY_OTHER_ROW_ISOLATED")
-        self.assertEqual(raised.exception.retry_count, 2)
-        self.assertIn("已隔离", raised.exception.warning)
-        self.assertIn("仍未能确认目标商品行", raised.exception.warning)
-        self.assertIn("未上传视频", raised.exception.warning)
-        self.assertTrue(any(item["stage"] == "商品核验已隔离" for item in progress))
+        self.assertIn("可见商品 ID：other-2", raised.exception.warning)
+        self.assertIn("查询响应精确匹配 1 条", raised.exception.warning)
+        self.assertTrue(any(item["stage"] == "商品核验已隔离" for item in self.progress))
+
+    def test_missing_or_duplicate_response_id_cannot_use_stale_row(self):
+        query = self.patch_browser("_query_baiying_publish_cart", side_effect=[(0, ""), (2, ""), (0, "")])
+        locate = self.patch_browser("_locate_baiying_product_row")
+
+        with self.assertRaisesRegex(PublishVerificationIsolated, "查询响应精确匹配 0 条"):
+            self.verify()
+
+        self.assertEqual(query.call_count, 3)
+        self.page.reload.assert_called_once()
+        locate.assert_not_called()
+        self.copy_link.assert_not_called()
 
     def test_login_prompt_after_wrong_row_is_not_classified_as_isolation(self):
-        page, field, query_button = self._page()
-        wrong_row = WrongBaiyingProductRow(
-            "target-1", "按商品 ID 查询后只看到其他商品行（可见商品 ID：other-2）"
-        )
-        with (
-            patch.object(browser_cdp, "_baiying_cart_page", return_value=page),
-            patch.object(browser_cdp, "_baiying_product_search_field", return_value=field),
-            patch.object(browser_cdp, "_baiying_row_snapshot", return_value="可见行=other-2"),
-            patch.object(browser_cdp, "_visible_exact_text", return_value=[query_button]),
-            patch.object(
-                browser_cdp,
-                "_locate_baiying_product_row",
-                side_effect=[wrong_row, RuntimeError("未识别到商品行")],
-            ) as locate,
-            patch.object(browser_cdp, "_visible_cart_error_message", return_value="当前账号需要重新登录"),
+        query = self.patch_browser("_query_baiying_publish_cart", return_value=(1, ""))
+        self.patch_browser("_locate_baiying_product_row", side_effect=self.wrong_row())
+        with patch.object(
+            browser_cdp, "_check_baiying_publish_cart_page",
+            side_effect=[None, RuntimeError("当前账号需要重新登录")],
         ):
-            with self.assertRaisesRegex(RuntimeError, "平台提示") as raised:
-                browser_cdp._copy_baiying_product_link(MagicMock(), "target-1", "目标商品")
+            with self.assertRaisesRegex(RuntimeError, "重新登录") as raised:
+                self.verify()
 
         self.assertNotIsInstance(raised.exception, PublishVerificationIsolated)
-        self.assertEqual(locate.call_count, 2)
-        self.assertEqual(query_button.click.call_count, 2)
+        query.assert_called_once()
+        self.page.reload.assert_not_called()
+        self.copy_link.assert_not_called()
+
+    def test_publish_query_counts_only_finished_matching_request(self):
+        event_handlers = {}
+        self.page.on.side_effect = lambda name, handler: event_handlers.update({name: handler})
+        self.field.input_value.return_value = "3856569676360450523"
+        target = self.field.input_value.return_value
+        promotion = "3856902426871333328"
+        other = "3696057712786969864"
+        response = MagicMock()
+        response.json.return_value = {
+            "code": 0,
+            "data": {"cart_view_card": [{"cards": [
+                {"product_card": {"product_id": int(target), "promotion_id": promotion}},
+                {"product_card": {"product_id": other}},
+            ]}]},
+        }
+        matches = MagicMock(url=f"https://buyin.jinritemai.com{browser_cdp.BAIYING_CART_QUERY_PATH}", method="POST")
+        matches.post_data_json = {"key_word": target}
+        matches.response.return_value = response
+        before = MagicMock(url=matches.url, method="POST")
+
+        def fill(*args, **kwargs):
+            event_handlers["requestfinished"](before)
+            event_handlers["request"](matches)
+            event_handlers["requestfinished"](matches)
+
+        self.field.fill.side_effect = fill
+        self.assertEqual(browser_cdp._query_baiying_publish_cart(self.page, self.field, target), (1, promotion))
+        before.response.assert_not_called()
+        self.assertEqual(self.page.remove_listener.call_count, 3)
+
+        response.json.return_value["data"]["cart_view_card"][0]["cards"][1]["product_card"]["promotion_id"] = promotion
+        self.assertEqual(browser_cdp._query_baiying_publish_cart(self.page, self.field, target), (1, ""))
 
     def test_isolated_queue_checkpoint_excludes_item_and_cancel_releases_product_lock(self):
         connection = sqlite3.connect(":memory:")

@@ -150,6 +150,7 @@ interface LoginPreflightTarget {
   profilePath?: string
   resolvedProfilePath?: string
   contextError?: string
+  publishOnly?: boolean
 }
 
 interface LoginPreflightAccount extends LoginPreflightTarget {
@@ -7518,7 +7519,11 @@ async function abandonStaleBatch(): Promise<void> {
 function loginPreflightFingerprint(batchId: string | null, targets: LoginPreflightTarget[]): string {
   const accountProfiles = [...targets]
     .sort((left, right) => left.accountId - right.accountId)
-    .map((item) => ({ id: item.accountId, profile: item.resolvedProfilePath ?? item.profilePath ?? '' }))
+    .map((item) => ({
+      id: item.accountId,
+      profile: item.resolvedProfilePath ?? item.profilePath ?? '',
+      publishOnly: item.publishOnly === true
+    }))
   return JSON.stringify({ batchId, accounts: accountProfiles })
 }
 
@@ -7595,7 +7600,8 @@ async function checkLoginTargets(
         const response = await window.api.browser.checkAccountLogins({
           accountId: target.accountId,
           profilePath: target.profilePath,
-          closeAfterAutomation
+          closeAfterAutomation,
+          publishOnly: target.publishOnly
         })
         if (response.ok !== true) {
           const message = typeof response.error === 'string' ? response.error : '登录状态检查失败，无法确认。'
@@ -7846,8 +7852,8 @@ async function recheckSelectionLogins(): Promise<void> {
       percent: null
     }
   }
-  const targets = current.accounts.map(({ accountId, accountName, profilePath, resolvedProfilePath, contextError }) => ({
-    accountId, accountName, profilePath, resolvedProfilePath, contextError
+  const targets = current.accounts.map(({ accountId, accountName, profilePath, resolvedProfilePath, contextError, publishOnly }) => ({
+    accountId, accountName, profilePath, resolvedProfilePath, contextError, publishOnly
   }))
   try {
     const results = await checkLoginTargets(targets)
@@ -7913,8 +7919,8 @@ async function openPreflightLogin(account: LoginPreflightAccount, platform: 'bai
 function continueAfterLoginPreflight(): void {
   const current = loginPreflight.value
   if (!current || current.checking || !loginPreflightReady(current.accounts)) return
-  const targets = current.accounts.map(({ accountId, accountName, profilePath, resolvedProfilePath, contextError }) => ({
-    accountId, accountName, profilePath, resolvedProfilePath, contextError
+  const targets = current.accounts.map(({ accountId, accountName, profilePath, resolvedProfilePath, contextError, publishOnly }) => ({
+    accountId, accountName, profilePath, resolvedProfilePath, contextError, publishOnly
   }))
   // 自动检测通过或用户逐个平台确认后，只跳过本次重启选品流程中的自动检查。
   verifiedLoginPreflight = {
@@ -8814,7 +8820,7 @@ async function runSelectionBatch(): Promise<void> {
             accountName: account.name,
             profilePath: context.profilePath,
             resolvedProfilePath: context.resolvedProfilePath,
-            contextError: undefined
+            publishOnly: batchPhase === 'publish'
           }
           const recordLoginAttempt = (phase: string): NonNullable<Parameters<typeof checkLoginTargets>[2]> =>
             async (result, attempt, elapsedMs) => {

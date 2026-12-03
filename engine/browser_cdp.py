@@ -337,7 +337,7 @@ class WrongBaiyingProductRow(CandidateCartSkip):
 
 
 class PublishVerificationIsolated(RuntimeError):
-    """发布核验对错行有限重查耗尽；只隔离当前任务，不上传视频。"""
+    """发布商品核验重查耗尽；只隔离当前任务，不上传视频。"""
 
     classification = "PUBLISH_VERIFY_OTHER_ROW_ISOLATED"
 
@@ -347,7 +347,6 @@ class PublishVerificationIsolated(RuntimeError):
         self.reason = " ".join(str(reason or "商品核验未通过").split())
         self.warning = (
             f"商品 ID {self.product_id or '未知'} 已追加重查 {self.retry_count} 次，仍未能确认目标商品行；"
-            "此前已观察到其他商品 ID 行，"
             f"本发布任务已隔离；未上传视频、未关联商品、未发布。原因：{self.reason}"
         )
         super().__init__(self.warning)
@@ -399,6 +398,16 @@ def _baiying_cart_row_ids(row: Dict[str, Any]) -> set[str]:
         return {row_key}
     hints = row.get("domIdentityHints") if "domIdentityHints" in row else row.get("identityHints")
     return _row_identity_product_ids(hints)
+
+
+def _baiying_cart_verified_row_matches(
+    row: Dict[str, Any], product_id: str, promotion_id: str = "",
+) -> bool:
+    if promotion_id and row.get("rowKey") == promotion_id:
+        # 选品车行键是推广 ID。只有本次响应提供了对应关系，且 DOM 没有矛盾证据，才接受该行。
+        dom_ids = _row_identity_product_ids(row.get("domIdentityHints") or [])
+        return not dom_ids or dom_ids == {product_id}
+    return bool(row.get("matchesProductId")) and _baiying_cart_row_ids(row) == {product_id}
 
 
 def _baiying_row_skip_reason(product_id: str, rows: Sequence[Dict[str, Any]]) -> str:
@@ -1682,7 +1691,7 @@ def _baiying_product_search_field(page: Page, product_id: str) -> Any:
             context = str(metadata.get("context") or "")
             visible_fields.append(f"{metadata.get('tag')}:{attrs[:48]}")
             score = 0
-            if value == product_id:
+            if product_id and value == product_id:
                 score += 10
             if "商品名称" in attrs and "id" in attrs:
                 score += 15
@@ -1735,7 +1744,7 @@ def _baiying_content_menu_is_open(page: Page, label: str) -> bool:
 
 def _open_baiying_product_content_menu(
     page: Page, row: Any, row_diagnostics: str, *, product_id: str = "", product_title: str = "",
-    before_click: Optional[Callable[[], None]] = None,
+    before_click: Optional[Callable[[], None]] = None, verified_promotion_id: str = "",
 ) -> str:
     """最多点击一次二级菜单。点击报错时把诊断交给调用方，由调用方回读结果。"""
     actions = _visible_exact_text(row, "去带货")
@@ -1747,6 +1756,7 @@ def _open_baiying_product_content_menu(
             try:
                 row, row_diagnostics = _locate_baiying_product_row(
                     page, product_id, product_title, require_exact_product_id=True,
+                    verified_promotion_id=verified_promotion_id,
                 )
             except CandidateCartSkip:
                 raise
@@ -1785,6 +1795,7 @@ def _open_baiying_product_content_menu(
         if attempt == 2:
             row, row_diagnostics = _locate_baiying_product_row(
                 page, product_id, product_title, require_exact_product_id=True,
+                verified_promotion_id=verified_promotion_id,
             )
             actions = _visible_exact_text(row, "去带货")
             if len(actions) != 1:
@@ -1843,6 +1854,12 @@ def _open_baiying_product_content_menu(
                 last_probe_error = "可点击检查时菜单项已移除"
                 continue
 
+            if product_id:
+                metadata = row.evaluate(BAIYING_ROW_METADATA_SCRIPT, {
+                    "productId": product_id, "productTitle": product_title,
+                }, timeout=1_000)
+                if not _baiying_cart_verified_row_matches(metadata, product_id, verified_promotion_id):
+                    raise RuntimeError("点击带货菜单前，所在行已无法确认目标商品 ID；未继续投稿")
             if before_click is not None:
                 before_click()
             try:
@@ -1898,6 +1915,7 @@ def _locate_baiying_product_row(
     product_title: str,
     *,
     require_exact_product_id: bool = False,
+    verified_promotion_id: str = "",
 ) -> tuple[Any, str]:
     """百应已按商品 ID 查询；回读场景可强制要求行内暴露同一商品 ID。"""
     diagnostics: list[str] = []
@@ -1921,6 +1939,10 @@ def _locate_baiying_product_row(
                 if len(row_read_errors) < 3:
                     row_read_errors.append(f"第{index + 1}行:{type(error).__name__}")
                 continue
+            if verified_promotion_id:
+                metadata["matchesProductId"] = _baiying_cart_verified_row_matches(
+                    metadata, product_id, verified_promotion_id,
+                )
             candidate_row = {"index": index, "locator": row, **metadata}
             if metadata.get("matchesProductId") or metadata.get("matchesProductTitle"):
                 visible_rows.append(candidate_row)
@@ -2005,7 +2027,9 @@ def _locate_baiying_product_row(
                 ) from error
 
         selected_ids = _baiying_cart_row_ids(selected)
-        if selected_ids and product_id not in selected_ids:
+        if selected_ids and product_id not in selected_ids and not (
+            verified_promotion_id and selected.get("matchesProductId")
+        ):
             raise WrongBaiyingProductRow(
                 product_id,
                 "可见商品行标识与目标商品 ID 不符（可见商品 ID：" + "、".join(sorted(selected_ids)[:5]) + "）",
@@ -2020,6 +2044,8 @@ def _locate_baiying_product_row(
             raise CandidateCartSkip(product_id, f"目标商品行明确显示{unavailable_reason}")
         identity = "商品 ID" if selected.get("matchesProductId") else "商品标题（唯一回退）"
         row_key = str(selected.get("rowKey") or "未提供")[:48]
+        if verified_promotion_id and row_key == verified_promotion_id:
+            identity = "本次响应关联的推广 ID"
         return selected["locator"], f"按{identity}命中 1 行；候选行数 {len(visible_rows)}；rowKey={row_key}"
 
     if wrong_row is not None:
@@ -2069,11 +2095,15 @@ def _baiying_cart_response_match_count(response: Any, product_id: str) -> int:
         code_text = str(code) if isinstance(code, (int, str)) else ""
         code_label = code_text if re.fullmatch(r"-?\d{1,12}", code_text) else "未知"
         raise RuntimeError(f"选品车查询未成功（百应业务码 {code_label}）")
+    return sum(str(product["product_id"]) == product_id for product in _baiying_cart_payload_products(payload))
+
+
+def _baiying_cart_payload_products(payload: Dict[str, Any]) -> list[Dict[str, Any]]:
     data = payload.get("data")
     groups = data.get("cart_view_card") if isinstance(data, dict) else None
     if not isinstance(groups, list):
         raise RuntimeError("选品车查询响应缺少商品列表")
-    matches = 0
+    products = []
     for group in groups:
         cards = group.get("cards") if isinstance(group, dict) else None
         if not isinstance(cards, list):
@@ -2083,9 +2113,8 @@ def _baiying_cart_response_match_count(response: Any, product_id: str) -> int:
             item_id = product.get("product_id") if isinstance(product, dict) else None
             if type(item_id) not in (str, int) or not re.fullmatch(r"\d{8,20}", str(item_id)):
                 raise RuntimeError("选品车查询响应中的商品记录缺少可核对的商品 ID")
-            if str(item_id) == product_id:
-                matches += 1
-    return matches
+            products.append(product)
+    return products
 
 
 def _confirm_baiying_cart_product(
@@ -2255,8 +2284,8 @@ def _baiying_publish_cart_query_control(search_field: Any) -> Any:
     return None
 
 
-def _query_baiying_publish_cart(page: Page, search_field: Any, product_id: str) -> Optional[str]:
-    """成功时返回 None。仅在未观察到选品车查询请求时返回可刷新原因。"""
+def _query_baiying_publish_cart(page: Page, search_field: Any, product_id: str) -> tuple[int, str] | str:
+    """返回本次响应的精确商品命中数和可唯一对应的推广 ID。无请求时返回可刷新原因。"""
     _check_baiying_publish_cart_page(page)
     issued: set[Any] = set()
     matching: set[Any] = set()
@@ -2335,7 +2364,14 @@ def _query_baiying_publish_cart(page: Page, search_field: Any, product_id: str) 
                 raise CandidateCartSkip(product_id, f"百应按商品 ID 查询后提示：{message}")
             detail = f"：{message}" if message else ""
             raise RuntimeError(f"选品车查询未成功（百应业务码 {label}）{detail}；未继续投稿")
-        return None
+        products = _baiying_cart_payload_products(payload)
+        matches = [product for product in products if str(product["product_id"]) == product_id]
+        promotion_id = str(matches[0].get("promotion_id") or "") if len(matches) == 1 else ""
+        if not re.fullmatch(r"\d{16,20}", promotion_id) or sum(
+            str(product.get("promotion_id") or "") == promotion_id for product in products
+        ) != 1:
+            promotion_id = ""
+        return len(matches), promotion_id
     finally:
         for event, handler in handlers:
             page.remove_listener(event, handler)
@@ -2366,165 +2402,115 @@ def _copy_baiying_product_link(
             cart_page = context.new_page()
             cart_page.goto(BAIYING_SELECTION_CART_URL, wait_until="commit", timeout=45_000)
             cart_page.bring_to_front()
+
     def reload_cart_search(reason: str) -> Any:
         _report_operation_progress(
             progress, "刷新百应选品车",
             message=f"刷新一次后重查同一商品：{reason}",
             product_id=product_id, product_title=product_title,
         )
-        navigation = cart_page.reload(wait_until="domcontentloaded", timeout=15_000)
-        if navigation is not None and not navigation.ok:
-            raise RuntimeError(f"选品车刷新返回 HTTP {navigation.status}；未再次查询")
-        return _baiying_publish_cart_search_field(cart_page, product_id, wait_seconds=20)
+        try:
+            navigation = cart_page.reload(wait_until="domcontentloaded", timeout=15_000)
+            if navigation is not None and not navigation.ok:
+                raise RuntimeError(f"选品车刷新返回 HTTP {navigation.status}；未再次查询")
+            return _baiying_publish_cart_search_field(cart_page, product_id, wait_seconds=20)
+        except (RuntimeError, PlaywrightError) as error:
+            raise PublishSubmissionError(
+                f"选品车刷新后未能取得搜索框：{_safe_diagnostic_text(error, 260)}；首次：{reason}", False,
+            ) from error
 
     reload_reason: Optional[str] = None
     try:
         search_field = _baiying_publish_cart_search_field(cart_page, product_id)
     except BaiyingPublishCartSearchTimeout as error:
         reload_reason = _safe_diagnostic_text(error, 260)
-        try:
-            search_field = reload_cart_search(reload_reason)
-        except (RuntimeError, PlaywrightError) as refresh_error:
-            raise PublishSubmissionError(
-                f"选品车刷新后未能取得搜索框：{_safe_diagnostic_text(refresh_error, 260)}；首次：{reload_reason}",
-                False,
-            ) from refresh_error
+        search_field = reload_cart_search(reload_reason)
     before_query_snapshot = _baiying_row_snapshot(cart_page, max_rows=0)
-    selected_row = None
-    row_diagnostics = ""
-    last_row_error: Optional[Exception] = None
-    wrong_row_error: Optional[WrongBaiyingProductRow] = None
     attempts = BAIYING_PUBLISH_VERIFY_RECHECKS + 1
     for query_attempt in range(1, attempts + 1):
-        query_issue = _query_baiying_publish_cart(cart_page, search_field, product_id)
-        if query_issue and reload_reason is None:
-            reload_reason = query_issue
-            try:
-                search_field = reload_cart_search(reload_reason)
-                query_issue = _query_baiying_publish_cart(cart_page, search_field, product_id)
-            except CandidateCartSkip:
-                raise
-            except (RuntimeError, PlaywrightError) as error:
-                raise PublishSubmissionError(
-                    f"选品车刷新后重查失败：{_safe_diagnostic_text(error, 260)}；首次：{reload_reason}", False,
-                ) from error
-        if query_issue:
-            wrong_row_detail = (
-                f"；此前错行证据：{_safe_diagnostic_text(wrong_row_error.reason, 160)}" if wrong_row_error else ""
-            )
+        result = _query_baiying_publish_cart(cart_page, search_field, product_id)
+        if isinstance(result, str) and reload_reason is None:
+            reload_reason = result
+            search_field = reload_cart_search(reload_reason)
+            result = _query_baiying_publish_cart(cart_page, search_field, product_id)
+        if isinstance(result, str):
             raise PublishSubmissionError(
-                f"选品车刷新后仍未观察到查询请求：{query_issue}；首次：{reload_reason}{wrong_row_detail}；未继续投稿",
-                False,
+                f"选品车刷新后仍未观察到查询请求：{result}；首次：{reload_reason}；未继续投稿", False,
             )
 
-        if query_attempt > 1:
-            _report_operation_progress(
-                progress,
-                "百应商品核验重查中",
-                index=query_attempt - 1,
-                total=BAIYING_PUBLISH_VERIFY_RECHECKS,
-                message=(
-                    f"商品 ID {product_id} 上次只看到其他商品行；正在第 {query_attempt - 1}/"
-                    f"{BAIYING_PUBLISH_VERIFY_RECHECKS} 次重查"
-                ),
-                product_id=product_id,
-                product_title=product_title,
-            )
-            cart_page.wait_for_timeout(450)
-
-        selected_row = None
-        last_row_error = None
-        row_deadline = time.monotonic() + (15 if query_attempt == 1 else 6)
-        while time.monotonic() < row_deadline:
-            try:
-                selected_row, row_diagnostics = _locate_baiying_product_row(cart_page, product_id, product_title)
-                break
-            except WrongBaiyingProductRow as error:
-                wrong_row_error = error
-                last_row_error = error
-                break
-            except CandidateCartSkip:
-                # 无库存等明确业务状态不属于暂时错行，不要重试或掩盖。
-                raise
-            except RuntimeError as error:
-                visible_error = _visible_cart_error_message(cart_page)
-                unavailable_reason = _candidate_unavailable_reason(visible_error)
-                if unavailable_reason and _is_product_specific_cart_rejection(visible_error):
-                    raise CandidateCartSkip(
-                        product_id,
-                        f"百应按商品 ID 查询后明确提示{unavailable_reason}：{_safe_diagnostic_text(visible_error)}",
-                    ) from error
-                if visible_error:
-                    raise RuntimeError(
-                        f"百应商品核验期间出现平台提示，保留原错误语义：{_safe_diagnostic_text(visible_error)}"
-                    ) from error
-                if _selection_error_requires_pause(error):
-                    raise RuntimeError(
-                        f"百应错行重查期间浏览器或账号状态异常，未按商品错行隔离：{error}"
-                    ) from error
-                last_row_error = error
+        match_count, promotion_id = result
+        reason = f"查询响应精确匹配 {match_count} 条"
+        if match_count == 1:
+            deadline = time.monotonic() + (15 if query_attempt == 1 else 6)
+            row_error = "等待商品行超时"
+            while time.monotonic() < deadline:
+                _check_baiying_publish_cart_page(cart_page)
+                try:
+                    row, details = _locate_baiying_product_row(
+                        cart_page, product_id, product_title, require_exact_product_id=True,
+                        verified_promotion_id=promotion_id,
+                    )
+                except WrongBaiyingProductRow as error:
+                    # 网络响应可能先于表格更新。等同一次查询的目标行，避免立即发下一次请求。
+                    deadline = min(deadline, time.monotonic() + 2)
+                    row_error = error.reason
+                except CandidateCartSkip:
+                    raise
+                except RuntimeError as error:
+                    visible_error = _visible_cart_error_message(cart_page)
+                    if (
+                        visible_error and _candidate_unavailable_reason(visible_error)
+                        and _is_product_specific_cart_rejection(visible_error)
+                    ):
+                        raise CandidateCartSkip(
+                            product_id, f"百应按商品 ID 查询后明确提示：{_safe_diagnostic_text(visible_error)}",
+                        ) from error
+                    if visible_error or _selection_error_requires_pause(error):
+                        detail = _safe_diagnostic_text(visible_error or error, 250)
+                        raise RuntimeError(f"百应商品核验期间出现平台提示或浏览器异常：{detail}") from error
+                    row_error = _safe_diagnostic_text(error, 250)
+                else:
+                    _report_operation_progress(
+                        progress, "百应商品核验成功",
+                        message=f"第 {query_attempt} 次查询，{reason}，{details}",
+                        product_id=product_id, product_title=product_title,
+                    )
+                    return cart_page, _capture_baiying_promotion_url(
+                        cart_page, row, details, product_id, product_title, progress,
+                        verified_promotion_id=promotion_id,
+                    )
                 cart_page.wait_for_timeout(250)
-        if selected_row is not None:
-            if query_attempt > 1:
-                _report_operation_progress(
-                    progress,
-                    "百应商品核验重查成功",
-                    index=query_attempt - 1,
-                    total=BAIYING_PUBLISH_VERIFY_RECHECKS,
-                    message=f"第 {query_attempt} 次查询已唯一匹配商品 ID {product_id}，继续复制链接",
-                    product_id=product_id,
-                    product_title=product_title,
-                )
-            break
-        if wrong_row_error is not None and query_attempt < attempts:
-            _report_operation_progress(
-                progress,
-                "百应商品核验重查中",
-                index=query_attempt,
-                total=BAIYING_PUBLISH_VERIFY_RECHECKS,
-                message=(
-                    f"商品 ID {product_id} 查询结果仅包含其他商品；已确认错行证据，"
-                    f"准备追加重查 {query_attempt}/{BAIYING_PUBLISH_VERIFY_RECHECKS}：{wrong_row_error.reason}"
-                ),
-                product_id=product_id,
-                product_title=product_title,
-            )
-            continue
-    if selected_row is None:
-        after_query_snapshot = _baiying_row_snapshot(cart_page, max_rows=0)
-        if wrong_row_error is not None:
-            isolated = PublishVerificationIsolated(
-                product_id,
-                BAIYING_PUBLISH_VERIFY_RECHECKS,
-                f"最后可见行与目标商品不匹配；重查前={before_query_snapshot}；重查后={after_query_snapshot}；"
-                f"最后错行证据：{wrong_row_error.reason}",
-            )
-            _report_operation_progress(
-                progress,
-                "商品核验已隔离",
-                index=BAIYING_PUBLISH_VERIFY_RECHECKS,
-                total=BAIYING_PUBLISH_VERIFY_RECHECKS,
-                message=f"{isolated.classification}；{isolated.warning}",
-                product_id=product_id,
-                product_title=product_title,
-            )
-            raise isolated from wrong_row_error
-        if isinstance(last_row_error, CandidateCartSkip):
-            raise last_row_error
-        message = (
-            f"按商品 ID 查询后未能唯一识别目标商品行；商品 ID={product_id}；"
-            f"商品标题={product_title[:64]}；查询前={before_query_snapshot}；查询后={after_query_snapshot}；"
-            f"{last_row_error or '等待商品行超时'}；未点击“去带货”"
-        )
-        # 发布队列的 platform_error 上限为 1000 字，为阶段前缀留空间，避免诊断尾部被落库截断。
-        raise RuntimeError(message[:880] + ("…（诊断已截短）" if len(message) > 880 else "")) from last_row_error
+            reason += f"；页面未确认目标行：{row_error}"
 
-    return cart_page, _capture_baiying_promotion_url(cart_page, selected_row, row_diagnostics, product_id, product_title, progress)
+        if query_attempt < attempts:
+            _report_operation_progress(
+                progress, "百应商品核验重查中",
+                index=query_attempt, total=BAIYING_PUBLISH_VERIFY_RECHECKS,
+                message=f"第 {query_attempt} 次查询，{reason}；准备重查同一商品",
+                product_id=product_id, product_title=product_title,
+            )
+            if reload_reason is None:
+                reload_reason = reason
+                search_field = reload_cart_search(reload_reason)
+
+    after_query_snapshot = _baiying_row_snapshot(cart_page, max_rows=0)
+    isolated = PublishVerificationIsolated(
+        product_id, BAIYING_PUBLISH_VERIFY_RECHECKS,
+        f"{reason}；重查前={before_query_snapshot}；重查后={after_query_snapshot}",
+    )
+    _report_operation_progress(
+        progress, "商品核验已隔离",
+        index=BAIYING_PUBLISH_VERIFY_RECHECKS, total=BAIYING_PUBLISH_VERIFY_RECHECKS,
+        message=f"{isolated.classification}；{isolated.warning}",
+        product_id=product_id, product_title=product_title,
+    )
+    raise isolated
 
 
 def _capture_baiying_promotion_url(
     cart_page: Page, selected_row: Any, row_diagnostics: str, product_id: str, product_title: str,
     progress: Optional[Callable[[Dict[str, Any]], None]],
+    *, verified_promotion_id: str = "",
 ) -> str:
     """短时观察本次页面复制，保留浏览器原有的剪贴板操作。"""
     capture = None
@@ -2592,7 +2578,7 @@ def _capture_baiying_promotion_url(
     try:
         copy_click_error = _open_baiying_product_content_menu(
             cart_page, selected_row, row_diagnostics, product_id=product_id, product_title=product_title,
-            before_click=arm_copy_capture,
+            before_click=arm_copy_capture, verified_promotion_id=verified_promotion_id,
         )
         confirm_deadline = time.monotonic() + 10
         try:
@@ -5993,7 +5979,9 @@ def run_watch(profile_path: Path) -> int:
                             account_id = command.get("accountId")
                             if not isinstance(account_id, int) or isinstance(account_id, bool) or account_id < 1:
                                 raise ValueError("登录预检账号 ID 无效")
-                            result = check_account_login_states(context, browser, account_id)
+                            result = check_account_login_states(
+                                context, browser, account_id, publish_only=command.get("publishOnly") is True,
+                            )
                             emit({"type": "result", "id": command_id, **result})
                         except Exception as error:
                             emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
@@ -6581,6 +6569,26 @@ def _check_baiying_login(page: Page) -> Dict[str, str]:
     return {"state": "unknown", "message": "百应账号页面已打开，但选品广场筛选控件未就绪；未确认可选品。"}
 
 
+def _check_baiying_publish_login(page: Page) -> Dict[str, str]:
+    """统一发布只需确认当前账号的选品车入口和查询控件。"""
+    try:
+        response = _goto_login_check_page(page, BAIYING_SELECTION_CART_URL, wait_until="commit")
+        state = _login_page_state(page, "baiying")
+        if state["state"] in {"login_required", "verification_required"}:
+            return state
+        if response is not None and not response.ok:
+            return {"state": "unknown", "message": f"百应选品车返回 HTTP {response.status}，无法确认发布条件。"}
+        field = _baiying_publish_cart_search_field(page, "", wait_seconds=12)
+        if _baiying_publish_cart_query_control(field) is not None:
+            return {"state": "logged_in", "message": "百应账号已登录，选品车查询控件可用。"}
+        return {"state": "unknown", "message": "百应选品车已打开，但未确认唯一查询控件。"}
+    except (RuntimeError, PlaywrightError) as error:
+        state = _login_page_state(page, "baiying")
+        if state["state"] in {"login_required", "verification_required"}:
+            return state
+        return {"state": "unknown", "message": f"百应选品车未就绪：{_safe_diagnostic_text(error, 180)}"}
+
+
 def _check_creator_login(page: Page) -> Dict[str, str]:
     try:
         # 创作者中心是重型 SPA；用 commit 尽快拿到 HTTP 状态，再用页面标志确认工作台。
@@ -6627,12 +6635,14 @@ def check_account_login_states(
     context: BrowserContext,
     browser: Browser,
     account_id: int,
+    *,
+    publish_only: bool = False,
 ) -> Dict[str, Any]:
     """复用单个账号专属后台页，依次核验百应和创作者中心。"""
     login_page: Optional[Page] = None
     try:
         login_page = _login_preflight_page(context, browser, account_id)
-        baiying = _check_baiying_login(login_page)
+        baiying = _check_baiying_publish_login(login_page) if publish_only else _check_baiying_login(login_page)
     except Exception as error:
         message = (
             "百应页面正在跳转，暂时无法读取登录状态；请等页面加载稳定后重新检查。"

@@ -385,6 +385,44 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 self.assertIn(message, result["message"])
                 navigate.assert_not_called()
 
+    def test_publish_preflight_checks_cart_instead_of_selection_square(self):
+        page = MagicMock()
+        cart = {"state": "logged_in", "message": "选品车就绪"}
+        selection = {"state": "logged_in", "message": "选品广场就绪"}
+        creator = {"state": "logged_in", "message": "创作者中心就绪"}
+        with patch.object(browser_cdp, "_login_preflight_page", return_value=page), \
+                patch.object(browser_cdp, "_check_baiying_publish_login", return_value=cart) as check_cart, \
+                patch.object(browser_cdp, "_check_baiying_login", return_value=selection) as check_selection, \
+                patch.object(browser_cdp, "_check_creator_login", return_value=creator) as check_creator:
+            result = browser_cdp.check_account_login_states(MagicMock(), MagicMock(), 1, publish_only=True)
+            self.assertEqual(result["baiying"], cart)
+            check_cart.assert_called_once_with(page)
+            check_selection.assert_not_called()
+            self.assertEqual(result["creatorCenter"], creator)
+            check_creator.assert_called_once_with(page)
+
+            result = browser_cdp.check_account_login_states(MagicMock(), MagicMock(), 1)
+            self.assertEqual(result["baiying"], selection)
+            check_selection.assert_called_once_with(page)
+            self.assertEqual(check_cart.call_count, 1)
+
+    def test_publish_cart_preflight_requires_query_control_and_preserves_verification(self):
+        page = MagicMock()
+        state = {"state": "logged_in", "message": "百应工作台"}
+        challenge = {"state": "verification_required", "message": "该账号需要安全验证"}
+        with patch.object(browser_cdp, "_goto_login_check_page", return_value=None) as goto, \
+                patch.object(browser_cdp, "_login_page_state", return_value=state) as page_state, \
+                patch.object(browser_cdp, "_baiying_publish_cart_search_field") as get_field, \
+                patch.object(browser_cdp, "_baiying_publish_cart_query_control", return_value=None) as control:
+            self.assertEqual(browser_cdp._check_baiying_publish_login(page)["state"], "unknown")
+            goto.assert_called_once_with(page, browser_cdp.BAIYING_SELECTION_CART_URL, wait_until="commit")
+            control.return_value = MagicMock()
+            self.assertEqual(browser_cdp._check_baiying_publish_login(page)["state"], "logged_in")
+            page_state.return_value = challenge
+            get_field.reset_mock()
+            self.assertEqual(browser_cdp._check_baiying_publish_login(page), challenge)
+            get_field.assert_not_called()
+
     def test_baiying_login_interface_wait_uses_shell_and_filter_markers(self):
         page = MagicMock()
 
@@ -3815,6 +3853,58 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
         action.hover.assert_called_once_with(timeout=5_000)
         submenu.click.assert_called_once_with(timeout=5_000)
+
+    def test_baiying_cart_row_uses_only_promotion_id_verified_by_current_response(self):
+        target = "3856569676360450523"
+        promotion = "3856902426871333328"
+        row = MagicMock()
+        row.evaluate.return_value = {
+            "matchesProductId": False,
+            "matchesProductTitle": True,
+            "rowKey": promotion,
+            "domIdentityHints": [],
+        }
+        rows = MagicMock()
+        rows.count.return_value = 1
+        rows.nth.return_value = row
+        page = MagicMock()
+        page.locator.return_value = rows
+        with patch.object(browser_cdp, "_is_visible", return_value=True):
+            with self.assertRaises(browser_cdp.WrongBaiyingProductRow):
+                _locate_baiying_product_row(page, target, "目标", require_exact_product_id=True)
+
+            selected, reason = _locate_baiying_product_row(
+                page, target, "目标", require_exact_product_id=True, verified_promotion_id=promotion,
+            )
+            self.assertIs(selected, row)
+            self.assertIn("推广 ID", reason)
+
+            row.evaluate.return_value["domIdentityHints"] = ["data-product-id=3696057712786969864"]
+            with self.assertRaises(browser_cdp.WrongBaiyingProductRow):
+                _locate_baiying_product_row(
+                    page, target, "目标", require_exact_product_id=True, verified_promotion_id=promotion,
+                )
+
+    def test_baiying_cart_click_stops_if_target_row_changes_before_copy(self):
+        action = MagicMock()
+        submenu = MagicMock()
+        page = MagicMock()
+        row = MagicMock()
+        row.evaluate.return_value = {
+            "matchesProductId": False,
+            "rowKey": "3856902426871333328",
+        }
+        with patch.object(browser_cdp, "_visible_exact_text", side_effect=lambda scope, label: (
+            [action] if scope is row and label == "去带货" else [submenu]
+        )), patch.object(browser_cdp, "_baiying_content_menu_is_open", return_value=False):
+            with self.assertRaisesRegex(RuntimeError, "所在行已无法确认目标商品 ID"):
+                _open_baiying_product_content_menu(
+                    page, row, "按商品 ID 命中 1 行", product_id="3856569676360450523",
+                    verified_promotion_id="3689731165880718829",
+                )
+
+        action.hover.assert_called_once_with(timeout=5_000)
+        submenu.click.assert_not_called()
 
     def test_baiying_cart_click_rejects_multiple_actions_inside_target_row(self):
         first_action = MagicMock()
