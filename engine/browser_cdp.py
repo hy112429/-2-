@@ -15763,6 +15763,8 @@ def _open_baiying_decision_page(
     context: BrowserContext,
     candidate: Dict[str, Any],
     page: Optional[Page] = None,
+    *,
+    retry: bool = True,
 ) -> tuple[Page, Dict[str, Any]]:
     """只在当前账号的决策页确认详情；页面读取失败可换新页补读一次。"""
     product_id = str(candidate.get("productId") or "").strip()
@@ -15781,7 +15783,7 @@ def _open_baiying_decision_page(
         raise RuntimeError("ACCOUNT_SWITCH_DISCONNECT：当前账号没有可复用的浏览器上下文；未打开商品决策页")
 
     failures: list[str] = []
-    for _ in range(2):
+    for _ in range(2 if retry else 1):
         created_page = page is None or page.is_closed()
         if created_page:
             if not browser.is_connected():
@@ -15816,9 +15818,10 @@ def _open_baiying_decision_page(
                     if browser.is_connected():
                         raise RuntimeError("商品决策页关闭失败，未重新打开详情页") from error
         page = None
-    raise CandidateCartSkip(
-        product_id, f"原页读取：{failures[0]}；新页补读：{failures[1]}；未点击加车"
-    )
+    failure = f"原页读取：{failures[0]}"
+    if len(failures) > 1:
+        failure += f"；新页补读：{failures[1]}"
+    raise CandidateCartSkip(product_id, f"{failure}；未点击加车")
 
 
 def _read_baiying_decision_detail(
@@ -19305,141 +19308,89 @@ def remap_selected_candidate_indexes(
     return [unique[value] for value in wanted if value in unique], [value for value in wanted if value not in unique]
 
 
-def _search_pool_product_on_account(page: Page, candidate: Dict[str, Any], settings: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    """在消费账号的选品广场按商品 ID 搜索，只接受平台响应与可见卡片双重确认。"""
-    product_id = str(candidate.get("productId") or "").strip()
-    if not product_id.isdigit():
-        raise RuntimeError("候选池商品 ID 无效；未执行加车")
+def _search_pool_product_on_account(page: Page, product_id: str) -> tuple[str, str]:
+    """提交一次精确 ID 搜索，返回已核验推广 ID 或转详情的原因。"""
+    _require_baiying_collector_access(page)
     field = page.locator('.searchInput__input input[role="combobox"]')
-    field.first.wait_for(state="visible", timeout=15_000)
+    try:
+        field.first.wait_for(state="visible", timeout=8_000)
+    except PlaywrightTimeoutError:
+        _require_baiying_collector_access(page)
+        return "", "百应选品广场搜索框未就绪"
     if field.count() != 1:
-        raise RuntimeError("当前账号百应搜索框不唯一；未执行加车")
-    buttons = page.get_by_text("搜 索", exact=True)
-    if buttons.count() != 1:
-        buttons = page.get_by_text("搜索", exact=True)
-    if buttons.count() != 1:
-        raise RuntimeError("当前账号百应搜索按钮不唯一；未执行加车")
-    def is_network_11001_message(message: Any) -> bool:
-        text = str(message or "")
-        return bool(re.search(r"网络(?:不稳定|错误|异常|故障|超时)|网络连接(?:失败|异常)", text)) and not bool(
-            re.search(r"限流|频控|选品(?:太多|过多)|(?:请求|访问|操作)(?:过多|太多|频繁|太频繁|过于频繁)", text)
-        )
+        return "", "百应选品广场搜索框不唯一"
 
-    terms = (product_id, f"https://haohuo.jinritemai.com/views/product/item2?id={product_id}")
-    for term in terms:
-        def query_term_once() -> list[Dict[str, Any]]:
-            observations: list[Dict[str, Any]] = []
-            last_response = [0.0]
+    responses: list[tuple[int, Dict[str, Any]]] = []
 
-            def on_response(response: Any) -> None:
-                parsed = urlparse(str(getattr(response, "url", "")))
-                if parsed.hostname != "buyin.jinritemai.com" or "material_list" not in parsed.path:
-                    return
-                try:
-                    payload = response.json()
-                    if not isinstance(payload, dict):
-                        return
-                    if str(payload.get("code")) == "11001":
-                        raw_message = payload.get("msg") or payload.get("message")
-                        message = raw_message.strip() if isinstance(raw_message, str) else ""
-                        # 无法在截断文本中排除后半段频控提示时，按原因未确认处理。
-                        safe_message = message if len(message) <= 160 else "平台提示过长，未完整记录"
-                        observations.append({
-                            "businessCode": "11001", "message": safe_message,
-                            "diagnostic": _material_list_response_diagnostics(
-                                response, {**payload, "msg": safe_message or "未提供"}
-                            ),
-                        })
-                    elif response.status != 200 or payload.get("code") not in (None, 0, "0"):
-                        observations.append({"failed": True})
-                    else:
-                        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-                        rows = data.get("summary_promotions")
-                        if isinstance(rows, list):
-                            observations.append({"rows": [row for row in rows if isinstance(row, dict) and
-                                str(row.get("product_id") or "").strip() == product_id]})
-                        else:
-                            observations.append({"formatUnknown": True})
-                    last_response[0] = time.monotonic()
-                except Exception:
-                    observations.append({"failed": True})
-                    last_response[0] = time.monotonic()
-
-            page.on("response", on_response)
-            try:
-                field.fill(term, timeout=5_000)
-                if field.input_value(timeout=2_000).strip() != term:
-                    raise RuntimeError("百应搜索框没有保留当前商品 ID；未执行加车")
-                buttons.click(timeout=8_000, no_wait_after=True)
-                started = time.monotonic()
-                while time.monotonic() - started < 15:
-                    page.wait_for_timeout(250)
-                    if observations and time.monotonic() - started >= 2 and time.monotonic() - last_response[0] >= 1:
-                        break
-            finally:
-                page.remove_listener("response", on_response)
-            return observations
-
-        observations = query_term_once()
-        response_11001 = [item for item in observations if item.get("businessCode") == "11001"]
-        network_11001 = bool(response_11001) and all(
-            is_network_11001_message(item.get("message")) for item in response_11001
-        )
-        first_11001_diagnostic = response_11001[-1]["diagnostic"] if network_11001 else ""
-        if network_11001:
-            # 仅在平台明确提示网络错误时，对同一商品 ID 做一次短等待重查；仍未确认就保留检查点。
-            page.wait_for_timeout(5_000)
-            prompt_kind, prompt_text = _visible_baiying_prompt(page)
-            if prompt_kind:
-                raise RuntimeError(f"当前账号百应状态待处理（{prompt_text or prompt_kind}）；未重查商品 ID")
-            observations = query_term_once()
-        response_11001 = [item for item in observations if item.get("businessCode") == "11001"]
-        if response_11001:
-            blocking_response = next(
-                (item for item in response_11001 if not is_network_11001_message(item.get("message"))),
-                response_11001[-1],
-            )
-            raise RuntimeError(
-                f"百应商品搜索返回 11001；{blocking_response['diagnostic']}；已停止当前账号请求"
-            )
-        if network_11001 and not any("rows" in item for item in observations):
-            raise RuntimeError(
-                f"百应商品搜索返回 11001；{first_11001_diagnostic}；"
-                "短间隔重查结果未确认；已停止当前账号请求"
-            )
-        if not observations or all(item.get("failed") for item in observations):
-            return None
-        if any(item.get("formatUnknown") for item in observations):
-            return None
-        matches = [row for item in observations for row in item.get("rows", [])]
-        promotion_ids = {str(row.get("promotion_id") or row.get("commodity_id") or "").strip() for row in matches}
-        promotion_ids.discard("")
-        if len(promotion_ids) > 1:
-            return None
-        if not matches or not promotion_ids:
-            continue
-        raw = matches[-1]
-        broad = {**settings, "thresholds": {}, "selectionMode": "general", "filters": {}}
-        parsed, _, _ = _candidate_rows({"data": {"summary_promotions": [raw]}}, broad, 1)
-        if not parsed:
-            return None
-        live = parsed[0]
-        live["cardIndex"] = candidate["cardIndex"]
-        live["productId"] = product_id
-        live["commodityId"] = next(iter(promotion_ids))
-        live["sourceKey"] = "selectionSquare"
-        live["sources"] = list(candidate.get("sources") or [])
-        live["sourceCategorySelection"] = {}
-        live_category = _promotion_row_category_ids(raw)
-        live["categoryIds"] = live_category if len(live_category) == 3 else []
-        live["leafCategoryId"] = live_category[-1] if len(live_category) == 3 else ""
-        live["categoryStatus"] = "known" if len(live_category) == 3 else "unknown"
+    def on_response(response: Any) -> None:
+        route = urlparse(response.url)
+        if (route.hostname != "buyin.jinritemai.com" or not route.path.endswith("/material_list")
+                or not _response_matches_search_keyword(response, {"searchKeyword": product_id})):
+            return
         try:
-            _locate_candidate_card(page, live)
-        except (CandidateCartSkip, RuntimeError):
-            return None
-        return live
-    return None
+            payload = response.json()
+        except (ValueError, PlaywrightError):
+            payload = {}
+        responses.append((response.status, payload if isinstance(payload, dict) else {}))
+
+    page.on("response", on_response)
+    try:
+        field.fill(product_id, timeout=5_000)
+        if field.input_value(timeout=2_000).strip() != product_id:
+            return "", "百应搜索框未保留当前商品 ID"
+        field.press("Enter", timeout=5_000)
+        deadline = time.monotonic() + 12
+        while not responses and time.monotonic() < deadline:
+            page.wait_for_timeout(200)
+        if responses:
+            page.wait_for_timeout(650)
+    except PlaywrightTimeoutError:
+        _require_baiying_collector_access(page)
+        return "", "百应商品 ID 搜索操作超时"
+    finally:
+        page.remove_listener("response", on_response)
+
+    _require_baiying_collector_access(page)
+    promotion_ids: set[str] = set()
+    reasons: list[str] = []
+    for status, payload in responses:
+        code = str(payload.get("code", ""))
+        message = str(payload.get("msg") or payload.get("message") or payload.get("status_msg") or "")
+        if status == 401 or _baiying_account_stop_code(message) == "ACCOUNT_SWITCH_LOGIN":
+            raise RuntimeError("ACCOUNT_SWITCH_LOGIN：百应商品搜索要求登录")
+        if _baiying_account_stop_code(message) == "ACCOUNT_SWITCH_CAPTCHA" or "风控" in message:
+            raise RuntimeError("ACCOUNT_SWITCH_CAPTCHA：百应商品搜索要求人工验证")
+        if status == 403 or re.search(r"权限不足|无权访问|没有权限|无访问权限", message):
+            raise BaiyingCollectorPageBlocked("百应商品搜索拒绝访问，请核对账号登录和选品权限")
+        if status == 429 or re.search(r"限流|频控|选品(?:太多|过多)|频率过高|(?:请求|访问|操作)(?:过多|太多|频繁|太频繁|过于频繁)|too many requests|rate limit", message, re.I):
+            raise RuntimeError("BAIYING_RATE_LIMIT：百应商品搜索明确提示频控")
+        if code == "11001":
+            if not re.search(r"网络(?:不稳定|错误|异常|故障|超时)|网络连接(?:失败|异常)", message):
+                raise RuntimeError("BAIYING_11001_UNCONFIRMED：百应商品搜索返回 11001，原因未确认")
+            reasons.append(f"百应商品搜索返回 11001（HTTP {status}），平台提示网络错误")
+            continue
+        if status != 200 or code != "0":
+            reasons.append(f"百应商品搜索返回异常（HTTP {status}）")
+            continue
+        data = payload.get("data")
+        rows = data.get("summary_promotions") if isinstance(data, dict) else None
+        if isinstance(rows, list):
+            for row in rows:
+                if not isinstance(row, dict) or str(row.get("product_id") or "").strip() != product_id:
+                    continue
+                promotion_id = str(row.get("promotion_id") or row.get("commodity_id") or "").strip()
+                if re.fullmatch(r"\d{8,20}", promotion_id):
+                    promotion_ids.add(promotion_id)
+
+    if reasons:
+        return "", reasons[0]
+    if len(promotion_ids) == 1:
+        return promotion_ids.pop(), ""
+    if not responses:
+        return "", "百应未返回当前商品 ID 的搜索响应"
+    if promotion_ids:
+        raise CandidateCartSkip(product_id, "百应搜索返回多个不同推广 ID，无法唯一核验")
+    return "", "百应搜索结果未返回当前商品的可核验推广 ID"
 
 
 def _execute_pool_consumer_candidates(
@@ -19476,6 +19427,7 @@ def _execute_pool_consumer_candidates(
             return "BAIYING_NETWORK_ERROR"
         return ""
     page: Optional[Page] = None
+    search_page: Optional[Page] = None
     try:
         for position, snapshot_row in enumerate(selected, start=1):
             candidate = dict(snapshot_row)
@@ -19486,22 +19438,50 @@ def _execute_pool_consumer_candidates(
                 break
             product_id = str(candidate.get("productId") or "")
             cart_execution_started = False
-            if checkpoint is not None:
-                checkpoint({"phase": "started", "productId": product_id})
-            _report_operation_progress(
-                progress,
-                "候选池直接打开商品决策页",
-                index=position,
-                total=len(selected),
-                message=f"当前账号直接核验商品决策页 {position}/{len(selected)}",
-                product_id=product_id,
-            )
+            search_failure = ""
             pool_timings: Dict[str, int] = {}
             first_result = len(completed)
-            detail_started = time.monotonic()
             try:
+                if not re.fullmatch(r"\d{8,20}", product_id):
+                    raise CandidateCartSkip(product_id, "候选商品缺少有效商品 ID")
+                if candidate.get("cartAdded") is not True and candidate.get("cartAttempted") is not True:
+                    search_started = time.monotonic()
+                    _report_operation_progress(
+                        progress, "按商品 ID 搜索候选", index=position, total=len(selected), product_id=product_id,
+                    )
+                    if search_page is None or search_page.is_closed():
+                        browser = context.browser
+                        if browser is None or not browser.is_connected():
+                            raise RuntimeError("ACCOUNT_SWITCH_DISCONNECT：百应浏览器已断开")
+                        search_page = _create_background_page(context, browser)
+                    if not _is_baiying_selection_square(search_page.url):
+                        landed = _navigate_to_baiying_selection_library(
+                            search_page, wait_until="commit", timeout_ms=25_000, keep_current_page=True,
+                        )
+                        _adopt_baiying_selection_popup(search_page, landed, None)
+                        search_page = landed
+                    promotion_id, search_failure = _search_pool_product_on_account(search_page, product_id)
+                    pool_timings["productIdSearchMs"] = round((time.monotonic() - search_started) * 1000)
+                    if promotion_id:
+                        candidate["commodityId"] = promotion_id
+                _report_operation_progress(
+                    progress, "核验商品决策页", index=position, total=len(selected),
+                    message=f"{search_failure}，改用候选的推广 ID 核验详情" if search_failure else "核验当前商品详情",
+                    product_id=product_id,
+                )
+                detail_started = time.monotonic()
                 try:
-                    page, detail_payload = _open_baiying_decision_page(context, candidate, page)
+                    page, detail_payload = _open_baiying_decision_page(
+                        context, candidate, page, retry=not search_failure,
+                    )
+                except RuntimeError as error:
+                    if search_failure and (isinstance(error, CandidateCartSkip) or (
+                        transient_code(error) == "BAIYING_NETWORK_ERROR" and not _baiying_account_stop_code(error)
+                    )):
+                        raise CandidateCartSkip(
+                            product_id, f"{search_failure}；详情核验失败：{_safe_diagnostic_text(error, 240)}"
+                        ) from error
+                    raise
                 finally:
                     pool_timings["decisionDetailMs"] = round((time.monotonic() - detail_started) * 1000)
                 direct_candidate = {
@@ -19509,6 +19489,8 @@ def _execute_pool_consumer_candidates(
                     "_directDecision": True,
                     "_directDetailPayload": detail_payload,
                 }
+                if checkpoint is not None:
+                    checkpoint({"phase": "started", "productId": product_id})
                 cart_execution_started = True
                 item_results = execute_selected_candidates(
                     page,
@@ -19645,14 +19627,17 @@ def _execute_pool_consumer_candidates(
                 for item in completed[first_result:]:
                     if str(item.get("productId") or "") == product_id:
                         item["poolTimingsMs"] = dict(pool_timings)
+                        if search_failure:
+                            item["poolSearchFallbackReason"] = search_failure
                         if checkpoint is not None:
                             checkpoint({"phase": "finished", "productId": product_id, "item": item})
     finally:
-        if page is not None:
-            try:
-                page.close()
-            except Exception:
-                pass
+        for temporary_page in (search_page, page):
+            if temporary_page is not None and not temporary_page.is_closed():
+                try:
+                    temporary_page.close()
+                except PlaywrightError:
+                    pass
     return completed, [product_id for product_id in untouched_product_ids if product_id], retryable_11001_reason
 
 
