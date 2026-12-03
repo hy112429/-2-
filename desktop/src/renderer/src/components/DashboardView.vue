@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -44,7 +45,7 @@ const searchText = ref('')
 const dateFrom = ref('')
 const dateTo = ref('')
 const currentPage = ref(1)
-const pageSize = 10
+const pageSize = ref(10)
 
 watch(loadError, (message) => {
   if (message) notifyGlobal(`看板加载失败：${message}`, 'error')
@@ -81,7 +82,7 @@ function runList(): Promise<Record<string, unknown>> {
     timer = window.setTimeout(() => finish(() => reject(new Error('读取看板数据超时'))), 30_000)
     void window.api.engine.run({
       script: 'publish_queue.py',
-      args: ['--db', 'D:\\software\\投广客户端\\data\\ad_client.db', 'list', '--limit', '1000']
+      args: ['--db', 'D:\\software\\投广客户端\\data\\ad_client.db', 'list', '--all-rows']
     }).then((reply) => {
       if (!reply.taskId) {
         finish(() => reject(new Error(reply.error ?? '看板数据读取任务未启动')))
@@ -128,6 +129,8 @@ const metrics = computed(() => [
   { label: '已发布', value: rows.value.filter((row) => row.platform_status === 'published').length, note: '平台已确认', tone: 'green', mark: '发' }
 ])
 
+const attentionPage = useProductListPage(attentionRows, 10)
+const { items: visibleAttention, bind: attentionPager, list: attentionList } = attentionPage
 const filteredRows = computed(() => {
   const query = searchText.value.trim().toLocaleLowerCase()
   return rows.value.filter((row) => {
@@ -146,25 +149,21 @@ const filteredRows = computed(() => {
   })
 })
 
-const pageCount = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / pageSize)))
+const pageCount = computed(() => Math.max(1, Math.ceil(filteredRows.value.length / pageSize.value)))
 const visibleRows = computed(() => {
-  const start = (currentPage.value - 1) * pageSize
-  return filteredRows.value.slice(start, start + pageSize)
+  const start = (currentPage.value - 1) * pageSize.value
+  return filteredRows.value.slice(start, start + pageSize.value)
 })
-const firstVisibleRow = computed(() => filteredRows.value.length === 0 ? 0 : (currentPage.value - 1) * pageSize + 1)
-const lastVisibleRow = computed(() => Math.min(currentPage.value * pageSize, filteredRows.value.length))
+const firstVisibleRow = computed(() => filteredRows.value.length === 0 ? 0 : (currentPage.value - 1) * pageSize.value + 1)
+const lastVisibleRow = computed(() => Math.min(currentPage.value * pageSize.value, filteredRows.value.length))
 
-watch([accountFilter, statusFilter, searchText, dateFrom, dateTo], () => {
+watch([accountFilter, statusFilter, searchText, dateFrom, dateTo, pageSize], () => {
   currentPage.value = 1
 })
 
 watch(pageCount, (count) => {
   if (currentPage.value > count) currentPage.value = count
 })
-
-function changePage(offset: number): void {
-  currentPage.value = Math.min(pageCount.value, Math.max(1, currentPage.value + offset))
-}
 
 function queueStatus(row: QueueRow): string {
   if (row.status === 'cancelled') return '已取消'
@@ -276,13 +275,14 @@ onMounted(() => void refresh())
         <button type="button" class="text-action" @click="emit('navigate', '发布队列')">查看发布进度 <span>→</span></button>
       </div>
 
-      <div v-if="attentionRows.length" class="attention-list">
-        <button v-for="row in attentionRows" :key="row.id" type="button" class="attention-item" @click="emit('navigate', '发布队列')">
+      <div v-if="attentionRows.length" ref="attentionList" class="attention-list product-list-scroll">
+        <button v-for="row in visibleAttention" :key="row.id" type="button" class="attention-item product-list-lazy-row" @click="emit('navigate', '发布队列')">
           <span><strong>{{ row.product_name || row.title || '未命名商品' }}</strong><small>{{ row.account_name }} · {{ row.status === 'awaiting_confirmation' ? '待确认' : platformStatus(row.platform_status) }}</small></span>
           <span class="attention-arrow">查看 ›</span>
         </button>
       </div>
       <p v-else class="attention-empty">当前没有需要你手动处理的发布任务。</p>
+      <ProductListPageSize label="待处理发布任务" v-bind="attentionPager" @update:size="attentionPage.setSize" @update:page="attentionPage.setPage" />
 
       <details class="task-details">
         <summary>查看全部任务与筛选（{{ rows.length }}）</summary>
@@ -329,13 +329,13 @@ onMounted(() => void refresh())
       </div>
 
       <div class="table-meta"><span>共 <b>{{ filteredRows.length }}</b> 条任务</span><span v-if="loading" class="loading-copy">正在读取本地队列…</span></div>
-      <div class="table-wrap">
+      <div :key="[currentPage, pageSize, accountFilter, statusFilter, searchText, dateFrom, dateTo].join(':')" class="table-wrap product-list-scroll" tabindex="0" aria-label="发布任务列表">
         <table>
           <thead>
             <tr><th>账号</th><th>商品 / 视频</th><th>队列状态</th><th>平台状态</th><th>计划时间</th><th>最近更新</th><th class="action-column">操作</th></tr>
           </thead>
           <tbody>
-            <tr v-for="row in visibleRows" :key="row.id">
+            <tr v-for="row in visibleRows" :key="row.id" class="product-list-lazy-row">
               <td><span class="account-name"><i :class="{ 'account-a': row.account_id === 1, 'account-c': row.account_id === 3 }"></i>{{ row.account_name }}</span></td>
               <td class="product-cell">
                 <b :title="row.product_name || row.title">{{ row.product_name || row.title || '未命名商品' }}</b>
@@ -363,12 +363,10 @@ onMounted(() => void refresh())
         <span>列表按需处理顺序排列；“需核查”任务请先在创作者中心确认，避免重复上传。</span>
         <div class="table-pagination">
           <span>{{ firstVisibleRow }}–{{ lastVisibleRow }} / {{ filteredRows.length }}</span>
-          <button type="button" aria-label="上一页" :disabled="currentPage <= 1" @click="changePage(-1)">‹</button>
-          <b>{{ currentPage }}</b><span class="page-total">/ {{ pageCount }}</span>
-          <button type="button" aria-label="下一页" :disabled="currentPage >= pageCount" @click="changePage(1)">›</button>
           <button type="button" class="button button-quiet refresh-list" :disabled="loading" @click="refresh">更新列表</button>
         </div>
       </footer>
+      <ProductListPageSize label="全部发布任务" :page="currentPage" :size="pageSize" :total="filteredRows.length" @update:size="pageSize = $event; currentPage = 1" @update:page="currentPage = $event" />
       </details>
     </section>
   </section>

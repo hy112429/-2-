@@ -432,7 +432,8 @@ export function registerQianchuanPlanIpc(): void {
   ipcMain.handle('qianchuan:plan:jobs', (_event, raw?: unknown) => reply(() => {
     const params = typeof raw === 'number' ? { qianchuanAccountId: raw } : object(raw)
     const args = ['--offset', String(Math.max(0, Number(params['offset'] ?? 0))),
-      '--limit', String(Math.min(200, Math.max(1, Number(params['limit'] ?? 20))))]
+      '--limit', String(Math.min(10000, Math.max(1, Math.trunc(Number(params['limit']) || 20))))]
+    if (params['allRows'] === true) args.push('--all-rows')
     if (params['qianchuanAccountId'] != null) args.push('--qianchuan-account-id', String(validId(params['qianchuanAccountId'])))
     if (params['accountId'] != null) args.push('--account-id', String(validId(params['accountId'])))
     const status = value(params['status']).trim()
@@ -445,7 +446,7 @@ export function registerQianchuanPlanIpc(): void {
   ipcMain.handle('qianchuan:plan:logs', (_event, raw?: unknown) => reply(() => {
     const params = object(raw)
     const args = ['--offset', String(Math.max(0, Number(params['offset'] ?? 0))),
-      '--limit', String(Math.min(200, Math.max(1, Number(params['limit'] ?? 25))))]
+      '--limit', String(Math.min(10000, Math.max(1, Math.trunc(Number(params['limit']) || 25))))]
     if (params['id'] != null && Number(params['id']) > 0) args.push('--id', String(validId(params['id'])))
     if (params['qianchuanAccountId'] != null) args.push('--qianchuan-account-id', String(validId(params['qianchuanAccountId'])))
     if (params['accountId'] != null) args.push('--account-id', String(validId(params['accountId'])))

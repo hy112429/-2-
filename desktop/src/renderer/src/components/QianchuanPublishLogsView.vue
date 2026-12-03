@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize from './ProductListPageSize.vue'
 import { computed, onMounted, ref } from 'vue'
 import { useAppRefresh } from '../utils/app_refresh'
 
@@ -56,7 +57,7 @@ const items = ref<PlanLogSummary[]>([])
 const accountOptions = ref<AccountOption[]>([])
 const total = ref(0)
 const page = ref(1)
-const pageSize = 25
+const pageSize = ref(25)
 const selectedId = ref(0)
 const selectedJob = ref<PlanLogSummary | null>(null)
 const events = ref<PlanEvent[]>([])
@@ -65,7 +66,7 @@ const detailLoading = ref(false)
 const error = ref('')
 const detailError = ref('')
 
-const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize)))
+const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
 
 function statusLabel(status: string): string {
   return ({ ready: '待发布', submitting: '发布中', published: '已发布', blocked: '发布前停止', needs_review: '待核查' } as Record<string, string>)[status] ?? status
@@ -148,8 +149,8 @@ async function load(): Promise<void> {
       status: filters.value.status || undefined,
       startDate: filters.value.startDate || undefined,
       endDate: filters.value.endDate || undefined,
-      offset: (page.value - 1) * pageSize,
-      limit: pageSize
+      offset: (page.value - 1) * pageSize.value,
+      limit: pageSize.value
     }))
     items.value = parseRows(result)
     accountOptions.value = Array.isArray(result.accountOptions) ? result.accountOptions as AccountOption[] : []
@@ -195,14 +196,16 @@ onMounted(() => { void load() })
         <div class="panel-title"><strong>历史计划</strong><span>{{ total }} 条</span></div>
         <div v-if="loading" class="panel-message">正在读取千川发布日志…</div>
         <div v-else-if="!items.length" class="panel-message">还没有千川计划发布记录。生成待发布计划后，这里会自动记录。</div>
-        <button v-for="item in items" :key="item.id" class="plan-item" :class="{ selected: selectedId === item.id }" type="button" @click="loadDetails(item.id)">
+        <div :key="[page, pageSize].join(':')" class="product-list-scroll" role="region" aria-label="历史计划列表" tabindex="0">
+        <button v-for="item in items" :key="item.id" class="plan-item product-list-lazy-row" :class="{ selected: selectedId === item.id }" type="button" @click="loadDetails(item.id)">
           <span class="plan-head"><b>{{ format(item.last_event_at || item.updated_at) }}</b><i class="state-pill" :class="'is-' + statusTone(item.status)">{{ statusLabel(item.status) }}</i></span>
           <strong>{{ item.product_name || '未填写商品名' }}</strong>
           <span>{{ item.account_name || `账号 ${item.account_id}` }} · 商品 ID {{ item.product_id }}</span>
           <small>{{ item.event_count || 0 }} 条过程记录 · 计划任务 #{{ item.id }}<template v-if="item.remote_plan_id"> · 千川计划 {{ item.remote_plan_id }}</template></small>
           <small>素材：{{ uploadLabel(item.upload_summary) }}</small>
         </button>
-        <div v-if="total > pageSize" class="pagination"><button class="btn" :disabled="loading || page <= 1" @click="move(page - 1)">上一页</button><span>第 {{ page }} / {{ pageCount }} 页</span><button class="btn" :disabled="loading || page >= pageCount" @click="move(page + 1)">下一页</button></div>
+        </div>
+        <ProductListPageSize label="千川发布历史" :page="page" :size="pageSize" :total="total" :disabled="loading" @update:size="pageSize = $event; page = 1; load()" @update:page="move" />
       </section>
       <section class="detail-panel" data-workspace-section="qc-log-detail">
         <div v-if="detailLoading" class="panel-message">正在读取计划详情…</div>

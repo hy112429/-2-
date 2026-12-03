@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -34,13 +35,22 @@ const progress = ref('')
 const retryEnabled = ref(true)
 const postPublishEnabled = ref(true)
 const postPublishRuns = ref<PostPublishRun[]>([])
+const runPage = useProductListPage(postPublishRuns, 30)
+const settingsRunPage = useProductListPage(postPublishRuns, 30)
+const uploadPage = useProductListPage(jobs)
+const assetPage = useProductListPage(assets)
+const { items: visibleRuns, bind: runPager, list: runList } = runPage
+const { items: visibleSettingsRuns, bind: settingsRunPager, list: settingsRunList } = settingsRunPage
+const { items: visibleUploads, bind: uploadPager, list: uploadList } = uploadPage
+const { items: visibleAssets, bind: assetPager, list: assetList } = assetPage
 const limits = reactive<Limits>({ perProductVideos: 10, perAccountProducts: 5, perAccountVideos: 50, perGroupProducts: 25, perGroupVideos: 250, maxConcurrentUploads: 1, minStepDelayMs: 800, maxStepDelayMs: 2000 })
 const accounts = computed(() => [...new Map(targets.value.map(row => [row.account_id, { id: row.account_id, name: row.account_name }])).values()])
 const linked = computed(() => targets.value.filter(row => row.account_id === accountId.value && row.qianchuan_account_id != null && row.target_ready === true))
 const linkedQianchuanAccounts = computed(() => qianchuanAccounts.value.filter(row => linked.value.some(target => target.qianchuan_account_id === row.id)))
 const qcBoundToSelectedAccount = computed(() => linked.value.some(row => row.qianchuan_account_id === qcId.value))
 const eligible = computed(() => assets.value.filter(row => row.eligible))
-const due = computed(() => jobs.value.filter(row => row.status === 'queued' && row.scheduledDate <= today() && (!row.nextRetryAt || row.nextRetryAt <= localNow())))
+const bulkEligible = computed(() => assets.value.slice(0, 500).filter(row => row.eligible))
+const due = computed(() => jobs.value.slice(0, 200).filter(row => row.status === 'queued' && row.scheduledDate <= today() && (!row.nextRetryAt || row.nextRetryAt <= localNow())))
 const uploadSummary = computed(() => {
   const succeeded = jobs.value.filter(row => row.status === 'succeeded' && row.remoteMaterialId)
   const unique = new Map<string, Job>()
@@ -157,7 +167,12 @@ async function loadQianchuanAccounts(): Promise<void> {
   const data = checked(await runAccountCli(['qianchuan-list']))
   qianchuanAccounts.value = Array.isArray(data.qianchuan_accounts) ? data.qianchuan_accounts as QianchuanAccount[] : []
 }
-async function loadJobs(): Promise<void> { jobs.value = rows<Job>(checked(await window.api.qianchuan.uploadJobs(accountId.value))) }
+async function loadJobs(): Promise<void> {
+  const account = accountId.value
+  if (!account) return
+  const result = rows<Job>(checked(await window.api.qianchuan.uploadJobs(account, true)))
+  if (accountId.value === account) jobs.value = result
+}
 function syncQianchuanSelection(): void {
   if (!linkedQianchuanAccounts.value.some(row => row.id === qcId.value)) {
     qcId.value = linkedQianchuanAccounts.value[0]?.id ?? 0
@@ -166,13 +181,15 @@ function syncQianchuanSelection(): void {
 async function loadAccount(): Promise<void> {
   selected.value = new Set()
   syncQianchuanSelection()
-  if (!accountId.value) { assets.value = []; jobs.value = []; return }
+  const account = accountId.value
+  if (!account) { assets.value = []; jobs.value = []; loading.value = false; return }
   loading.value = true
   try {
-    const [a, j, q] = await Promise.all([window.api.qianchuan.eligibleAssets(accountId.value), window.api.qianchuan.uploadJobs(accountId.value), window.api.qianchuan.quotaConfig(accountId.value)])
+    const [a, j, q] = await Promise.all([window.api.qianchuan.eligibleAssets(account, true), window.api.qianchuan.uploadJobs(account, true), window.api.qianchuan.quotaConfig(account)])
+    if (accountId.value !== account) return
     assets.value = rows<Asset>(checked(a)); jobs.value = rows<Job>(checked(j)); Object.assign(limits, checked(q).limits ?? {})
-  } catch (error) { message.value = String(error) }
-  finally { loading.value = false }
+  } catch (error) { if (accountId.value === account) message.value = String(error) }
+  finally { if (accountId.value === account) loading.value = false }
 }
 async function refresh(): Promise<void> {
   try {
@@ -180,7 +197,7 @@ async function refresh(): Promise<void> {
     const config = checked(await window.api.qianchuan.retryConfig())
     retryEnabled.value = config.autoRetryEnabled !== false
     const [postConfig, postRuns] = await Promise.all([
-      window.api.qianchuan.postPublishSettings(), window.api.qianchuan.postPublishRuns(),
+      window.api.qianchuan.postPublishSettings(), window.api.qianchuan.postPublishRuns(true),
       loadTargets(), loadQianchuanAccounts()
     ])
     postPublishEnabled.value = postConfig.enabled !== false
@@ -192,9 +209,18 @@ async function refresh(): Promise<void> {
     if (previous === accountId.value) await loadAccount()
   } catch (error) { message.value = String(error) }
 }
-watch(accountId, () => { void loadAccount() })
+watch(accountId, () => {
+  assets.value = []
+  jobs.value = []
+  uploadPage.setPage(1)
+  assetPage.setPage(1)
+  void loadAccount()
+})
 function toggle(row: Asset): void { if (!row.eligible) return; const next = new Set(selected.value); if (next.has(row.assetId)) next.delete(row.assetId); else next.add(row.assetId); selected.value = next }
-function selectAll(): void { selected.value = selected.value.size === eligible.value.length ? new Set() : new Set(eligible.value.map(row => row.assetId)) }
+function selectAll(): void {
+  const ids = bulkEligible.value.map(row => row.assetId)
+  selected.value = ids.every(id => selected.value.has(id)) ? new Set() : new Set(ids)
+}
 async function openBrowser(): Promise<void> {
   const binding = linked.value.find(row => row.qianchuan_account_id === qcId.value)
   if (!binding || !Number.isSafeInteger(binding.principal_account_id) || !binding.qc_id) return
@@ -291,7 +317,7 @@ async function saveRetry(): Promise<void> {
   catch (error) { retryEnabled.value = !retryEnabled.value; message.value = String(error) }
 }
 async function loadPostPublishRuns(): Promise<void> {
-  postPublishRuns.value = rows<PostPublishRun>(checked(await window.api.qianchuan.postPublishRuns()))
+  postPublishRuns.value = rows<PostPublishRun>(checked(await window.api.qianchuan.postPublishRuns(true)))
 }
 async function savePostPublishSetting(): Promise<void> {
   const requested = postPublishEnabled.value
@@ -340,59 +366,86 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 
 <template>
   <section class="qc-page">
-    <header class="heading"><div><h1>千川素材</h1><p>查看自动上传进度</p></div><div class="heading-actions"><button class="btn" @click="emit('navigate', '商品列表')">查看商品素材</button><button class="btn" @click="emit('open-qianchuan-accounts')">账号与登录</button><button class="btn" @click="emit('navigate', '素材与工具')">素材库</button></div></header>
     <div class="toolbar">
       <label>抖音账号 <select v-model.number="accountId"><option :value="0">选择账号</option><option v-for="account in accounts" :key="account.id" :value="account.id">{{ account.name }}</option></select></label>
       <label>千川账户 <select v-model.number="qcId" :disabled="!linkedQianchuanAccounts.length"><option :value="0">选择已绑定账户</option><option v-for="qc in linkedQianchuanAccounts" :key="qc.id" :value="qc.id">{{ qc.qc_name || `千川档案 #${qc.id}` }}{{ qc.qc_id ? `（ID ${qc.qc_id}）` : '' }}</option></select></label>
-      <button class="btn primary" :disabled="!qcId || !qcBoundToSelectedAccount" @click="openBrowser">打开专属浏览器</button><button class="btn" @click="refresh">刷新</button>
+      <button class="btn primary" :disabled="!qcId || !qcBoundToSelectedAccount" @click="openBrowser">打开专属浏览器</button>
+      <button class="btn" @click="refresh">刷新</button>
+      <div class="heading-actions">
+        <button class="btn" @click="emit('navigate', '商品列表')">查看商品素材</button>
+        <button class="btn" @click="emit('open-qianchuan-accounts')">账号与登录</button>
+        <button class="btn" @click="emit('navigate', '素材与工具')">素材库</button>
+      </div>
     </div>
     <div v-if="!qianchuanAccounts.length" class="setup-callout"><div><strong>还没有千川账户档案</strong><p>先新增一个千川账户档案，再从这里打开独立登录页。登录后可绑定到抖音账号用于素材上传。</p></div><button class="btn primary" @click="emit('open-qianchuan-accounts')">新增千川账户并登录</button></div>
-    <p v-if="accountId && !linked.length" class="hint">此账号尚未绑定千川账户，请先在账号管理完成关联。</p>
+    <p v-else-if="accountId && !linked.length" class="hint">此账号尚未绑定千川账户，请先在账号管理完成关联。</p>
     <p v-else-if="qcId && !qcBoundToSelectedAccount" class="hint">当前千川账户尚未绑定到所选抖音账号；登录不受影响，上传前请在「账号管理 → 千川账户」完成绑定。</p>
     <p v-if="message && !props.settingsDialogOpen" class="hint">{{ message }}</p><p v-if="progress" class="progress" role="status">{{ progress }}</p>
-    <section v-if="!props.settingsDialogOpen" class="post-material-panel" aria-label="发布后获取素材进度">
-      <header class="post-material-head">
-        <div><h2>发布后获取素材进度</h2><small>最近 {{ postPublishSummary.total }} 条任务 · 每 10 秒自动更新</small></div>
-        <div class="post-material-metrics">
-          <span>处理中 {{ postPublishSummary.active }}</span><span>已完成 {{ postPublishSummary.completed }}</span>
-          <span>待关注 {{ postPublishSummary.attention }}</span><span>关联素材 ID {{ postPublishSummary.assetIds }}</span>
-          <span>Step17 任务 {{ postPublishSummary.uploadJobs }}</span>
+    <div class="qc-material-scroll" role="region" aria-label="素材与上传列表" tabindex="0">
+      <section v-if="!props.settingsDialogOpen" class="post-material-panel" aria-label="发布后获取素材进度">
+        <header class="post-material-head">
+          <div><h2>发布后获取素材进度</h2><small>最近 {{ postPublishSummary.total }} 条任务 · 每 10 秒更新</small></div>
+          <div class="post-material-metrics">
+            <span>处理中 {{ postPublishSummary.active }}</span><span>已完成 {{ postPublishSummary.completed }}</span>
+            <span>待关注 {{ postPublishSummary.attention }}</span><span>关联素材 {{ postPublishSummary.assetIds }}</span>
+            <span>上传任务 {{ postPublishSummary.uploadJobs }}</span>
+          </div>
+        </header>
+        <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材任务。</div>
+        <div v-else ref="runList" class="post-material-list">
+          <details v-for="run in visibleRuns" :key="run.publishQueueId" class="post-material-run product-list-lazy-row">
+            <summary class="post-material-run-head">
+              <span class="post-material-chevron" aria-hidden="true">›</span>
+              <span class="post-material-product">
+                <strong :title="run.productName || run.productId">{{ run.productName || `商品 ${run.productId}` }}</strong>
+                <small>商品 {{ run.productId }} · 账号 {{ run.accountId }} · 队列 #{{ run.publishQueueId }}</small>
+              </span>
+              <span class="post-material-current">
+                {{ postPublishStageLabel(run) }}
+                <small v-if="run.reason || run.cartDownload?.error" class="post-material-short-reason"
+                  :class="{ reason: postPublishNeedsAttention(run) }">{{ run.reason || run.cartDownload?.error }}</small>
+              </span>
+              <span class="post-material-count">素材 {{ run.assetIds?.length ?? 0 }} · 上传 {{ run.uploadJobIds?.length ?? 0 }}</span>
+              <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
+            </summary>
+            <div class="post-material-detail">
+              <ol class="post-material-steps" aria-label="素材获取阶段">
+                <li v-for="(stage, index) in postPublishStages" :key="stage" :class="`step-${postPublishStepState(run, index)}`" :aria-current="postPublishStepState(run, index) === 'current' ? 'step' : undefined">
+                  <span class="post-material-step-index">{{ index + 1 }}</span><span>{{ stage }}</span>
+                </li>
+              </ol>
+              <div class="post-material-meta">
+                <span>第 {{ run.attemptCount }} 次</span>
+                <span v-if="postPublishVideoCountLabel(run)">{{ postPublishVideoCountLabel(run) }} {{ run.videoCount }} 条</span>
+                <span v-if="run.cartDownload">百应补采：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}</span>
+                <span>更新于 {{ (run.updatedAt || '').replace('T', ' ') || '—' }}</span>
+              </div>
+              <p v-if="run.reason" class="post-material-reason" :class="{ reason: postPublishNeedsAttention(run) }">{{ run.reason }}</p>
+              <p v-if="run.cartDownload?.error" class="post-material-reason reason">百应补采：{{ run.cartDownload.error }}</p>
+            </div>
+          </details>
         </div>
-      </header>
-      <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材任务；抖音作品确认发布后会在这里显示查询、下载和上传进度。</div>
-      <div v-else class="post-material-list">
-        <article v-for="run in postPublishRuns" :key="run.publishQueueId" class="post-material-run">
-          <header class="post-material-run-head">
-            <div><strong>{{ run.productName || `商品 ${run.productId}` }}</strong><small>队列 #{{ run.publishQueueId }} · 账号 {{ run.accountId }} · 商品 {{ run.productId }} · 第 {{ run.attemptCount }} 次</small></div>
-            <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
-          </header>
-          <ol class="post-material-steps" aria-label="素材获取阶段">
-            <li v-for="(stage, index) in postPublishStages" :key="stage" :class="`step-${postPublishStepState(run, index)}`" :aria-current="postPublishStepState(run, index) === 'current' ? 'step' : undefined">
-              <span class="post-material-step-index">{{ index + 1 }}</span><span>{{ stage }}</span>
-            </li>
-          </ol>
-          <div class="post-material-meta"><strong>当前：{{ postPublishStageLabel(run) }}</strong><span v-if="postPublishVideoCountLabel(run)">{{ postPublishVideoCountLabel(run) }} {{ run.videoCount }} 条</span><span>关联素材 ID {{ run.assetIds?.length ?? 0 }} 条</span><span>Step17 上传任务 {{ run.uploadJobIds?.length ?? 0 }} 条</span><span v-if="run.cartDownload">百应补采：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}</span><span>更新于 {{ (run.updatedAt || '').replace('T', ' ') || '—' }}</span></div>
-          <p v-if="run.reason" class="post-material-reason" :class="{ reason: postPublishNeedsAttention(run) }">{{ run.reason }}</p>
-          <p v-if="run.cartDownload?.error" class="post-material-reason reason">百应补采：{{ run.cartDownload.error }}</p>
-        </article>
+        <ProductListPageSize label="发布后获取素材" v-bind="runPager" @update:size="runPage.setSize" @update:page="runPage.setPage" />
+      </section>
+      <QianchuanViolationsView v-if="linked.some(row => row.qianchuan_account_id === qcId)" :account-id="accountId" :qianchuan-account-id="qcId" :principal-account-id="linked.find(row => row.qianchuan_account_id === qcId)?.principal_account_id ?? 0" :advertiser-id="linked.find(row => row.qianchuan_account_id === qcId)?.qc_id ?? ''" />
+      <div class="columns">
+        <section class="panel" data-workspace-section="qc-upload-records"><header class="panel-head"><div><h2>上传记录</h2><small>{{ jobs.length }} 条任务 · 上传成功 {{ uploadSummary.tasks }} · 审核通过 {{ uploadSummary.approved }} · 搬运 {{ uploadSummary.moved }} · 待查审核判定 {{ uploadSummary.unchecked }}</small></div><button class="btn" :disabled="busy || !due.length" @click="runDue">执行待上传任务</button></header>
+          <div v-if="!jobs.length" class="empty">暂无上传记录。商品发布并准备好素材后，这里会显示进度。</div><div v-else ref="uploadList" class="list"><article v-for="job in visibleUploads" :key="job.id" class="job product-list-lazy-row"><div class="job-title"><strong :title="job.materialName">{{ job.materialName }}</strong><span :class="['status', job.status]">{{ statusText(job) }}</span></div><small>任务 #{{ job.id }} · 商品 {{ job.productId }} · 排程 {{ job.scheduledDate }}</small><small v-if="job.nextRetryAt">自动重试 {{ job.autoRetryCount ?? 0 }}/3 · 预计 {{ job.nextRetryAt.replace('T', ' ') }}</small><small v-else-if="job.autoRetryCount">已自动重试 {{ job.autoRetryCount }}/3 次</small><small v-if="job.remoteMaterialId">千川素材 ID：{{ job.remoteMaterialId }}</small><small v-if="job.status === 'needs_review' && job.verificationCheckedAt">最近核验 {{ job.verificationCheckedAt.replace('T', ' ') }}</small><small v-if="job.status === 'succeeded'">审核状态：{{ platformStatusText(job.reviewStatus, job.evaluationCheckedAt) }} · 素材评估：<span :class="{ reason: job.materialEvaluation === '搬运' }">{{ platformStatusText(job.materialEvaluation, job.evaluationCheckedAt) }}</span><span v-if="job.evaluationCheckedAt"> · 核对于 {{ job.evaluationCheckedAt.replace('T', ' ') }}</span></small><button v-if="job.status === 'succeeded'" class="btn" :disabled="busy || refreshingStatus.has(job.id)" @click="refreshMaterialStatus(job.id)">{{ refreshingStatus.has(job.id) ? '查询中…' : '刷新平台判定' }}</button><small v-if="job.reason" class="reason">{{ job.reason }}</small><button v-if="job.screenshotPath" class="btn" @click="openScreenshot(job.screenshotPath)">查看失败截图</button><button v-if="job.status === 'failed'" class="btn" :disabled="busy" @click="retrySafe(job.id)">确认未上传后重排</button><template v-if="job.status === 'needs_review'"><button class="btn" :disabled="busy" @click="resolveReviewPresent(job.id)">已在千川，补录 ID</button><button class="btn" :disabled="busy" @click="resolveReviewAbsent(job.id)">核实未上传后重排</button></template></article></div>
+          <ProductListPageSize label="千川素材上传记录" v-bind="uploadPager" @update:size="uploadPage.setSize" @update:page="uploadPage.setPage" />
+        </section>
       </div>
-    </section>
-    <QianchuanViolationsView v-if="linked.some(row => row.qianchuan_account_id === qcId)" :account-id="accountId" :qianchuan-account-id="qcId" :principal-account-id="linked.find(row => row.qianchuan_account_id === qcId)?.principal_account_id ?? 0" :advertiser-id="linked.find(row => row.qianchuan_account_id === qcId)?.qc_id ?? ''" />
-    <div class="columns">
-      <section class="panel" data-workspace-section="qc-upload-records"><header class="panel-head"><div><h2>上传记录</h2><small>{{ jobs.length }} 条任务 · 上传成功 {{ uploadSummary.tasks }} · 审核通过 {{ uploadSummary.approved }} · 搬运 {{ uploadSummary.moved }} · 待查审核判定 {{ uploadSummary.unchecked }}</small></div><button class="btn" :disabled="busy || !due.length" @click="runDue">执行待上传任务</button></header>
-        <div v-if="!jobs.length" class="empty">暂无上传记录。商品发布并准备好素材后，这里会显示进度。</div><div v-else class="list"><article v-for="job in jobs" :key="job.id" class="job"><div class="job-title"><strong :title="job.materialName">{{ job.materialName }}</strong><span :class="['status', job.status]">{{ statusText(job) }}</span></div><small>任务 #{{ job.id }} · 商品 {{ job.productId }} · 排程 {{ job.scheduledDate }}</small><small v-if="job.nextRetryAt">自动重试 {{ job.autoRetryCount ?? 0 }}/3 · 预计 {{ job.nextRetryAt.replace('T', ' ') }}</small><small v-else-if="job.autoRetryCount">已自动重试 {{ job.autoRetryCount }}/3 次</small><small v-if="job.remoteMaterialId">千川素材 ID：{{ job.remoteMaterialId }}</small><small v-if="job.status === 'needs_review' && job.verificationCheckedAt">最近核验 {{ job.verificationCheckedAt.replace('T', ' ') }}</small><small v-if="job.status === 'succeeded'">审核状态：{{ platformStatusText(job.reviewStatus, job.evaluationCheckedAt) }} · 素材评估：<span :class="{ reason: job.materialEvaluation === '搬运' }">{{ platformStatusText(job.materialEvaluation, job.evaluationCheckedAt) }}</span><span v-if="job.evaluationCheckedAt"> · 核对于 {{ job.evaluationCheckedAt.replace('T', ' ') }}</span></small><button v-if="job.status === 'succeeded'" class="btn" :disabled="busy || refreshingStatus.has(job.id)" @click="refreshMaterialStatus(job.id)">{{ refreshingStatus.has(job.id) ? '查询中…' : '刷新平台判定' }}</button><small v-if="job.reason" class="reason">{{ job.reason }}</small><button v-if="job.screenshotPath" class="btn" @click="openScreenshot(job.screenshotPath)">查看失败截图</button><button v-if="job.status === 'failed'" class="btn" :disabled="busy" @click="retrySafe(job.id)">确认未上传后重排</button><template v-if="job.status === 'needs_review'"><button class="btn" :disabled="busy" @click="resolveReviewPresent(job.id)">已在千川，补录 ID</button><button class="btn" :disabled="busy" @click="resolveReviewAbsent(job.id)">核实未上传后重排</button></template></article></div>
-      </section>
+      <details class="settings" data-workspace-section="qc-manual-assets"><summary>手动添加素材（可用 {{ eligible.length }} 条）</summary>
+      <div class="columns manual-columns">
+        <section class="panel"><header class="panel-head"><div><h2>可选素材</h2><small>可入队 {{ eligible.length }} / {{ assets.length }}</small></div><button class="btn" :disabled="!bulkEligible.length" @click="selectAll">{{ assets.length > 500 ? '全选前 500 条中的可用素材' : '全选可用' }}</button></header>
+          <p class="explainer">仅显示已归属此账号的网页下载素材；发布未完成会显示原因。</p>
+          <div v-if="loading" class="empty">读取中…</div><div v-else-if="!assets.length" class="empty">暂无符合来源和账号归属的素材，请先在素材库核对。</div>
+          <div v-else ref="assetList" class="list"><label v-for="asset in visibleAssets" :key="asset.assetId" class="asset product-list-lazy-row" :class="{ unavailable: !asset.eligible }"><input type="checkbox" :disabled="!asset.eligible" :checked="selected.has(asset.assetId)" @change="toggle(asset)" /><span><strong :title="asset.fileName">{{ asset.fileName }}</strong><small>商品 {{ asset.productId }} · 素材 #{{ asset.assetId }}</small><small v-if="asset.qualityVerdict === 'poor_quality'" class="reason">本地质检：劣质，确认移动水印</small><small v-else-if="asset.qualityVerdict === 'suspected'">本地质检：疑似移动文字，按配置继续</small><small v-if="!asset.eligible" class="reason">{{ asset.reason }}</small></span></label></div>
+          <ProductListPageSize label="千川可选素材" v-bind="assetPager" @update:size="assetPage.setSize" @update:page="assetPage.setPage" />
+          <footer class="panel-actions"><span>已选 {{ selected.size }} 条</span><button class="btn primary" :disabled="busy || !selected.size || !qcBoundToSelectedAccount" @click="enqueue">{{ busy ? '处理中…' : '入队并上传今日额度' }}</button></footer>
+        </section>
+      </div>
+      </details>
     </div>
-    <details class="settings" data-workspace-section="qc-manual-assets"><summary>手动添加素材（可用 {{ eligible.length }} 条）</summary>
-    <div class="columns manual-columns">
-      <section class="panel"><header class="panel-head"><div><h2>可选素材</h2><small>可入队 {{ eligible.length }} / {{ assets.length }}</small></div><button class="btn" :disabled="!eligible.length" @click="selectAll">全选可用</button></header>
-        <p class="explainer">仅显示已归属此账号的网页下载素材；发布未完成会显示原因。</p>
-        <div v-if="loading" class="empty">读取中…</div><div v-else-if="!assets.length" class="empty">暂无符合来源和账号归属的素材，请先在素材库核对。</div>
-        <div v-else class="list"><label v-for="asset in assets" :key="asset.assetId" class="asset" :class="{ unavailable: !asset.eligible }"><input type="checkbox" :disabled="!asset.eligible" :checked="selected.has(asset.assetId)" @change="toggle(asset)" /><span><strong :title="asset.fileName">{{ asset.fileName }}</strong><small>商品 {{ asset.productId }} · 素材 #{{ asset.assetId }}</small><small v-if="asset.qualityVerdict === 'poor_quality'" class="reason">本地质检：劣质，确认移动水印</small><small v-else-if="asset.qualityVerdict === 'suspected'">本地质检：疑似移动文字，按配置继续</small><small v-if="!asset.eligible" class="reason">{{ asset.reason }}</small></span></label></div>
-        <footer class="panel-actions"><span>已选 {{ selected.size }} 条</span><button class="btn primary" :disabled="busy || !selected.size || !qcBoundToSelectedAccount" @click="enqueue">{{ busy ? '处理中…' : '入队并上传今日额度' }}</button></footer>
-      </section>
-    </div>
-    </details>
   </section>
   <Teleport to="#qianchuan-settings-content">
     <div v-if="props.settingsDialogOpen && props.settingsTab === 'upload'" class="qc-settings-tab">
@@ -407,11 +460,12 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <label class="scope-note"><input v-model="postPublishEnabled" type="checkbox" @change="savePostPublishSetting" /> 自动获取并下载商品视频（默认开启；按账号下载额度，受 Step17 当日剩余额度限制）</label>
         <p class="scope-note">仅在抖音发布状态确认成功后触发。下载素材以发布队列商品 ID 和账号 ID 登记为 web_download；千川上传仍由 Step17 原队列、登录态与额度规则执行。</p>
         <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材记录。</div>
-        <div v-else class="post-publish-list"><article v-for="run in postPublishRuns" :key="run.publishQueueId" class="post-publish-row">
+        <div v-else ref="settingsRunList" class="post-publish-list product-list-scroll"><article v-for="run in visibleSettingsRuns" :key="run.publishQueueId" class="post-publish-row product-list-lazy-row">
           <div><strong>{{ run.productName || `商品 ${run.productId}` }}</strong><small>发布任务 #{{ run.publishQueueId }} · 账号 {{ run.accountId }} · 商品 {{ run.productId }} · 第 {{ run.attemptCount }} 次</small><small v-if="run.cartDownload">百应同款下载：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}<span v-if="run.cartDownload.nextRetryAt"> · 下次重试 {{ run.cartDownload.nextRetryAt.replace('T', ' ') }}</span></small><small v-if="run.cartDownload?.error" class="reason">{{ run.cartDownload.error }}</small><small :class="{ reason: ['blocked_auth','blocked_binding','failed_query','failed_download','needs_review','candidate_exhausted'].includes(run.status) }">{{ run.reason || postPublishStatus(run.status) }}</small></div>
           <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
           <button v-if="run.canRetry" class="btn" :disabled="busy" @click="retryPostPublish(run)">重试</button>
         </article></div>
+        <ProductListPageSize label="发布后素材记录" v-bind="settingsRunPager" @update:size="settingsRunPage.setSize" @update:page="settingsRunPage.setPage" />
       </section>
     </div>
     <div v-else-if="props.settingsDialogOpen && props.settingsTab === 'limits'" class="qc-settings-tab">
@@ -452,14 +506,52 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 .qc-page .asset:hover, .qc-page .job:hover { background: #f7faff; }
 .qc-page .btn:hover:not(:disabled) { border-color: var(--brand); color: var(--brand); background: var(--brand-soft); }
 .qc-page .btn.primary:hover:not(:disabled) { background: var(--brand); color: #fff; }
-.qc-page { gap: 14px; padding: 4px 4px 17px; }
-.heading h1 { font-size: 24px; letter-spacing: -.03em; }
-.toolbar, .panel, .settings { border-radius: var(--radius); }
-.toolbar { padding: 14px; }
-.panel-head { padding: 14px; }
-.setup-callout { border-color: var(--border); border-radius: var(--radius); background: var(--bg-panel); }
-.setup-callout strong { color: var(--text); }
-.btn, select, input[type=number] { min-height: 32px; border-radius: var(--radius-control); }
-.asset, .job { padding: 8px 0; }
-.asset strong, .job-title strong { display: -webkit-box; white-space: normal; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-height: 1.4; }
+.qc-page { gap:7px; padding:3px 4px 7px; overflow:hidden; }
+.qc-page > :not(.qc-material-scroll) { flex:0 0 auto; }
+.toolbar .heading-actions { margin-inline-start:auto; gap:5px; }
+.toolbar, .panel, .settings { border-radius:var(--radius); }
+.toolbar { gap:6px 9px; padding:5px 8px; }
+.panel-head, .setup-callout { padding:6px 9px; }
+.setup-callout { border-color:var(--border); border-radius:var(--radius); background:var(--bg-panel); }
+.setup-callout strong { color:var(--text); }
+.hint, .progress { padding:5px 8px; }
+.btn, select, input[type=number] { min-height:28px; border-radius:var(--radius-control); }
+.asset, .job { padding:6px 0; }
+.asset strong, .job-title strong { display:-webkit-box; white-space:normal; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-height:1.4; }
+.qc-material-scroll {
+  display:flex; flex:1 1 auto; flex-direction:column; gap:7px; min-height:0; min-width:0;
+  overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable;
+}
+.qc-material-scroll > * { flex-shrink:0; }
+.post-material-panel { gap:0; padding:0; overflow:hidden; }
+.post-material-head { gap:5px 8px; padding:6px 9px; }
+.post-material-head small { margin-top:1px; }
+.post-material-metrics { gap:4px; }
+.post-material-metrics span { padding:2px 6px; }
+.post-material-list { gap:0; max-height:none; overflow:visible; padding:0; }
+.post-material-run { padding:0; border:0; border-top:1px solid var(--border); border-radius:0; }
+.post-material-run-head {
+  display:grid; grid-template-columns:auto minmax(0,2fr) minmax(0,1.4fr) auto auto;
+  align-items:center; gap:3px 9px; padding:5px 9px; cursor:pointer; list-style:none;
+}
+.post-material-run-head::-webkit-details-marker { display:none; }
+.post-material-run-head:hover, .post-material-run[open] > .post-material-run-head { background:var(--brand-soft); }
+.post-material-chevron { color:var(--text-muted); font-size:16px; line-height:1; }
+.post-material-run[open] .post-material-chevron { transform:rotate(90deg); }
+.post-material-product { min-width:0; }
+.post-material-run-head small { margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.post-material-current { min-width:0; font-size:12px; }
+.post-material-count { color:var(--text-muted); font-size:11px; white-space:nowrap; }
+.post-material-run-head > .status { justify-self:end; white-space:nowrap; }
+.post-material-detail { padding:0 11px 7px; }
+.post-material-detail .post-material-steps { margin:5px 0; }
+.post-material-detail .post-material-steps li { min-height:27px; padding:3px 5px; }
+@media (max-width:820px) {
+  .post-material-run-head { grid-template-columns:auto minmax(0,1fr) auto; }
+  .post-material-run-head > .status { grid-column:3; grid-row:1; }
+  .post-material-current { grid-column:2; grid-row:2; }
+  .post-material-count { grid-column:3; grid-row:2; justify-self:end; }
+  .heading-actions, .toolbar { gap:5px; }
+  .toolbar select { min-width:0; max-width:210px; }
+}
 </style>

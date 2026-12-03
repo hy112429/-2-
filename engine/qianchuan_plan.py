@@ -1191,7 +1191,7 @@ def list_plan_logs(db: sqlite3.Connection, account_id: int = 0,
         LEFT JOIN qianchuan_accounts q ON q.id=p.qianchuan_account_id""" + where + \
         " ORDER BY COALESCE(last_event_at,p.updated_at) DESC,p.id DESC LIMIT ? OFFSET ?"
     rows = []
-    for row in db.execute(query, [*params, min(max(limit, 1), 200), max(offset, 0)]):
+    for row in db.execute(query, [*params, min(max(limit, 1), 10000), max(offset, 0)]):
         item = dict(row)
         item["upload_summary"] = _upload_log_summary(
             db, int(item["account_id"]), int(item["qianchuan_account_id"]), str(item["product_id"])
@@ -1201,7 +1201,7 @@ def list_plan_logs(db: sqlite3.Connection, account_id: int = 0,
         FROM qianchuan_plan_jobs p LEFT JOIN accounts a ON a.id=p.account_id
         ORDER BY account_name,p.account_id""").fetchall()
     return {"ok": True, "items": rows, "total": total,
-            "offset": max(offset, 0), "limit": min(max(limit, 1), 200),
+            "offset": max(offset, 0), "limit": min(max(limit, 1), 10000),
             "accountOptions": [{"accountId": int(row["account_id"]),
                                  "accountName": str(row["account_name"] or "")}
                                 for row in account_rows]}
@@ -1248,6 +1248,7 @@ def main() -> int:
     parser.add_argument("--due-only", action="store_true")
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--limit", type=int, default=200)
+    parser.add_argument("--all-rows", action="store_true")
     parser.add_argument("--submit-attempted", type=int, choices=[0, 1], default=0)
     parser.add_argument("--remote-plan-id", default="")
     parser.add_argument("--reason", default="")
@@ -1257,7 +1258,8 @@ def main() -> int:
     parser.add_argument("--end-date", default="")
     args = parser.parse_args()
     try:
-        if args.offset < 0 or not 1 <= args.limit <= 200:
+        max_limit = 10000 if args.command in ("jobs", "logs") and not args.due_only else 200
+        if args.offset < 0 or not 1 <= args.limit <= max_limit:
             raise ValueError("任务列表分页参数无效")
         with connect(args.db) as db:
             ensure_schema(db)
@@ -1329,12 +1331,13 @@ def main() -> int:
                 if conditions:
                     query += " WHERE " + " AND ".join(conditions)
                 order = "ASC" if args.status == "ready" else "DESC"
+                limit = -1 if args.all_rows and not (args.scheduled_only or args.due_only) else args.limit
                 count_query = "SELECT COUNT(*) FROM qianchuan_plan_jobs"
                 if conditions:
                     count_query += " WHERE " + " AND ".join(conditions)
                 total = int(db.execute(count_query, filters).fetchone()[0])
                 result = {"ok": True, "rows": [dict(r) for r in db.execute(
-                    query + (" ORDER BY scheduled_at,id" if args.scheduled_only else f" ORDER BY id {order}") + " LIMIT ? OFFSET ?", [*filters, args.limit, args.offset])],
+                    query + (" ORDER BY scheduled_at,id" if args.scheduled_only else f" ORDER BY id {order}") + " LIMIT ? OFFSET ?", [*filters, limit, args.offset])],
                     "total": total, "offset": args.offset, "limit": args.limit}
             elif args.command == "logs":
                 if args.id:

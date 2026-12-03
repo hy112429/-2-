@@ -599,8 +599,8 @@ declare global {
         exportForEngine(qcId: number): Promise<AccountEngineSession>
         clearLogin(qcId: number): Promise<{ ok: boolean }>
         uploadTargets(): Promise<Record<string, unknown>>
-        eligibleAssets(accountId: number): Promise<Record<string, unknown>>
-        uploadJobs(accountId?: number): Promise<Record<string, unknown>>
+        eligibleAssets(accountId: number, allRows?: boolean): Promise<Record<string, unknown>>
+        uploadJobs(accountId?: number, allRows?: boolean): Promise<Record<string, unknown>>
         materialRecords(params: { accountId: number; productId: string }): Promise<Record<string, unknown>>
         refreshMaterialStatus(jobId: number): Promise<Record<string, unknown>>
         enqueueUpload(params: { accountId: number; assetIds: number[]; qianchuanAccountId: number }): Promise<Record<string, unknown>>
@@ -615,7 +615,7 @@ declare global {
         setQuotaConfig(params: { accountId: number; perProductVideos: number; perAccountProducts: number; perAccountVideos: number }): Promise<Record<string, unknown>>
         postPublishSettings(): Promise<Record<string, unknown>>
         setPostPublishEnabled(enabled: boolean): Promise<Record<string, unknown>>
-        postPublishRuns(): Promise<Record<string, unknown>>
+        postPublishRuns(allRows?: boolean): Promise<Record<string, unknown>>
         checkPostPublishTargets(
           queueIds: number[], target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
         ): Promise<Record<string, unknown>>
@@ -624,7 +624,7 @@ declare global {
         ): Promise<Record<string, unknown>>
         planSettings(qcId: number): Promise<Record<string, unknown>>
         savePlanSettings(params: { qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean }): Promise<Record<string, unknown>>
-        planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>>
+        planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean }): Promise<Record<string, unknown>>
         planLogs(params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>>
         planCandidates(params: { accountId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>
         createManualPlan(params: { publishQueueId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>

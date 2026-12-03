@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize from './ProductListPageSize.vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -246,22 +247,22 @@ const filteredQueueRows = computed(() => taskFilter.value === 'all' ? accountRow
   accountRows.value.filter((row) => queuePresentations.value.get(row.id)?.status === taskFilter.value))
 const filteredPreparedTasks = computed(() => taskFilter.value === 'all' ? preparedTasks.value :
   preparedTasks.value.filter((item) => item.presentation.status === taskFilter.value))
-const accountPageSize = 30
+const accountPageSize = ref(30)
 const accountPage = ref(1)
-const accountPageCount = computed(() => Math.max(1, Math.ceil(taskCounts.value[taskFilter.value] / accountPageSize)))
-const pageStart = computed(() => (accountPage.value - 1) * accountPageSize)
-const visiblePreparedTasks = computed(() => filteredPreparedTasks.value.slice(pageStart.value, pageStart.value + accountPageSize))
+const accountPageCount = computed(() => Math.max(1, Math.ceil(taskCounts.value[taskFilter.value] / accountPageSize.value)))
+const pageStart = computed(() => (accountPage.value - 1) * accountPageSize.value)
+const visiblePreparedTasks = computed(() => filteredPreparedTasks.value.slice(pageStart.value, pageStart.value + accountPageSize.value))
 const visibleAccountRows = computed(() => {
   const preparedCount = filteredPreparedTasks.value.length
   return filteredQueueRows.value.slice(Math.max(0, pageStart.value - preparedCount),
-    Math.max(0, pageStart.value + accountPageSize - preparedCount))
+    Math.max(0, pageStart.value + accountPageSize.value - preparedCount))
 })
 const deletablePageRows = computed(() => visibleAccountRows.value.filter(canBatchDeletePlan))
 const selectedDeleteRows = computed(() => deletablePageRows.value.filter((row) => selectedDeleteIds.value.includes(row.id)))
 const allDeletablePageRowsSelected = computed(() =>
   deletablePageRows.value.length > 0 && selectedDeleteRows.value.length === deletablePageRows.value.length
 )
-watch([activeAccountId, taskFilter, accountPage], () => { selectedDeleteIds.value = [] })
+watch([activeAccountId, taskFilter, accountPage, accountPageSize], () => { selectedDeleteIds.value = [] })
 
 watch(accountPageCount, () => {
   if (accountPage.value > accountPageCount.value) accountPage.value = accountPageCount.value
@@ -419,7 +420,7 @@ async function refreshList(preserveDraft: boolean): Promise<void> {
   loading.value = true
   void refreshSelectionBatch()
   try {
-    const result = await runCli(['list'])
+    const result = await runCli(['list', '--all-rows'])
     const publishSettings = await runCli(['auto-settings', 'get'])
     accounts.value = (result.accounts ?? []) as QueueAccount[]
     rows.value = (result.rows ?? []) as QueueRow[]
@@ -1525,19 +1526,14 @@ onUnmounted(() => {
           </button>
         </div>
         <p v-if="selectionBatchReadFailed" class="queue-read-warning">本轮无法读取选品检查点，待入队视频暂不可查看。可点击「刷新队列」重新读取。</p>
-        <nav v-if="accountPageCount > 1" class="queue-pagination" aria-label="发布记录分页">
-          <span>第 {{ accountPage }} / {{ accountPageCount }} 页 · 每页 {{ accountPageSize }} 条</span>
-          <button class="button" :disabled="accountPage <= 1 || batchDeleteRunning" @click="setAccountPage(accountPage - 1)">上一页</button>
-          <button class="button" :disabled="accountPage >= accountPageCount || batchDeleteRunning" @click="setAccountPage(accountPage + 1)">下一页</button>
-        </nav>
         <div v-if="!taskCounts[taskFilter]" class="empty">{{ loading ? '正在读取发布任务…' : taskFilter === 'all' ? '暂无发布任务' : '当前状态下暂无任务' }}</div>
-        <div v-else :key="[activeAccountId, taskFilter, accountPage].join(':')" class="table-wrap" role="region" aria-label="发布任务，可横向和纵向滚动" tabindex="0">
+        <div v-else :key="[activeAccountId, taskFilter, accountPage, accountPageSize].join(':')" class="table-wrap" role="region" aria-label="发布任务，可横向和纵向滚动" tabindex="0">
           <table class="publish-records">
             <thead>
               <tr>
                 <th scope="col" class="retry-col">
-                  <input v-if="batchDeleteMode" type="checkbox" aria-label="选择本页可删除计划"
-                    :checked="allDeletablePageRowsSelected" :disabled="batchDeleteRunning || !deletablePageRows.length" @change="toggleDeletablePageRows">
+                  <input v-if="batchDeleteMode" type="checkbox" aria-label="选择本页可删除计划" :title="accountPageSize > 30 ? '批量全选需要每页 30 条以内' : undefined"
+                    :checked="allDeletablePageRowsSelected" :disabled="batchDeleteRunning || accountPageSize > 30 || !deletablePageRows.length" @change="toggleDeletablePageRows">
                   <template v-else>重试</template>
                 </th>
                 <th scope="col">商品与视频</th>
@@ -1546,7 +1542,7 @@ onUnmounted(() => {
               </tr>
             </thead>
             <tbody>
-              <tr v-for="item in visiblePreparedTasks" :key="item.key">
+              <tr v-for="item in visiblePreparedTasks" :key="item.key" class="product-list-lazy-row">
                 <td></td>
                 <td class="id-cell">
                   <b :title="item.title">{{ item.title }}</b>
@@ -1568,7 +1564,7 @@ onUnmounted(() => {
                   </details>
                 </td>
               </tr>
-              <tr v-for="row in visibleAccountRows" :key="row.id" :class="{ cancelled: row.status === 'cancelled' }">
+              <tr v-for="row in visibleAccountRows" :key="row.id" class="product-list-lazy-row" :class="{ cancelled: row.status === 'cancelled' }">
                 <td>
                   <input v-if="batchDeleteMode && canBatchDeletePlan(row)" v-model="selectedDeleteIds" type="checkbox"
                     :value="row.id" :disabled="batchDeleteRunning" :aria-label="'选择删除计划 #' + row.id">
@@ -1641,6 +1637,7 @@ onUnmounted(() => {
             </tbody>
           </table>
         </div>
+        <ProductListPageSize label="发布记录" :page="accountPage" :size="accountPageSize" :total="taskCounts[taskFilter]" :disabled="batchDeleteRunning" @update:size="accountPageSize = $event; accountPage = 1" @update:page="setAccountPage" />
       </div>
     </section>
 

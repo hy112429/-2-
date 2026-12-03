@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useAppRefresh } from '../utils/app_refresh'
 
@@ -77,10 +78,12 @@ const targets = ref<Target[]>([])
 const accountId = ref(0)
 const qianchuanAccountId = ref(0)
 const candidates = ref<PlanCandidate[]>([])
+const candidatePage = useProductListPage(candidates)
+const { items: visibleCandidates, bind: candidatePager, list: candidateList } = candidatePage
 const plans = ref<PlanJob[]>([])
 const planTotal = ref(0)
 const planPage = ref(1)
-const planPageSize = 20
+const planPageSize = ref(20)
 const planStatus = ref('')
 const supplements = ref<PlanSupplement[]>([])
 const loading = ref(false)
@@ -120,7 +123,16 @@ const selectedAccountName = computed(() => activeAccounts.value.find(row => row.
 const selectedQcName = computed(() => selectedBinding.value?.qc_name || selectedBinding.value?.qc_id || `千川账户 ${qianchuanAccountId.value}`)
 const visiblePlans = computed(() => plans.value.filter(row =>
   row.account_id === accountId.value && row.qianchuan_account_id === qianchuanAccountId.value))
-const planPageCount = computed(() => Math.max(1, Math.ceil(planTotal.value / planPageSize)))
+const supplementsByPlan = computed(() => {
+  const grouped = new Map<number, PlanSupplement[]>()
+  for (const row of visibleSupplements.value) {
+    const items = grouped.get(row.plan_job_id) ?? []
+    items.push(row)
+    grouped.set(row.plan_job_id, items)
+  }
+  return grouped
+})
+const planPageCount = computed(() => Math.max(1, Math.ceil(planTotal.value / planPageSize.value)))
 const visibleSupplements = computed(() => supplements.value.filter(row =>
   row.account_id === accountId.value && row.qianchuan_account_id === qianchuanAccountId.value))
 
@@ -218,6 +230,25 @@ async function loadTargets(): Promise<void> {
   if (!activeAccounts.value.some(row => row.id === accountId.value)) accountId.value = activeAccounts.value[0]?.id ?? 0
 }
 
+let planPageRequest = 0
+async function refreshPlanPage(): Promise<void> {
+  const request = ++planPageRequest
+  const account = accountId.value
+  const qianchuanAccount = qianchuanAccountId.value
+  if (!selectedBinding.value) return
+  const result = checked(await window.api.qianchuan.planJobs({
+    qianchuanAccountId: qianchuanAccount,
+    accountId: account,
+    status: planStatus.value,
+    offset: (planPage.value - 1) * planPageSize.value,
+    limit: planPageSize.value
+  }))
+  if (request !== planPageRequest || account !== accountId.value || qianchuanAccount !== qianchuanAccountId.value) return
+  plans.value = rows<PlanJob>(result)
+  planTotal.value = Number(result.total ?? plans.value.length)
+  if (planPage.value > planPageCount.value) planPage.value = planPageCount.value
+}
+
 async function refreshPlanData(updateSettings = true): Promise<void> {
   if (!accountId.value || !qianchuanAccountId.value || !selectedBinding.value) {
     candidates.value = []
@@ -226,18 +257,15 @@ async function refreshPlanData(updateSettings = true): Promise<void> {
     planTotal.value = 0
     return
   }
-  const [config, history, extra, candidateResult] = await Promise.all([
-    window.api.qianchuan.planSettings(qianchuanAccountId.value),
-    window.api.qianchuan.planJobs({
-      qianchuanAccountId: qianchuanAccountId.value,
-      accountId: accountId.value,
-      status: planStatus.value,
-      offset: (planPage.value - 1) * planPageSize,
-      limit: planPageSize
-    }),
+  const account = accountId.value
+  const qianchuanAccount = qianchuanAccountId.value
+  const [config, , extra, candidateResult] = await Promise.all([
+    window.api.qianchuan.planSettings(qianchuanAccount),
+    refreshPlanPage(),
     window.api.qianchuan.planSupplements(),
-    window.api.qianchuan.planCandidates({ accountId: accountId.value, qianchuanAccountId: qianchuanAccountId.value })
+    window.api.qianchuan.planCandidates({ accountId: account, qianchuanAccountId: qianchuanAccount })
   ])
+  if (account !== accountId.value || qianchuanAccount !== qianchuanAccountId.value) return
   const saved = checked(config).settings as Record<string, unknown>
   if (updateSettings && !settingsDirty.value) {
     settings.enabled = Number(saved.enabled ?? 0) === 1
@@ -246,12 +274,6 @@ async function refreshPlanData(updateSettings = true): Promise<void> {
     settings.longRunning = Number(saved.long_running ?? 1) !== 0
     settings.smartCoupon = Number(saved.smart_coupon ?? 1) !== 0
     settings.aigcEnabled = Number(saved.aigc_enabled ?? 0) === 1
-  }
-  const historyData = checked(history)
-  plans.value = rows<PlanJob>(historyData)
-  planTotal.value = Number(historyData.total ?? plans.value.length)
-  if (planPage.value > planPageCount.value) {
-    planPage.value = planPageCount.value
   }
   supplements.value = rows<PlanSupplement>(checked(extra))
   candidates.value = rows<PlanCandidate>(checked(candidateResult))
@@ -385,11 +407,14 @@ watch(qianchuanAccountId, () => {
   planPage.value = 1
   void refreshPlanData().catch(error => { message.value = String(error) })
 })
+function reloadPlanPage(): void {
+  void refreshPlanPage().catch(error => { message.value = String(error) })
+}
 watch(planStatus, () => {
-  planPage.value = 1
-  void refreshPlanData(false).catch(error => { message.value = String(error) })
+  if (planPage.value === 1) reloadPlanPage()
+  else planPage.value = 1
 })
-watch(planPage, () => { void refreshPlanData(false).catch(error => { message.value = String(error) }) })
+watch([planPage, planPageSize], reloadPlanPage)
 let refreshTimer: ReturnType<typeof setInterval> | null = null
 useAppRefresh(() => refresh())
 onMounted(() => {
@@ -448,17 +473,19 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
     <template v-else>
       <section v-if="!props.showCandidates" class="card plans-list-panel" aria-label="计划列表" data-workspace-section="qc-plan-list">
         <div v-if="!visiblePlans.length" class="empty-state">{{ loading ? '正在读取计划…' : '暂无计划任务。' }}</div>
-        <div v-else :key="[accountId, qianchuanAccountId, planPage, planStatus].join(':')" class="plan-list plans-scroll" tabindex="0" aria-label="计划记录">
-          <article v-for="plan in visiblePlans" :key="plan.id" class="plan-row">
+        <div v-else :key="[accountId, qianchuanAccountId, planPage, planPageSize, planStatus].join(':')" class="plan-list plans-scroll" tabindex="0" aria-label="计划记录">
+          <article v-for="plan in visiblePlans" :key="plan.id" class="plan-row product-list-lazy-row">
             <div class="plan-info">
               <div class="plan-title"><strong>{{ plan.product_name || plan.plan_name }}</strong><span class="status" :class="plan.status">{{ statusText(plan.status) }}</span></div>
-              <small>{{ activeAccounts.find(row => row.id === plan.account_id)?.name || `账号 ${plan.account_id}` }} · 千川广告主 {{ plan.advertiser_id }}</small>
-              <small>{{ plan.plan_name }} · 控成本投放 · 预算 {{ displayedBudget(plan) }} · {{ plan.schedule_state === 'scheduled' ? '定时任务' : plan.schedule_state === 'confirm_required' ? '定时待确认' : plan.creation_source === 'manual' ? '手动任务' : '自动任务' }}</small>
-              <small>商品 {{ plan.product_id }} · 佣金率 {{ plan.commission_rate }}% · 保本 ROI {{ Number(plan.roi_target).toFixed(2) }} · 任务 #{{ plan.id }}<template v-if="plan.remote_plan_id"> · 千川计划 ID {{ plan.remote_plan_id }}</template></small>
-              <small v-if="planMaterialIds(plan).length">{{ planMaterialLabel(plan) }}：{{ planMaterialIds(plan).join('、') }}</small>
+              <small>商品 {{ plan.product_id }} · {{ activeAccounts.find(row => row.id === plan.account_id)?.name || `账号 ${plan.account_id}` }} · 广告主 {{ plan.advertiser_id }}<template v-if="plan.remote_plan_id"> · 计划 ID {{ plan.remote_plan_id }}</template></small>
+              <small>预算 {{ displayedBudget(plan) }} · 保本 ROI {{ Number(plan.roi_target).toFixed(2) }} · 佣金率 {{ plan.commission_rate }}%<template v-if="plan.schedule_state"> · {{ scheduleLabel(plan) }}</template></small>
+              <details class="plan-row-detail">
+                <summary>计划详情 · #{{ plan.id }}</summary>
+                <small>{{ plan.plan_name }} · 控成本投放 · {{ plan.schedule_state === 'scheduled' ? '定时任务' : plan.schedule_state === 'confirm_required' ? '定时待确认' : plan.creation_source === 'manual' ? '手动任务' : '自动任务' }}</small>
+                <small v-if="planMaterialIds(plan).length">{{ planMaterialLabel(plan) }}：{{ planMaterialIds(plan).join('、') }}</small>
+              </details>
               <small v-if="plan.reason" class="reason">{{ plan.reason }}</small>
-              <small v-if="plan.schedule_state" class="schedule-tag">{{ scheduleLabel(plan) }}</small>
-              <small v-for="extra in visibleSupplements.filter(row => row.plan_job_id === plan.id)" :key="extra.id" :class="{ reason: ['blocked', 'needs_review'].includes(extra.status) }">{{ supplementStatusText(extra.status) }}<template v-if="extra.status === 'scheduled'"> · {{ extra.scheduled_at.replace('T', ' ') }}</template><template v-if="extra.reason"> · {{ extra.reason }}</template></small>
+              <small v-for="extra in supplementsByPlan.get(plan.id) ?? []" :key="extra.id" :class="{ reason: ['blocked', 'needs_review'].includes(extra.status) }">{{ supplementStatusText(extra.status) }}<template v-if="extra.status === 'scheduled'"> · {{ extra.scheduled_at.replace('T', ' ') }}</template><template v-if="extra.reason"> · {{ extra.reason }}</template></small>
             </div>
             <div class="row-actions">
               <button v-if="canEditSchedule(plan)" class="btn" :disabled="busy" @click="openSchedule(plan.publish_queue_id, plan.qianchuan_account_id, plan.scheduled_at)">{{ plan.schedule_state === 'confirm_required' ? '重新确认定时' : plan.schedule_state === 'scheduled' ? '修改时间' : '定时发布' }}</button>
@@ -470,15 +497,15 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
             </div>
           </article>
         </div>
-        <div v-if="planTotal" class="pagination"><span>共 {{ planTotal }} 条 · 第 {{ planPage }} / {{ planPageCount }} 页</span><button class="btn" :disabled="planPage <= 1 || busy" @click="planPage--">上一页</button><button class="btn" :disabled="planPage >= planPageCount || busy" @click="planPage++">下一页</button></div>
+        <ProductListPageSize label="计划列表" :page="planPage" :size="planPageSize" :total="planTotal" :disabled="busy || loading" @update:size="planPageSize = $event; planPage = 1" @update:page="planPage = $event" />
       </section>
       <section v-else class="card plans-list-panel" aria-label="待建计划商品" data-workspace-section="qc-new-plan">
         <p class="candidate-plan-note">{{ candidates.length }} 件 · 生成待发布计划只保存草稿。确认定时后，到点且条件就绪时自动提交。</p>
-        <div class="plans-scroll" tabindex="0" aria-label="待建计划商品列表">
+        <div ref="candidateList" class="plans-scroll" tabindex="0" aria-label="待建计划商品列表">
           <div v-if="loading" class="empty-state">正在读取可创建的商品…</div>
           <div v-else-if="!candidates.length" class="empty-state">暂无已发布且绑定当前千川账户的商品。</div>
           <div v-else class="candidate-list">
-            <article v-for="candidate in candidates" :key="candidate.publishQueueId" class="candidate">
+            <article v-for="candidate in visibleCandidates" :key="candidate.publishQueueId" class="candidate product-list-lazy-row">
               <div class="candidate-select">
                 <span><strong>{{ candidate.productName || `商品 ${candidate.productId}` }}</strong><small>{{ selectedAccountName }} · 千川广告主 {{ candidate.advertiserId }} · 商品 ID {{ candidate.productId }} · {{ candidate.videoSource === 'my_video' ? '计划页核对我的视频' : `${candidate.materialCount} 条可用已上传视频` }}</small><small v-if="candidate.remoteMaterialIds.length && candidate.videoSource !== 'my_video'">素材 ID：{{ candidate.remoteMaterialIds.join('、') }}</small><small v-if="candidate.canCreate">日预算 {{ candidate.dailyBudgetYuan }} 元 · 佣金率 {{ candidate.commissionRate }}% · 保本 ROI {{ Number(candidate.roiTarget).toFixed(2) }}</small><small v-else class="reason">{{ candidate.reason }}</small></span>
               </div>
@@ -490,6 +517,7 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
             </article>
           </div>
         </div>
+        <ProductListPageSize label="待建计划商品" v-bind="candidatePager" @update:size="candidatePage.setSize" @update:page="candidatePage.setPage" />
       </section>
     </template>
     <div v-if="scheduleDialog" class="schedule-mask" @click.self="!busy && (scheduleDialog = null)" @keydown.esc.stop="!busy && (scheduleDialog = null)">
@@ -561,13 +589,22 @@ select,input[type=number]{min-height:34px;min-width:210px;border:1px solid var(-
 .notice, .empty-state { border-radius: var(--radius-control); }
 .schedule-mask { z-index: 1200; }
 .plans-page > :not(.plans-list-panel) { flex-shrink: 0; }
-.plans-page > .toolbar { align-items: end; gap: 6px 10px; padding: 7px 10px; }
+.plans-page > .toolbar { align-items:center; gap:4px 8px; padding:4px 8px; }
 .plans-page > .toolbar label { flex-direction: row; align-items: center; }
-.plans-page > .toolbar select { min-width: 100px; max-width: 220px; }
-.plans-list-panel { display: flex; flex: 1 1 auto; flex-direction: column; gap: 6px; min-height: 0; overflow: hidden; padding: 8px 10px; }
+.plans-page > .toolbar select { min-width:90px; max-width:210px; min-height:28px; padding:3px 6px; }
+.plans-page > .toolbar .btn, .plans-list-panel .btn { min-height:28px; padding:3px 8px; }
+.plans-list-panel { display:flex; flex:1 1 auto; flex-direction:column; gap:4px; min-height:0; overflow:hidden; padding:5px 7px; }
 .plans-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
 .plans-scroll .candidate, .plans-scroll > .plan-row { flex-shrink: 0; }
-.plans-scroll .candidate-list, .plan-list.plans-scroll { margin: 0; }
+.plans-scroll .candidate-list, .plan-list.plans-scroll { margin:0; gap:4px; }
+.plans-scroll .candidate, .plans-scroll .plan-row { padding:5px 7px; gap:5px 8px; }
+.plans-scroll .plan-info, .plans-scroll .candidate-select span { gap:2px; }
+.plans-scroll .plan-title { display:flex; align-items:center; flex-wrap:wrap; gap:3px 6px; }
+.plans-scroll .plan-title strong, .plans-scroll .candidate-select strong { overflow-wrap:anywhere; }
+.plans-scroll .row-actions { gap:4px; flex-wrap:wrap; }
+.plan-row-detail summary { width:fit-content; cursor:pointer; color:var(--brand); font-size:11px; }
+.plan-row-detail small { padding-inline-start:4px; }
+.plans-list-panel .empty-state { padding:8px 10px; }
 .plans-list-panel .pagination { flex: 0 0 auto; margin: 0; }
 .candidate-plan-note { margin: 0; color: var(--text-muted); font-size: 12px; }
 </style>

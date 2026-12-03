@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -53,7 +54,7 @@ const categories = ref<string[]>([])
 const filter = reactive({ account: '', productId: '', tag: '', date: '', status: 'ready' })
 const selected = ref<Set<number>>(new Set())
 const viewMode = ref<'all' | 'account'>('all')
-const assetPage = ref(1)
+
 const gridWrap = ref<HTMLElement | null>(null)
 const scanning = ref(false)
 const notice = ref('')
@@ -80,12 +81,15 @@ const downloadRows = computed(() => {
 })
 const thumbMap = reactive<Record<number, string>>({})
 const UNASSIGNED_ACCOUNT = '__unassigned__'
-const assetPageCount = computed(() => Math.max(1, Math.ceil(assets.value.length / ASSET_PAGE_SIZE)))
-const pageAssets = computed(() => assets.value.slice((assetPage.value - 1) * ASSET_PAGE_SIZE, assetPage.value * ASSET_PAGE_SIZE))
+const assetPager = useProductListPage(assets, ASSET_PAGE_SIZE)
+const { items: pageAssets, bind: assetPage } = assetPager
+const downloadPager = useProductListPage(downloadRows)
+const { items: visibleDownloads, bind: downloadPage, list: downloadList } = downloadPager
 const thumbLoading = new Set<number>()
 const thumbTargets = new Map<number, Element>()
 let thumbObserver: IntersectionObserver | null = null
 
+const assetsById = computed(() => new Map(assets.value.map(row => [row.id, row])))
 const groupedAssets = computed(() => {
   const grouped = new Map<string, AssetRow[]>()
   for (const asset of pageAssets.value) {
@@ -146,7 +150,7 @@ function runCli(args: string[], onStage?: (s: string, p: number) => void): Promi
 // ---------------------------------------------------------------- 数据加载
 
 async function loadList(): Promise<void> {
-  const args = ['--db', DB_PATH, '--root', ROOT, 'list', '--limit', '500']
+  const args = ['--db', DB_PATH, '--root', ROOT, 'list', '--all-rows']
   if (filter.account) args.push('--account', filter.account)
   if (filter.productId.trim()) args.push('--product-id', filter.productId.trim())
   if (filter.tag) args.push('--tag', filter.tag)
@@ -155,7 +159,6 @@ async function loadList(): Promise<void> {
   const data = await runCli(args)
   assets.value = (data.rows ?? []) as AssetRow[]
   accountCounts.value = (data.account_counts ?? []) as AccountAssetCount[]
-  assetPage.value = Math.min(assetPage.value, assetPageCount.value)
 }
 
 async function loadAccountNames(): Promise<void> {
@@ -201,7 +204,7 @@ function registerThumbTarget(asset: AssetRow, target: unknown): void {
       const id = Number((entry.target as HTMLElement).dataset.assetId)
       thumbObserver?.unobserve(entry.target)
       thumbTargets.delete(id)
-      const visibleAsset = assets.value.find((row) => row.id === id)
+      const visibleAsset = assetsById.value.get(id)
       if (visibleAsset) void loadThumb(visibleAsset)
     }
   }, { root: gridWrap.value, rootMargin: '160px' })
@@ -223,7 +226,7 @@ async function loadThumb(asset: AssetRow): Promise<void> {
 }
 
 function goToAssetPage(nextPage: number): void {
-  assetPage.value = Math.max(1, Math.min(assetPageCount.value, nextPage))
+  assetPager.setPage(nextPage)
   gridWrap.value?.scrollTo({ top: 0 })
 }
 
@@ -301,7 +304,7 @@ async function confirmSelectedWebSource(): Promise<void> {
 
 function applyFilter(): void {
   selected.value = new Set()
-  assetPage.value = 1
+  goToAssetPage(1)
   void refresh()
 }
 
@@ -453,10 +456,10 @@ onBeforeUnmount(() => {
         <span>待重试 <b>{{ downloadSummary.retry }}</b></span>
       </div>
       <p v-if="downloadError" class="notice" role="status">{{ downloadError }}</p>
-      <div class="grid-wrap download-list" aria-label="自动素材下载">
+      <div ref="downloadList" class="grid-wrap download-list" aria-label="自动素材下载">
         <p v-if="downloadsLoading" class="empty">正在读取下载进度…</p>
         <p v-else-if="!downloadRows.length && !downloadError" class="empty">本次会话暂无自动下载任务。</p>
-        <article v-for="row in downloadRows" :key="row.id" class="download-row">
+        <article v-for="row in visibleDownloads" :key="row.id" class="download-row product-list-lazy-row">
           <header class="download-row-head">
             <div>
               <strong>{{ row.accountName || `账号 ${row.accountId}` }}</strong>
@@ -478,6 +481,7 @@ onBeforeUnmount(() => {
           <p v-if="row.reason" class="download-reason">{{ row.reason }}</p>
         </article>
       </div>
+      <ProductListPageSize label="素材下载进度" v-bind="downloadPage" @update:size="downloadPager.setSize" @update:page="downloadPager.setPage" />
     </template>
 
     <!-- ---------- 工具栏 ---------- -->
@@ -550,7 +554,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-else-if="viewMode === 'all'" class="grid">
-        <div v-for="a in pageAssets" :key="a.id" class="card" :class="{ selected: selected.has(a.id) }">
+        <div v-for="a in pageAssets" :key="a.id" class="card product-list-lazy-row" :class="{ selected: selected.has(a.id) }">
           <div :ref="(el) => registerThumbTarget(a, el)" class="cover" role="button" tabindex="0" :aria-label="`${selected.has(a.id) ? '取消选择' : '选择'}素材 ${a.file_name}`" @click="toggleRow(a.id)" @keydown.enter.prevent="toggleRow(a.id)" @keydown.space.prevent="toggleRow(a.id)">
             <img v-if="thumbMap[a.id]" :src="thumbMap[a.id]" alt="" />
             <div v-else class="cover-ph">{{ a.file_name.slice(-3) }}</div>
@@ -614,13 +618,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <footer v-if="assetPane === 'library' && assets.length > ASSET_PAGE_SIZE" class="asset-pagination" aria-label="素材分页">
-      <span>第 {{ assetPage }} / {{ assetPageCount }} 页 · 每页 {{ ASSET_PAGE_SIZE }} 条</span>
-      <div>
-        <button class="btn" :disabled="assetPage <= 1" @click="goToAssetPage(assetPage - 1)">上一页</button>
-        <button class="btn" :disabled="assetPage >= assetPageCount" @click="goToAssetPage(assetPage + 1)">下一页</button>
-      </div>
-    </footer>
+    <ProductListPageSize v-if="assetPane === 'library'" label="素材库" v-bind="assetPage" @update:size="assetPager.setSize($event); goToAssetPage(1)" @update:page="goToAssetPage" />
   </section>
 </template>
 

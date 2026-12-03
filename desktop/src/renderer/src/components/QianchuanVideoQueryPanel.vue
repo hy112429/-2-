@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 
 type Video = { videoId: string; awemeItemId: string; title: string; url: string; duration: number | null; advertiserId: string; advertiserName: string }
@@ -21,6 +22,8 @@ const accountNames = ref<Record<string, string>>({})
 const callback = ref('http://127.0.0.1:8899/callback')
 const authBrowserPath = ref('')
 const videos = ref<Video[]>([])
+const videoPage = useProductListPage(videos)
+const { items: pageVideos, bind: videoPager, list: videoList, start: videoStart } = videoPage
 const queryTargets = ref<SearchTarget[]>([])
 const hasMore = ref(false)
 const busy = ref(false)
@@ -396,11 +399,14 @@ onBeforeUnmount(() => { stopAuthPoll(); offEngine?.() })
       <p v-if="authorizedIdentitySummary" class="hint">本次授权账户：{{ authorizedIdentitySummary }}</p>
     </details>
     <p class="hint">下载目录：{{ downloadDir }}</p>
-    <div v-for="(video, index) in videos" :key="`${video.videoId}-${index}`" class="qc-result">
-      <span class="qc-title"><strong :title="video.title || video.videoId || `视频 ${index + 1}`">{{ video.title || video.videoId || `视频 ${index + 1}` }}</strong><small class="qc-origin">{{ video.advertiserName }}</small></span>
+    <div ref="videoList" class="product-list-scroll" role="region" aria-label="千川商品视频" tabindex="0">
+    <div v-for="(video, index) in pageVideos" :key="`${video.videoId}-${index}`" class="qc-result product-list-lazy-row">
+      <span class="qc-title"><strong :title="video.title || video.videoId || `视频 ${videoStart + index + 1}`">{{ video.title || video.videoId || `视频 ${index + 1}` }}</strong><small class="qc-origin">{{ video.advertiserName }}</small></span>
       <span>{{ video.url ? '有视频地址' : '无视频地址' }}</span>
       <button :disabled="!video.url || !!activeDownload" @click="download(video)">下载验证</button>
     </div>
+    </div>
+    <ProductListPageSize label="千川商品视频" v-bind="videoPager" @update:size="videoPage.setSize" @update:page="videoPage.setPage" />
     <div v-if="videos.some((video) => video.url)" class="qc-result-actions">
       <button :disabled="!!activeDownload" @click="downloadAll">下载全部已采集视频（{{ videos.filter((video) => video.url).length }}）</button>
     </div>

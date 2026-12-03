@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage, useProductTableChunks } from './ProductListPageSize.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -34,9 +35,10 @@ const STATUS_LABELS: Record<ProductState, string> = {
   published: '已发布',
   uploaded: '已上传'
 }
-const PAGE_SIZES = [10, 20, 30, 40, 50, 80, 100]
 
 const rows = ref<ProductRow[]>([])
+const { chunks, visible: visibleChunks, vProductChunk } = useProductTableChunks(rows, 64)
+let listRequest = 0
 const accounts = ref<AccountOption[]>([])
 const total = ref(0)
 const page = ref(1)
@@ -54,6 +56,9 @@ const editing = ref<ProductRow | null>(null)
 const editDraft = reactive<ProductDraft>({ title: '', sku: '', categoryText: '' })
 const materialProduct = ref<ProductRow | null>(null)
 const materialRecords = ref<MaterialRecord[]>([])
+const materialPage = useProductListPage(materialRecords)
+const { items: visibleMaterials, bind: materialPager, list: materialList } = materialPage
+watch(materialProduct, () => materialPage.setPage(1))
 const materialLoading = ref(false)
 const materialError = ref('')
 const materialRefreshingId = ref(0)
@@ -139,6 +144,7 @@ async function refreshMaterialRecord(record: MaterialRecord): Promise<void> {
 }
 
 async function load(): Promise<void> {
+  const request = ++listRequest
   loading.value = true
   try {
     const result = await window.api.productList.list({
@@ -148,17 +154,19 @@ async function load(): Promise<void> {
       limit: pageSize.value,
       offset: (page.value - 1) * pageSize.value
     })
+    if (request !== listRequest) return
     rows.value = result.rows as ProductRow[]
     total.value = result.total
     accounts.value = result.accounts
     const visibleKeys = new Set(rows.value.map(rowKey))
     selectedKeys.value = new Set([...selectedKeys.value].filter((key) => visibleKeys.has(key)))
   } catch (error) {
+    if (request !== listRequest) return
     noticeError.value = true
     notice.value = `商品列表读取失败：${String(error)}`
     notifyGlobal(notice.value, 'error')
   } finally {
-    loading.value = false
+    if (request === listRequest) loading.value = false
   }
 }
 
@@ -426,6 +434,10 @@ async function addAllPending(): Promise<void> {
 }
 
 function goPage(next: number): void { page.value = Math.max(1, Math.min(pageCount.value, next)); void load() }
+function applyPageSize(size: number): void {
+  if (size === pageSize.value) goPage(1)
+  else pageSize.value = size
+}
 
 useAppRefresh(() => load())
 onMounted(() => { void load() })
@@ -473,33 +485,25 @@ onMounted(() => { void load() })
           <strong>商品记录</strong><span>{{ pageLabel }}</span>
           <span v-if="selectedRows.length">已选 {{ selectedRows.length }} 件</span>
         </div>
-        <nav class="pagination" aria-label="商品列表分页">
-          <label>每页
-            <select v-model.number="pageSize">
-              <option v-for="size in PAGE_SIZES" :key="size" :value="size">{{ size }} 条</option>
-            </select>
-          </label>
-          <button class="btn" :disabled="page <= 1 || loading" @click="goPage(page - 1)">上一页</button>
-          <span>第 {{ page }} / {{ pageCount }} 页</span>
-          <button class="btn" :disabled="page >= pageCount || loading" @click="goPage(page + 1)">下一页</button>
-        </nav>
       </div>
-      <div :key="[accountFilter, statusFilter, page, searchText].join(':')" class="table-scroll" role="region" aria-label="商品列表，可横向和纵向滚动" tabindex="0" data-workspace-section="product-list">
-        <table>
+      <div :key="[accountFilter, statusFilter, page, pageSize, searchText].join(':')" class="table-scroll" role="region" aria-label="商品列表，可横向和纵向滚动" tabindex="0" data-workspace-section="product-list">
+        <table :aria-rowcount="rows.length + 1">
           <thead>
             <tr>
-              <th scope="col" class="check-col"><input type="checkbox" aria-label="选择本页商品" :checked="allVisibleSelected" :disabled="loading || !rows.length" @change="toggleVisible"></th>
+              <th scope="col" class="check-col"><input type="checkbox" aria-label="选择本页商品" :title="pageSize > 100 ? '批量全选需要每页 100 条以内' : undefined" :checked="allVisibleSelected" :disabled="loading || pageSize > 100 || !rows.length" @change="toggleVisible"></th>
               <th scope="col">商品与账号</th><th scope="col">状态</th><th scope="col" class="code-col">推广 ID</th>
               <th scope="col">最后更新</th><th scope="col" class="action-col">操作</th>
             </tr>
           </thead>
-          <tbody v-if="!loading && rows.length">
-            <tr v-for="row in rows" :key="rowKey(row)">
+          <template v-if="!loading && rows.length">
+          <tbody v-for="chunk in chunks" :key="chunk.index" v-product-chunk="chunk.index">
+            <template v-if="rows.length <= 100 || visibleChunks.has(chunk.index)">
+            <tr v-for="(row, rowIndex) in chunk.rows" :key="rowKey(row)" :aria-rowindex="chunk.start + rowIndex + 2">
               <td><input type="checkbox" :aria-label="'选择商品 ' + row.productId" :checked="selectedKeys.has(rowKey(row))" @change="toggleRow(row)" /></td>
               <td>
                 <div class="product-cell">
                   <div class="thumb">
-                    <img v-if="row.coverUrl" :src="row.coverUrl" :alt="row.title" @error="($event.target as HTMLImageElement).style.display='none'" />
+                    <img v-if="row.coverUrl" loading="lazy" :src="row.coverUrl" :alt="row.title" @error="($event.target as HTMLImageElement).style.display='none'" />
                     <span v-else>商品</span>
                   </div>
                   <div class="product-copy">
@@ -536,7 +540,10 @@ onMounted(() => { void load() })
                 </details>
               </td>
             </tr>
+            </template>
+            <tr v-else aria-hidden="true"><td colspan="6" class="table-row-space" :style="{ height: chunk.height + 'px' }" /></tr>
           </tbody>
+          </template>
           <tbody v-else-if="!loading">
             <tr><td colspan="6" class="empty-state"><div class="empty-state-content">
               <strong>{{ accountFilter || statusFilter || searchText.trim() ? '没有符合筛选条件的商品' : '还没有商品记录' }}</strong>
@@ -546,6 +553,7 @@ onMounted(() => { void load() })
           <tbody v-else><tr><td colspan="6" class="loading-state">正在读取商品列表…</td></tr></tbody>
         </table>
       </div>
+      <ProductListPageSize label="商品列表" :page="page" :size="pageSize" :total="total" :disabled="loading" @update:size="applyPageSize" @update:page="goPage" />
     </div>
 
     <div v-if="materialProduct" class="modal-backdrop" @click.self="materialProduct = null">
@@ -556,12 +564,13 @@ onMounted(() => { void load() })
         <p v-if="materialError" class="notice error">{{ materialError }}</p>
         <p v-if="materialLoading" class="material-empty">正在读取素材状态…</p>
         <p v-else-if="!materialRecords.length" class="material-empty">暂未找到该商品的千川上传记录。</p>
-        <div v-else class="material-list">
-          <article v-for="record in materialRecords" :key="record.id" class="material-record">
+        <div v-else ref="materialList" class="material-list">
+          <article v-for="record in visibleMaterials" :key="record.id" class="material-record product-list-lazy-row">
             <div class="material-record-title"><strong :title="record.materialName">{{ record.materialName }}</strong><span class="quality-pill" :class="{ moved: materialQuality(record) === '搬运', first: materialQuality(record) === '首发' }">{{ materialQuality(record) }}</span></div>
             <div class="material-meta"><span>素材 ID：{{ record.remoteMaterialId }}</span><span>审核：{{ platformStatus(record.reviewStatus, record.evaluationCheckedAt) }}</span><span>核对：{{ displayDate(record.evaluationCheckedAt) }}</span><button class="text-button" :disabled="materialRefreshingId === record.id" @click="refreshMaterialRecord(record)">{{ materialRefreshingId === record.id ? '查询中…' : '查询平台' }}</button></div>
           </article>
         </div>
+        <ProductListPageSize label="商品素材质量" v-bind="materialPager" @update:size="materialPage.setSize" @update:page="materialPage.setPage" />
       </section>
     </div>
 
@@ -646,6 +655,7 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .pagination { display:flex; align-items:center; justify-content:flex-start; flex-wrap:wrap; gap:7px; color:var(--text-muted); font-size:11px; }
 .pagination label { flex-direction:row; align-items:center; }
 .table-scroll input[type="checkbox"] { height:15px; min-height:0; width:15px; min-width:0; margin:0; padding:0; }
+.table-row-space { border:0; padding:0; }
 .table-scroll tbody tr:nth-child(even) { background:var(--bg-app); }
 .table-scroll tbody tr:hover { background:var(--surface-muted); }
 .pagination select { min-width:84px; height:29px; }

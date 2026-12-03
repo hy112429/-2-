@@ -270,14 +270,16 @@ def get_product(db_path: Path, product_id: str) -> Dict[str, Any]:
     return {"ok": True, "found": product is not None, "product": product}
 
 
-def list_products(db_path: Path, limit: int) -> Dict[str, Any]:
+def list_products(db_path: Path, limit: int, all_rows: bool = False) -> Dict[str, Any]:
     with connect(db_path) as connection:
         rows = connection.execute(
             "SELECT * FROM baiying_products ORDER BY captured_at DESC, product_id LIMIT ?",
-            (max(limit * 5, limit),),
+            (-1 if all_rows else max(limit * 5, limit),),
         ).fetchall()
         words = global_banned_words(connection)
-    products = [row_to_dict(row) for row in rows if not ban_match(row["title"], words)][:limit]
+    products = [row_to_dict(row) for row in rows if not ban_match(row["title"], words)]
+    if not all_rows:
+        products = products[:limit]
     return {"ok": True, "count": len(products), "products": products}
 
 
@@ -318,6 +320,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     p_list = sub.add_parser("list", help="列出缓存商品")
     p_list.add_argument("--limit", type=int, default=50)
+    p_list.add_argument("--all-rows", action="store_true", help="读取本机展示列表的全部记录")
 
     sub.add_parser("count", help="缓存商品总数")
 
@@ -359,7 +362,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         elif args.command == "get":
             payload = get_product(db_path, args.product_id)
         elif args.command == "list":
-            payload = list_products(db_path, args.limit)
+            payload = list_products(db_path, args.limit, args.all_rows)
         elif args.command == "count":
             payload = count_products(db_path)
         else:

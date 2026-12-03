@@ -778,7 +778,8 @@ export function registerPostPublishQianchuanMaterialIpc(): void {
     if (typeof value !== 'boolean') throw new Error('自动下视频开关值无效')
     return stateCommand('settings-set', '--enabled', value ? '1' : '0')
   })
-  ipcMain.handle('qianchuan:postPublish:runs', () => stateCommand('list', '--limit', '30'))
+  ipcMain.handle('qianchuan:postPublish:runs', (_event, allRows?: unknown) =>
+    allRows === true ? stateCommand('list', '--all-rows') : stateCommand('list', '--limit', '30'))
   ipcMain.handle('qianchuan:postPublish:checkTargets', (_event, queueIds: unknown, rawTarget: unknown) => {
     if (!Array.isArray(queueIds) || queueIds.length > 500) throw new Error('本轮发布任务列表无效')
     const ids = queueIds.map((id) => safeId(id, '发布队列 ID'))

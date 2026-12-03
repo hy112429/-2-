@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QianchuanOverviewView from './QianchuanOverviewView.vue'
 import QianchuanPlansView from './QianchuanPlansView.vue'
@@ -50,7 +51,11 @@ interface WorkflowJob {
 }
 interface WorkflowRun {
   publishQueueId: number
+  accountId: number
   productId: string
+  productName?: string
+  assetIds?: number[]
+  uploadJobIds?: number[]
   status: string
   reason?: string
   qianchuanAccountId?: number | null
@@ -75,6 +80,9 @@ interface WorkflowPlanJob {
   roi_target: number
   status: string
   schedule_state?: string
+  remote_plan_id?: string
+  plan_name?: string
+  reason?: string
 }
 
 interface ExecutionBinding extends WorkflowBinding {
@@ -205,6 +213,13 @@ const executionScopeKey = computed(() => JSON.stringify([
   productSearch.value.trim(), readyToStart.value, selectedBindings.value.map(targetOf)
 ]))
 const currentPreview = computed(() => executionPreview.value?.scopeKey === executionScopeKey.value ? executionPreview.value : null)
+const previewPage = useProductListPage(computed(() => currentPreview.value?.advertisers.flatMap(group => group.products) ?? []))
+const executionPage = useProductListPage(computed(() => executionGroups.value.flatMap(group => group.products)))
+const { bind: previewPager, list: previewList } = previewPage
+const { bind: executionPager, list: executionList } = executionPage
+const previewItems = computed(() => new Set(previewPage.items.value))
+const executionItems = computed(() => new Set(executionPage.items.value))
+watch(currentPreview, () => previewPage.setPage(1))
 const canStartPreviewedRun = computed(() => readyToStart.value && currentPreview.value?.advertisers.some(
   (advertiser) => advertiser.products.length > 0
 ))
@@ -373,10 +388,114 @@ async function requireTarget(binding: ExecutionBinding, queueId: number): Promis
   if (reason) throw new Error(reason)
 }
 
+const overviewTab = ref<'pending' | 'published'>('pending')
+const overviewLoading = ref(false)
+const overviewError = ref('')
+const overviewPlans = ref<WorkflowPlanJob[]>([])
+const overviewPublished = ref<WorkflowPlanJob[]>([])
+const overviewRuns = ref<WorkflowRun[]>([])
+const overviewAccountNames = ref<Record<number, string>>({})
+const overviewStatuses: Record<string, string> = {
+  ready: '待发布',
+  submitting: '发布中',
+  published: '待核验计划 ID',
+  blocked: '发布前停止',
+  needs_review: '待核查',
+  waiting_selection: '等待选品批次完成',
+  enqueued: '等待抖音回执',
+  running: '素材处理中',
+  disabled: '已关闭自动取素材',
+  blocked_auth: '等待千川授权',
+  blocked_binding: '等待账号绑定',
+  awaiting_upload: '等待素材上传',
+  needs_fill: '补充素材中',
+  candidate_exhausted: '素材候选已耗尽',
+  skipped_no_video: '暂无可下载视频',
+  skipped_quota: '素材额度已用完',
+  failed_query: '素材查询失败',
+  failed_download: '素材下载失败',
+  completed: '素材已备齐'
+}
+
+function hasVerifiedPlan(plan: WorkflowPlanJob): boolean {
+  return plan.status === 'published' && Boolean(plan.remote_plan_id?.trim())
+}
+
+const overviewRows = computed(() => {
+  const plans = overviewTab.value === 'published'
+    ? overviewPublished.value.filter(hasVerifiedPlan)
+    : overviewPlans.value.filter(plan => !hasVerifiedPlan(plan))
+  const items = plans.map(plan => ({
+    key: 'plan-' + plan.id,
+    name: plan.product_name || plan.plan_name || plan.product_id,
+    identity: [plan.product_id, overviewAccountNames.value[plan.account_id] || '账号 ' + plan.account_id,
+      plan.advertiser_id && '广告主 ' + plan.advertiser_id].filter(Boolean).join(' · '),
+    state: hasVerifiedPlan(plan) ? '已发布' : plan.schedule_state === 'scheduled'
+      ? '已排期' : overviewStatuses[plan.status] || plan.status,
+    detail: hasVerifiedPlan(plan) ? '计划 ID ' + plan.remote_plan_id : plan.reason || '',
+    metrics: Number(plan.daily_budget_yuan) > 0
+      ? '日预算 ' + plan.daily_budget_yuan + ' 元 · ROI ' + Number(plan.roi_target).toFixed(2) : ''
+  }))
+  if (overviewTab.value === 'published') return items
+
+  const existingPlans = new Set<string>()
+  for (const plan of overviewPlans.value) {
+    const key = `${plan.publish_queue_id}:${plan.account_id}`
+    existingPlans.add(key)
+    existingPlans.add(`${key}:${plan.qianchuan_account_id}`)
+  }
+  for (const run of overviewRuns.value) {
+    const key = `${run.publishQueueId}:${run.accountId}`
+    if (existingPlans.has(run.qianchuanAccountId ? `${key}:${run.qianchuanAccountId}` : key)) continue
+    items.push({
+      key: 'run-' + run.publishQueueId,
+      name: run.productName || run.productId,
+      identity: [run.productId, overviewAccountNames.value[run.accountId] || '账号 ' + run.accountId,
+        run.advertiserId && '广告主 ' + run.advertiserId].filter(Boolean).join(' · '),
+      state: overviewStatuses[run.status] || run.status,
+      detail: run.reason || '',
+      metrics: '素材 ' + (run.assetIds?.length ?? 0) + ' 条 · 上传任务 ' + (run.uploadJobIds?.length ?? 0) + ' 条'
+    })
+  }
+  return items
+})
+
+const overviewPage = useProductListPage(overviewRows)
+const { items: visibleOverviewRows, bind: overviewPager, list: overviewList } = overviewPage
+watch(overviewTab, () => overviewPage.setPage(1))
+
+async function loadOverview(): Promise<void> {
+  if (overviewLoading.value) return
+  overviewLoading.value = true
+  overviewError.value = ''
+  try {
+    const [plans, runs] = await Promise.all([
+      window.api.qianchuan.planJobs({ allRows: true }),
+      window.api.qianchuan.postPublishRuns(true)
+    ])
+    const loadedPlans = rows<WorkflowPlanJob>(checked(plans))
+    const loadedRuns = rows<WorkflowRun>(checked(runs))
+    overviewPlans.value = loadedPlans
+    overviewPublished.value = loadedPlans.filter(hasVerifiedPlan)
+    overviewRuns.value = loadedRuns
+  } catch (error) {
+    overviewError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    overviewLoading.value = false
+  }
+}
+
+watch(workflowView, (view) => { if (view === 'execution') void loadOverview() })
+watch(workflowBusy, (busy, wasBusy) => {
+  if (!busy && wasBusy && workflowView.value === 'execution') void loadOverview()
+})
+
 async function refreshBindingGate(): Promise<void> {
   try {
     const result = checked(await window.api.qianchuan.uploadTargets())
-    const active = rows<WorkflowBinding>(result).filter((row) => row.account_status === 'active')
+    const bindings = rows<WorkflowBinding>(result)
+    overviewAccountNames.value = Object.fromEntries(bindings.map(row => [row.account_id, row.account_name]))
+    const active = bindings.filter((row) => row.account_status === 'active')
     const bound = active.filter((row) => Number(row.qianchuan_account_id) > 0)
     const grouped = new Map<number, ExecutionAccountOption>()
     for (const row of bound.filter((item) => item.target_ready === true)) {
@@ -842,7 +961,12 @@ async function runWorkflow(): Promise<void> {
     workflowBusy.value = false
   }
 }
-useAppRefresh(() => refreshBindingGate())
+useAppRefresh(async () => {
+  await Promise.all([
+    refreshBindingGate(),
+    workflowView.value === 'execution' ? loadOverview() : Promise.resolve()
+  ])
+})
 onMounted(() => { void refreshBindingGate() })
 onBeforeUnmount(() => {
   workflowViewClosed = true
@@ -945,14 +1069,15 @@ onBeforeUnmount(() => {
               <small>预计金额为当前可建和待素材商品的计划日预算合计。实际提交前会再次列出计划、预算和 ROI 供确认。</small>
             </div>
           </header>
-          <details v-for="advertiser in currentPreview.advertisers" :key="advertiser.binding.qc_id" class="execution-group" :open="currentPreview.advertisers.length === 1">
+          <div ref="previewList" class="product-list-scroll" role="region" aria-label="本轮预览商品列表" tabindex="0">
+          <details v-for="advertiser in currentPreview.advertisers.filter(group => !group.products.length || group.products.some(item => previewItems.has(item)))" :key="advertiser.binding.qc_id" class="execution-group" :open="currentPreview.advertisers.length === 1">
             <summary>
               <strong>{{ advertiser.binding.qc_name || '千川广告主' }} · {{ advertiser.binding.qc_id }}</strong>
               <span>{{ advertiser.products.length }} 件商品 · {{ advertiser.readyCount }} 件已具备本地条件 · {{ advertiser.materialCount }} 件待素材</span>
               <span>预计 {{ advertiser.readyCount + advertiser.materialCount }} 条计划 · 日预算合计 {{ advertiser.estimatedDailyBudget.toLocaleString('zh-CN') }} 元</span>
             </summary>
             <p v-if="!advertiser.products.length" class="execution-empty">所选范围内没有已确认抖音发布的商品。</p>
-            <div v-for="item in advertiser.products" :key="item.candidate.publishQueueId" class="execution-product">
+            <div v-for="item in advertiser.products.filter(product => previewItems.has(product))" :key="item.candidate.publishQueueId" class="execution-product product-list-lazy-row">
               <div>
                 <strong>{{ item.candidate.productName || item.candidate.productId }}</strong>
                 <small>商品 ID {{ item.candidate.productId }} · {{ item.binding.account_name }} · 千川主体 {{ item.binding.principal_name || '#' + item.binding.principal_account_id }}</small>
@@ -966,6 +1091,8 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </details>
+          </div>
+          <ProductListPageSize label="本轮执行预览" v-bind="previewPager" @update:size="previewPage.setSize" @update:page="previewPage.setPage" />
         </section>
 
         <section v-if="executionGroups.length" class="execution-panel" aria-label="千川本轮执行进度">
@@ -981,14 +1108,15 @@ onBeforeUnmount(() => {
               {{ name }}
             </li>
           </ol>
-          <details v-for="group in executionGroups" :key="group.binding.account_id" class="execution-group">
+          <div ref="executionList" class="product-list-scroll" role="region" aria-label="本轮执行商品列表" tabindex="0">
+          <details v-for="group in executionGroups.filter(group => !group.products.length || group.products.some(item => executionItems.has(item)))" :key="group.binding.account_id" class="execution-group">
             <summary>
               <strong>{{ group.binding.account_name }}</strong>
               <span>{{ group.binding.qc_name || '千川账户' }} · {{ group.binding.qc_id }}</span>
               <span>{{ group.products.length }} 件商品 · 本轮发布 {{ group.published }} · 有阻断 {{ group.blocked }}</span>
             </summary>
             <p v-if="!group.products.length" class="execution-empty">本轮范围内没有可处理商品。</p>
-            <div v-for="item in group.products" :key="item.queueId" class="execution-product">
+            <div v-for="item in group.products.filter(product => executionItems.has(product))" :key="item.queueId" class="execution-product product-list-lazy-row">
               <div>
                 <strong>{{ item.name }}</strong>
                 <small>商品 ID {{ item.productId }} · 发布队列 #{{ item.queueId }}</small>
@@ -1003,8 +1131,40 @@ onBeforeUnmount(() => {
               </div>
             </div>
           </details>
+          </div>
+          <ProductListPageSize label="本轮执行进度" v-bind="executionPager" @update:size="executionPage.setSize" @update:page="executionPage.setPage" />
         </section>
 
+        <section class="execution-panel qc-overview" aria-labelledby="qc-overview-title">
+          <header class="execution-head qc-overview-head">
+            <h2 id="qc-overview-title">本机商品与计划</h2>
+            <div class="workflow-actions" role="group" aria-label="商品与计划状态">
+              <button class="btn" type="button" :aria-pressed="overviewTab === 'pending'" @click="overviewTab = 'pending'">待投放商品</button>
+              <button class="btn" type="button" :aria-pressed="overviewTab === 'published'" @click="overviewTab = 'published'">已发布计划</button>
+              <button class="btn" type="button" :disabled="overviewLoading" @click="loadOverview">{{ overviewLoading ? '读取中…' : '刷新列表' }}</button>
+            </div>
+          </header>
+          <p v-if="overviewError" class="preview-error" role="alert">读取本机商品与计划失败：{{ overviewError }}</p>
+          <p v-else-if="!overviewRows.length" class="execution-empty" role="status">
+            {{ overviewLoading ? '正在读取本机记录…' : overviewTab === 'pending' ? '暂无本机待投放记录。' : '暂无已回读计划 ID 的记录。' }}
+          </p>
+          <ul v-if="overviewRows.length" ref="overviewList" class="qc-overview-rows product-list-scroll" tabindex="0" :aria-label="overviewTab === 'pending' ? '待投放商品列表' : '已发布计划列表'">
+            <li v-for="row in visibleOverviewRows" :key="row.key" class="execution-product qc-overview-row product-list-lazy-row">
+              <div>
+                <strong :title="row.name">{{ row.name }}</strong>
+                <small>{{ row.identity }}</small>
+              </div>
+              <div>
+                <div class="qc-overview-state">
+                  <span class="execution-status" :class="{ published: overviewTab === 'published' }">{{ row.state }}</span>
+                  <span v-if="row.metrics" class="qc-overview-metrics">{{ row.metrics }}</span>
+                </div>
+                <small v-if="row.detail">{{ row.detail }}</small>
+              </div>
+            </li>
+          </ul>
+          <ProductListPageSize :label="overviewTab === 'pending' ? '待投放商品' : '已发布计划'" v-bind="overviewPager" @update:size="overviewPage.setSize" @update:page="overviewPage.setPage" />
+        </section>
       </div>
     </div>
 
@@ -1111,7 +1271,7 @@ onBeforeUnmount(() => {
 .qc-detail-dialog-head p { margin:4px 0 0; color:var(--text-muted); font-size:12px; line-height:1.45; }
 .qc-detail-dialog-actions { display:flex; flex:0 0 auto; align-items:center; gap:8px; }
 .qc-detail-dialog-content { display:flex; flex:1 1 auto; min-width:0; min-height:0; overflow:hidden; }
-.qc-detail-dialog-content > :deep(.qc-page) { flex:1 1 auto; height:100%; min-height:0; overflow:auto; padding:12px 16px 16px; }
+.qc-detail-dialog-content > :deep(.qc-page) { flex:1 1 auto; height:100%; min-height:0; overflow:hidden; padding:7px 10px 10px; }
 @media(max-width:760px){.qc-detail-dialog{inset:2vh 8px;width:calc(100vw - 16px);height:96vh}}
 .btn { min-height:32px; border:1px solid var(--border); border-radius:6px; padding:5px 11px; background:#fff; color:var(--text); cursor:pointer; font-size:12px; }
 .btn.primary { border-color:var(--brand); background:var(--brand); color:#fff; }
@@ -1130,11 +1290,28 @@ onBeforeUnmount(() => {
 .qc-settings-tabs button.active { border-color:var(--brand); background:var(--brand-soft); color:var(--brand); font-weight:600; }
 .qc-settings-content { display:flex; flex:1 1 auto; flex-direction:column; min-height:0; overflow:auto; padding:14px 18px 18px; }
 .qc-settings-empty { margin:0; padding:14px; border:1px solid var(--border); border-radius:var(--radius); background:var(--bg-app); color:var(--text-muted); font-size:13px; }
-.qianchuan-workflow { gap: 9px; padding: 3px 4px 10px; }
+.qianchuan-workflow { gap:6px; padding:2px 4px 6px; }
+.workflow-heading, .workflow-actions { gap:6px; }
+.workflow-heading h1 { line-height:1.25; }
+.workflow-heading .btn, .workflow-views .btn, .binding-gate .btn, .execution-head .btn { min-height:28px; padding:3px 9px; }
+.qc-execution-workspace { gap:5px; }
+.qc-overview { grid-template-columns:minmax(0,1fr); padding:0; }
+.qc-overview-head {
+  position:sticky; top:0; z-index:1; padding:6px 9px; background:var(--bg-panel);
+}
+.qc-overview-head .btn[aria-pressed="true"] { color:var(--brand); background:var(--brand-soft); border-color:var(--brand); }
+.qc-overview > .preview-error { padding:0 9px 6px; overflow-wrap:anywhere; }
+.qc-overview-rows { margin:0; padding:0; list-style:none; }
+.qc-overview-row { padding:6px 9px; }
+.qc-overview-row > div { min-width:0; }
+.qc-overview-row strong { display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.qc-overview-state { display:flex; flex-wrap:wrap; gap:2px 8px; }
+.qc-overview-metrics { color:var(--text-muted); }
 .workflow-heading h1 { font-size: 21px; letter-spacing: -.02em; }
 .workflow-feedback { border-color: var(--border); border-radius: var(--radius-control); background: var(--brand-soft); color: var(--brand); }
-.execution-panel { gap:8px; padding:9px 11px; }
-.binding-gate { padding:6px 9px; }
-.btn { min-height: 32px; border-radius: var(--radius-control); }
+.execution-panel { gap:6px; padding:6px 9px; }
+.execution-panel.qc-overview { gap:0; padding:0; }
+.binding-gate { padding:4px 8px; }
+.btn { min-height:30px; border-radius:var(--radius-control); }
 .btn.primary:hover:not(:disabled) { border-color: var(--brand-hover); background: var(--brand-hover); color: #fff; }
 </style>

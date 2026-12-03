@@ -39,7 +39,7 @@ export function registerProductListIpc(): void {
     }
     if (params.status) args.push('--status', String(params.status))
     if (params.query) args.push('--query', String(params.query).slice(0, 200))
-    args.push('--limit', String(Math.min(100, Math.max(1, Math.trunc(Number(params.limit) || 20)))))
+    args.push('--limit', String(Math.min(10000, Math.max(1, Math.trunc(Number(params.limit) || 20)))))
     args.push('--offset', String(Math.max(0, Math.trunc(Number(params.offset) || 0))))
     return runProductCommand(args)
   })

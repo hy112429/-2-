@@ -470,10 +470,10 @@ const qianchuan = {
 
   /** Step 17 上传队列：所有可写操作由主进程校验并落库。 */
   uploadTargets: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:upload:targets'),
-  eligibleAssets: (accountId: number): Promise<Record<string, unknown>> =>
-    ipcRenderer.invoke('qianchuan:upload:eligibleAssets', accountId),
-  uploadJobs: (accountId?: number): Promise<Record<string, unknown>> =>
-    ipcRenderer.invoke('qianchuan:upload:jobs', accountId),
+  eligibleAssets: (accountId: number, allRows = false): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:upload:eligibleAssets', accountId, allRows),
+  uploadJobs: (accountId?: number, allRows = false): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:upload:jobs', accountId, allRows),
   materialRecords: (params: { accountId: number; productId: string }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:upload:materialRecords', params),
   refreshMaterialStatus: (jobId: number): Promise<Record<string, unknown>> =>
@@ -497,7 +497,7 @@ const qianchuan = {
   postPublishSettings: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:settings'),
   setPostPublishEnabled: (enabled: boolean): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:postPublish:setEnabled', enabled),
-  postPublishRuns: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:runs'),
+  postPublishRuns: (allRows = false): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:runs', allRows),
   checkPostPublishTargets: (
     queueIds: number[], target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
   ): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:checkTargets', queueIds, target),
@@ -507,7 +507,7 @@ const qianchuan = {
   planSettings: (qcId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:settings', qcId),
   savePlanSettings: (params: { qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:saveSettings', toPlainIpcPayload(params)),
-  planJobs: (params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>> =>
+  planJobs: (params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:jobs', toPlainIpcPayload(params)),
   planLogs: (params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:logs', toPlainIpcPayload(params)),

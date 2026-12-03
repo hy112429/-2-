@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { parseProductListPageSize, useProductListPage } from './ProductListPageSize.vue'
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useAppRefresh } from '../utils/app_refresh'
 import BrowserPane from './BrowserPane.vue'
@@ -1389,8 +1390,6 @@ const activePoolSearch = ref('')
 const activePoolPage = ref(1)
 const activePoolPageSizeKey = 'touguang.activeCandidatePoolPageSize'
 const activePoolPageSize = ref(readActivePoolPageSize() ?? 20)
-const activePoolPageSizeInput = ref(String(activePoolPageSize.value))
-const activePoolPageSizeError = ref('')
 const activePoolList = ref<HTMLUListElement | null>(null)
 const activePoolFirstVisibleRow = ref(0)
 const activePoolRowHeight = 52
@@ -1413,25 +1412,12 @@ const activePoolWindow = computed(() => {
   return { start, items: activePoolPageItems.value.slice(start, end), trailingRows: count - end }
 })
 
-function parseActivePoolPageSize(value: string | null): number | null {
-  const text = value?.trim() ?? ''
-  const count = Number(text)
-  return /^\d+$/.test(text) && Number.isInteger(count) && count >= 1 && count <= 10000 ? count : null
-}
-
 function readActivePoolPageSize(): number | null {
-  try { return parseActivePoolPageSize(window.localStorage.getItem(activePoolPageSizeKey)) }
+  try { return parseProductListPageSize(window.localStorage.getItem(activePoolPageSizeKey) ?? '') }
   catch { return null }
 }
 
-function applyActivePoolPageSize(): void {
-  const count = parseActivePoolPageSize(activePoolPageSizeInput.value)
-  if (count === null) {
-    activePoolPageSizeError.value = '请输入 1–10000 的整数。'
-    return
-  }
-  activePoolPageSizeError.value = ''
-  activePoolPageSizeInput.value = String(count)
+function applyActivePoolPageSize(count: number): void {
   activePoolPageSize.value = count
   activePoolPage.value = 1
   resetActivePoolScroll()
@@ -1475,7 +1461,7 @@ const savedPoolItemsLoading = ref(false)
 const savedPoolItemsError = ref('')
 const savedPoolPage = ref(1)
 const savedPoolTotal = ref(0)
-const savedPoolPageSize = 20
+const savedPoolPageSize = ref(20)
 let savedPoolItemsRequest = 0
 const candidateDetails = ref<CandidateDetail | null>(null)
 const candidateDetailsCloseButton = ref<HTMLButtonElement | null>(null)
@@ -1492,7 +1478,7 @@ const candidateMetricLabels: Record<string, string> = {
 const candidateCategoryLevelLabels: Record<CategoryLevel, string> = {
   level1: '一级', level2: '二级', level3: '三级'
 }
-const savedPoolPageCount = computed(() => Math.max(1, Math.ceil(savedPoolTotal.value / savedPoolPageSize)))
+const savedPoolPageCount = computed(() => Math.max(1, Math.ceil(savedPoolTotal.value / savedPoolPageSize.value)))
 
 function candidateDetailValue(value: unknown, suffix = ''): string {
   if (value === null || value === undefined || value === '') return '未采集'
@@ -1610,8 +1596,8 @@ async function loadSavedPoolItems(page = 1): Promise<void> {
   savedPoolItemsError.value = ''
   try {
     const result = await runRecovery(['batch', 'pool-items', '--batch-id', batchId,
-      '--query', savedPoolAppliedSearch.value, '--limit', String(savedPoolPageSize),
-      '--offset', String((nextPage - 1) * savedPoolPageSize)])
+      '--query', savedPoolAppliedSearch.value, '--limit', String(savedPoolPageSize.value),
+      '--offset', String((nextPage - 1) * savedPoolPageSize.value)])
     if (request !== savedPoolItemsRequest || savedPoolBrowserBatchId.value !== batchId) return
     savedPoolItems.value = (Array.isArray(result.rows) ? result.rows : []).filter((item): item is CandidateDetail =>
       Boolean(item && typeof item === 'object' && typeof item.productId === 'string' && typeof item.title === 'string'))
@@ -2282,6 +2268,8 @@ function queueSelectionProgressUpdate(update: () => void): void {
   selectionProgressFlushTimer = window.setTimeout(flushSelectionProgressUpdate, 250)
 }
 const candidates = ref<SelectionCandidate[]>([])
+const previewPage = useProductListPage(candidates)
+const { items: visibleCandidates, bind: previewPager, list: previewList } = previewPage
 const categoryRecommendations = ref<Array<{ categoryId: string; highScoreCount: number; averageScore: number }>>([])
 const previewAccountId = ref<number | null>(null)
 const candidateSelectionCustomized = ref(false)
@@ -2325,8 +2313,6 @@ function showSelectionList(view: SelectionListView): void {
     const savedPageSize = readActivePoolPageSize()
     if (savedPageSize !== null && savedPageSize !== activePoolPageSize.value) {
       activePoolPageSize.value = savedPageSize
-      activePoolPageSizeInput.value = String(savedPageSize)
-      activePoolPageSizeError.value = ''
       activePoolPage.value = 1
       resetActivePoolScroll()
     }
@@ -10185,27 +10171,7 @@ onUnmounted(() => {
               :style="{ height: activePoolWindow.trailingRows * activePoolRowHeight + 'px' }"
             ></li>
           </ul>
-          <div v-if="activeQuotaPool?.rows.length" class="saved-pool-pagination">
-            <span aria-live="polite">
-              共 {{ activePoolFilteredItems.length }} 件
-              <template v-if="activePoolPageItems.length"> · 显示 {{ activePoolPageStart + 1 }}–{{ activePoolPageStart + activePoolPageItems.length }} 件</template>
-              · 第 {{ activePoolPage }}/{{ activePoolPageCount }} 页
-            </span>
-            <form class="active-pool-page-size" @submit.prevent="applyActivePoolPageSize">
-              <label>每页
-                <input
-                  v-model="activePoolPageSizeInput" type="text" inputmode="numeric" autocomplete="off"
-                  aria-label="每页条数（1 至 10000）" :aria-invalid="Boolean(activePoolPageSizeError)"
-                  @input="activePoolPageSizeError = ''"
-                >
-                条
-              </label>
-              <button class="btn" type="submit">应用</button>
-            </form>
-            <button class="btn" type="button" :disabled="activePoolPage <= 1" @click="activePoolPage -= 1">上一页</button>
-            <button class="btn" type="button" :disabled="activePoolPage >= activePoolPageCount" @click="activePoolPage += 1">下一页</button>
-          </div>
-          <p v-if="activePoolPageSizeError" class="active-pool-page-size-error" role="alert">{{ activePoolPageSizeError }}</p>
+          <ProductListPageSize label="当前候选" :size="activePoolPageSize" :page="activePoolPage" :total="activePoolFilteredItems.length" show-range @update:size="applyActivePoolPageSize" @update:page="activePoolPage = $event" />
         </section>
         <section v-if="selectionListView === 'history'" class="card saved-local-pools selection-list-panel" aria-label="本机已有候选池">
           <div class="selection-history-tools">
@@ -10252,28 +10218,24 @@ onUnmounted(() => {
           </article>
           </div>
           <template v-else>
-            <div :key="[savedPoolPage, savedPoolAppliedSearch].join(':')" class="selection-list-scroll" tabindex="0" aria-label="历史候选商品">
+            <div :key="[savedPoolPage, savedPoolPageSize, savedPoolAppliedSearch].join(':')" class="selection-list-scroll" tabindex="0" aria-label="历史候选商品">
                 <p v-if="savedPoolItemsLoading" class="hint" role="status">正在读取商品…</p>
                 <p v-if="savedPoolItemsError" class="error" role="alert">{{ savedPoolItemsError }}</p>
                 <p v-if="!savedPoolItemsLoading && !savedPoolItemsError && !savedPoolItems.length" class="hint">没有找到匹配的商品。</p>
                 <ul v-if="savedPoolItems.length" class="saved-pool-items">
-                  <li v-for="item in savedPoolItems" :key="item.productId">
+                  <li v-for="item in savedPoolItems" :key="item.productId" class="product-list-lazy-row">
                     <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
                       <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}{{ item.revalidationPending ? ' · 待重核' : '' }}</small>
                     </button>
                   </li>
                 </ul>
             </div>
-                <div v-if="savedPoolTotal > 0" class="saved-pool-pagination">
-                  <span>共 {{ savedPoolTotal }} 件 · 第 {{ savedPoolPage }}/{{ savedPoolPageCount }} 页</span>
-                  <button class="btn" type="button" :disabled="savedPoolItemsLoading || savedPoolPage <= 1" @click="loadSavedPoolItems(savedPoolPage - 1)">上一页</button>
-                  <button class="btn" type="button" :disabled="savedPoolItemsLoading || savedPoolPage >= savedPoolPageCount" @click="loadSavedPoolItems(savedPoolPage + 1)">下一页</button>
-                </div>
+            <ProductListPageSize label="历史候选" :size="savedPoolPageSize" :page="savedPoolPage" :total="savedPoolTotal" :disabled="savedPoolItemsLoading" @update:size="savedPoolPageSize = $event; loadSavedPoolItems(1)" @update:page="loadSavedPoolItems" />
           </template>
         </section>
         <section v-if="selectionListView === 'preview'" id="candidate-pool" class="card selection-list-panel" aria-label="预览候选商品">
           <p v-if="!candidates.length" class="selection-list-empty">{{ busy ? '正在读取候选商品…' : '暂无预览商品。点击「预览候选」读取。' }}</p>
-          <div v-else class="selection-list-scroll" tabindex="0" aria-label="预览候选商品列表">
+          <div v-else ref="previewList" class="selection-list-scroll" tabindex="0" aria-label="预览候选商品列表">
           <div v-if="categoryRecommendations.length" class="category-recommendations">
             <strong>系统重点类目推荐</strong>
             <span v-for="item in categoryRecommendations.slice(0, 3)" :key="item.categoryId" class="category-recommendation">
@@ -10286,12 +10248,13 @@ onUnmounted(() => {
               </span>
             </details>
           </div>
-          <div v-for="candidate in candidates" :key="candidate.productId" class="candidate-row">
+          <div v-for="candidate in visibleCandidates" :key="candidate.productId" class="candidate-row product-list-lazy-row">
             <input type="checkbox" :checked="candidate.selected" disabled>
             <span class="candidate-main"><b :title="candidate.title">{{ candidate.title }}</b><small>商品 ID：{{ candidate.productId }} · 月销：{{ candidate.monthSales ?? '平台未提供' }} · 佣金：{{ candidate.commissionRate ?? '平台未提供' }}% · 体验分：{{ candidate.dataMetrics?.experienceScore ?? candidate.shopScore ?? '平台未提供' }} · {{ candidate.trendRising ? '走势上升' : '走势未确认上升' }}</small><small v-if="candidate.detailCapturedAt || candidate.analysisScore !== undefined || candidate.unifiedScore !== undefined">统一分：{{ candidate.unifiedScore ?? candidate.analysisScore ?? '暂无可评分实测数据' }}/100<span v-if="candidate.hotOrRankBoost">（热点/榜单加权 +{{ candidate.hotOrRankBoost }}）</span><span v-if="candidate.businessPriorityBoost">（经营推荐加权 +{{ candidate.businessPriorityBoost }}）</span> · 数据覆盖 {{ candidate.analysisCoverage ?? 0 }}/{{ candidate.analysisMetricCount ?? 0 }} 项 · {{ candidate.analysisStatus ?? '已分析' }}<span v-if="candidate.status"> · {{ candidate.status }}</span></small><details v-if="candidate.analysisReasons?.length" class="candidate-analysis" @click.stop><summary>查看数据分析依据</summary><small>{{ candidate.analysisReasons.join('；') }}</small></details><small v-if="candidate.sources?.length" class="source-badges">来源命中：{{ candidateSourceLabels(candidate) }}</small><small v-if="candidate.categoryStatus === '类目未知'" class="warning">类目未知；通用数据模式可按数据门槛参与，品类推荐不计入</small><small v-if="candidate.publicationLock" class="warning">{{ productPublishLockLabel(candidate.publicationLock) }}</small></span>
             <button class="btn candidate-detail-action" type="button" @click="openCandidateDetails(candidate, $event)">查看详情</button>
           </div>
           </div>
+          <ProductListPageSize label="预览候选" v-bind="previewPager" @update:size="previewPage.setSize" @update:page="previewPage.setPage" />
         </section>
     </div>
 
@@ -11400,8 +11363,6 @@ onUnmounted(() => {
 .candidate-detail-trigger:hover { background: var(--brand-soft); }
 .candidate-detail-trigger strong { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
 .candidate-detail-trigger small { color: var(--text-muted); overflow-wrap: anywhere; }
-.saved-pool-pagination { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 12px; color: var(--text-muted); }
-.saved-pool-pagination span { margin-right: auto; }
 .active-pool-items { overflow-anchor: none; }
 .active-pool-items > .active-pool-spacer { border: 0; }
 .active-pool-items > .active-pool-row {
@@ -11414,19 +11375,6 @@ onUnmounted(() => {
 .active-pool-items .candidate-detail-trigger:focus-visible { outline-offset: -2px; }
 .active-pool-items .candidate-detail-trigger strong { line-height: 15px; }
 .active-pool-items .candidate-detail-trigger small { font-size: 11px; line-height: 13px; white-space: nowrap; }
-.active-pool-page-size, .active-pool-page-size label { display: inline-flex; align-items: center; gap: 6px; }
-.active-pool-page-size input {
-  box-sizing: border-box;
-  width: 68px;
-  min-height: 32px;
-  padding: 4px 7px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--bg-app);
-  color: var(--text);
-}
-.active-pool-page-size input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
-.active-pool-page-size-error { margin: 6px 0 0; text-align: right; font-size: 12px; color: var(--danger); }
 .candidate-detail-mask { position: fixed; inset: 0; z-index: 1400; display: grid; place-items: center; padding: 16px; background: rgb(29 29 31 / 40%); }
 .candidate-detail-dialog { display: flex; flex-direction: column; width: min(860px, 100%); max-height: min(90vh, 900px); overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-panel); color: var(--text); box-shadow: var(--shadow-float); }
 .candidate-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 17px 19px 12px; border-bottom: 1px solid var(--border); }

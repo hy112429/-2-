@@ -515,7 +515,7 @@ def cmd_list(con: sqlite3.Connection, args: argparse.Namespace) -> Dict[str, Any
     where_sql = " WHERE " + " AND ".join(where) if where else ""
     sql = "SELECT * FROM assets" + where_sql
     sql += " ORDER BY id DESC LIMIT ?"
-    rows = [row_to_dict(con, r) for r in con.execute(sql, [*params, args.limit]).fetchall()]
+    rows = [row_to_dict(con, r) for r in con.execute(sql, [*params, -1 if getattr(args, "all_rows", False) else args.limit]).fetchall()]
     account_counts = [dict(row) for row in con.execute(
         "SELECT COALESCE(NULLIF(TRIM(account), ''), '__unassigned__') AS account_key, COUNT(*) AS count "
         "FROM assets" + where_sql + " GROUP BY account_key ORDER BY account_key COLLATE NOCASE",
@@ -619,6 +619,7 @@ def main() -> int:
     p_list.add_argument("--date", help="按目录日期过滤（YYYY-MM-DD）")
     p_list.add_argument("--status", default="ready", help="状态过滤，默认 ready")
     p_list.add_argument("--limit", type=int, default=200)
+    p_list.add_argument("--all-rows", action="store_true", help="读取本机展示列表的全部记录")
     p_del = sub.add_parser("delete", help="删除素材（记录+文件）")
     p_del.add_argument("--id", type=int, required=True)
     sub.add_parser("accounts", help="列出素材记录中的账号")

@@ -859,7 +859,7 @@ def list_saved_candidate_pool_items(connection: sqlite3.Connection, batch_id: st
         not keyword or keyword in str(item.get("productId") or "").casefold() or
         keyword in str(item.get("title") or "").casefold()
     )]
-    page_size = max(1, min(int(limit), 50))
+    page_size = max(1, min(int(limit), 10000))
     start = max(0, int(offset))
     visible_fields = POOL_CANDIDATE_FIELDS | {"capturedAt", "collectedByAccountId"}
     return {
@@ -1727,7 +1727,7 @@ def list_product_rows(
     allowed = set(PRODUCT_STATUS_ORDER)
     if status and status not in allowed:
         raise ValueError("商品状态筛选值无效")
-    safe_limit = min(100, max(1, int(limit)))
+    safe_limit = min(10000, max(1, int(limit)))
     safe_offset = max(0, int(offset))
     clauses = ["deleted_at IS NULL"]
     params: list[Any] = []

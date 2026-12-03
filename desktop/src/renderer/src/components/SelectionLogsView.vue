@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { toUserSelectionError, toUserSelectionMessage } from '../utils/selection_error_ux'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -128,6 +129,10 @@ const visibleLogs = computed(() => {
     (!accountId || entry.accountId === accountId || entry.accountId === 0) &&
     (!productId || entry.productId === productId))
 })
+
+const logPage = useProductListPage(visibleLogs, 25)
+const { items: pageLogs, bind: logPager, list: logList } = logPage
+watch([logAccountId, logProductId, selectedBatchId], () => logPage.setPage(1))
 
 const latestAccountExceptions = computed(() => {
   const exceptions = new Map<number, SelectionRunLog>()
@@ -796,7 +801,8 @@ onUnmounted(() => {
               </div>
             </div>
             <p v-if="!visibleLogs.length" class="panel-message">当前筛选下没有过程日志。旧批次可能没有保存成功事件。</p>
-            <details v-for="entry in visibleLogs" :key="entry.id" class="log-entry">
+            <div ref="logList" class="product-list-scroll" role="region" aria-label="选品过程记录" tabindex="0">
+            <details v-for="entry in pageLogs" :key="entry.id" class="log-entry product-list-lazy-row">
               <summary>
                 <span class="log-entry-head">
                   <strong>{{ entry.accountId === 0 ? '批次' : entry.accountName }}<span v-if="entry.productTitle"> · {{ entry.productTitle }}</span></strong>
@@ -816,6 +822,8 @@ onUnmounted(() => {
                 </details>
               </div>
             </details>
+            </div>
+            <ProductListPageSize label="选品过程记录" v-bind="logPager" @update:size="logPage.setSize" @update:page="logPage.setPage" />
           </section>
         </div>
         <div v-else class="panel-message">选择左侧批次查看账号状态和过程记录。</div>

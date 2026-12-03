@@ -410,11 +410,15 @@ async function refreshMaterialStatusCore(rawJobId: unknown): Promise<Json> {
 /** Step 17：只暴露受约束的业务操作，渲染进程不能直接改上传终态。 */
 export function registerQianchuanUploadIpc(): void {
   ipcMain.handle('qianchuan:upload:targets', () => reply(() => queueCommand('targets')))
-  ipcMain.handle('qianchuan:upload:eligibleAssets', (_event, accountId: unknown) => reply(() =>
-    queueCommand('eligible-assets', ['--account-id', String(positiveId(accountId, '抖音账号 ID')), '--limit', '500'])
+  ipcMain.handle('qianchuan:upload:eligibleAssets', (_event, accountId: unknown, allRows?: unknown) => reply(() =>
+    queueCommand('eligible-assets', ['--account-id', String(positiveId(accountId, '抖音账号 ID')),
+      ...(allRows === true ? ['--all-rows'] : ['--limit', '500'])])
   ))
-  ipcMain.handle('qianchuan:upload:jobs', (_event, accountId?: unknown) => reply(() =>
-    queueCommand('jobs', accountId == null ? [] : ['--account-id', String(positiveId(accountId, '抖音账号 ID'))])
+  ipcMain.handle('qianchuan:upload:jobs', (_event, accountId?: unknown, allRows?: unknown) => reply(() =>
+    queueCommand('jobs', [
+      ...(accountId == null ? [] : ['--account-id', String(positiveId(accountId, '抖音账号 ID'))]),
+      ...(allRows === true ? ['--all-rows'] : [])
+    ])
   ))
   ipcMain.handle('qianchuan:upload:materialRecords', (_event, rawParams: unknown) => reply(async () => {
     const params = asObject(rawParams)

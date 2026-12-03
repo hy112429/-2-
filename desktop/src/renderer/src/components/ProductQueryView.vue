@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -40,6 +41,8 @@ interface PromotionVideo {
   shareUrl?: string
 }
 const promotionVideos = ref<PromotionVideo[]>([])
+const videoPagination = useProductListPage(promotionVideos, 20)
+const { items: videoPageRows, bind: videoPage, list: videoList, start: videoPageStart } = videoPagination
 const promotionAvailable = ref(0)
 const queryAccountId = ref<number | null>(null)
 const queryAccountName = ref('')
@@ -434,10 +437,14 @@ interface WmFrame {
 const workers = ref(2)
 const maxRetries = ref(3)
 const queueTasks = ref<QueueTaskItem[]>([])
+const downloadPagination = useProductListPage(queueTasks, 20)
+const { items: downloadPageRows, bind: downloadPage, list: downloadList } = downloadPagination
 const queueEngineId = ref('')
 const queueRunning = ref(false)
 const queueSummary = ref('')
 const queueHistory = ref<QueueTaskItem[]>([])
+const historyPagination = useProductListPage(queueHistory, 8)
+const { items: historyPageRows, bind: historyPage, list: historyList } = historyPagination
 const finalizedDownloadIds = new Set<string>()
 
 const STATUS_TEXT: Record<string, string> = {
@@ -848,7 +855,7 @@ function queryDb(query: string): Promise<{ rows?: unknown[] } | null> {
 async function loadQueueHistory(): Promise<void> {
   try {
     const data = await queryDb(
-      "SELECT id, status, attempts, progress, message FROM tasks WHERE task_type='download' ORDER BY id DESC LIMIT 8"
+      "SELECT id, status, attempts, progress, message FROM tasks WHERE task_type='download' ORDER BY id DESC"
     )
     if (data?.rows) queueHistory.value = data.rows as QueueTaskItem[]
   } catch (err) {
@@ -879,6 +886,8 @@ const batchRunning = ref(false)
 const batchTaskId = ref('')
 const batchSummary = ref('')
 const batchItems = ref<BatchItem[]>([])
+const batchPagination = useProductListPage(batchItems, 20)
+const { items: batchPageRows, bind: batchPage, list: batchList } = batchPagination
 
 const BATCH_STATUS_TEXT: Record<BatchItem['status'], string> = {
   loading: '抓取中',
@@ -1033,6 +1042,8 @@ async function importToutiaoVod(): Promise<void> {
 // ---------------------------------------------------------------- 百应缓存商品（T-15：真实数据 + 下载）
 
 const cachedProducts = ref<CachedProduct[]>([])
+const cachedPagination = useProductListPage(cachedProducts, 20)
+const { items: cachedPageRows, bind: cachedPage, list: cachedList } = cachedPagination
 const cachedSelected = ref<Set<string>>(new Set())
 const cachedBusy = ref(false)
 const cachedNotice = ref('')
@@ -1060,7 +1071,7 @@ function loadCachedProducts(): Promise<CachedProduct[]> {
     })
     window.setTimeout(() => settle(() => reject(new Error('缓存列表查询超时'))), 10_000)
     void window.api.engine
-      .run({ script: 'baiying_cache.py', args: ['list', '--limit', '100'] })
+      .run({ script: 'baiying_cache.py', args: ['list', '--all-rows'] })
       .then((reply) => {
         if (!reply.taskId) settle(() => reject(new Error(reply.error ?? '查询启动失败')))
         else taskId = reply.taskId
@@ -1093,7 +1104,7 @@ function toggleCached(pid: string): void {
 }
 
 function selectAllCached(): void {
-  cachedSelected.value = new Set(cachedProducts.value.filter(cachedHasVideo).map((p) => p.product_id))
+  cachedSelected.value = new Set(cachedProducts.value.slice(0, 100).filter(cachedHasVideo).map((p) => p.product_id))
 }
 
 const selectedCachedRows = computed<CachedProduct[]>(() =>
@@ -1577,6 +1588,7 @@ onBeforeUnmount(() => {
     <details class="advanced-panel">
       <summary>查看同款带货作品（{{ foundVideoUrls.length }} 条）</summary>
     <div class="table-wrap">
+      <div ref="videoList" class="product-list-scroll" role="region" aria-label="商品视频搜索结果" tabindex="0">
       <table class="grid">
         <thead>
           <tr>
@@ -1587,13 +1599,13 @@ onBeforeUnmount(() => {
         </thead>
         <tbody>
           <template v-if="foundProduct">
-            <tr v-for="(video, videoIndex) in promotionVideos" :key="`${foundProduct.product_id}-${video.videoId}`" class="checked">
+            <tr v-for="(video, videoIndex) in videoPageRows" :key="`${foundProduct.product_id}-${video.videoId}`" class="checked">
               <td class="c-check">
                 <input type="checkbox" checked disabled />
               </td>
               <td class="c-video">
                 <span class="q-video ok">
-                  视频 {{ videoIndex + 1 }} / {{ foundVideoUrls.length }}
+                  视频 {{ videoPageStart + videoIndex + 1 }} / {{ foundVideoUrls.length }}
                 </span>
               </td>
               <td class="c-url" :title="video.title">
@@ -1607,6 +1619,8 @@ onBeforeUnmount(() => {
           </template>
         </tbody>
       </table>
+      </div>
+      <ProductListPageSize label="商品视频搜索结果" v-bind="videoPage" @update:size="videoPagination.setSize" @update:page="videoPagination.setPage" />
     </div>
     </details>
 
@@ -1650,8 +1664,8 @@ onBeforeUnmount(() => {
 
       <p v-if="batchSummary" class="notice">{{ batchSummary }}</p>
 
-      <ul v-if="batchItems.length > 0" class="qlist">
-        <li v-for="it in batchItems" :key="it.productId">
+      <ul v-if="batchItems.length > 0" ref="batchList" class="qlist product-list-scroll">
+        <li v-for="it in batchPageRows" class="product-list-lazy-row" :key="it.productId">
           <span class="q-status" :class="it.status">{{ BATCH_STATUS_TEXT[it.status] }}</span>
           <span class="q-id mono">{{ it.productId }}</span>
           <span class="q-msg">{{ it.message }}</span>
@@ -1660,6 +1674,7 @@ onBeforeUnmount(() => {
       <p v-else class="q-empty">
         先选择采集账号，并用“打开该账号百应登录”进入它的专属 Chrome profile。批量抓取只使用选中账号的登录态；缓存记录会保存本地账号 ID，未能确认来源的旧记录显示为未知。
       </p>
+      <ProductListPageSize label="批量抓取商品" v-bind="batchPage" @update:size="batchPagination.setSize" @update:page="batchPagination.setPage" />
     </div>
 
     <!-- ---------- 百应缓存商品（真实数据 + 下载） ---------- -->
@@ -1667,7 +1682,7 @@ onBeforeUnmount(() => {
       <div class="queue-head">
         <b>百应缓存商品</b>
         <button class="btn" :disabled="cachedBusy || queueRunning" @click="refreshCached">刷新</button>
-        <button class="btn" :disabled="cachedProducts.length === 0" @click="selectAllCached">全选有视频</button>
+        <button class="btn" :disabled="cachedProducts.length === 0" @click="selectAllCached">{{ cachedProducts.length > 100 ? '全选前 100 件中的有视频商品' : '全选有视频' }}</button>
         <button class="btn primary" :disabled="selectedCachedRows.length === 0 || queueRunning" @click="downloadCached">
           {{ queueRunning ? '队列运行中…' : `下载选中（${selectedCachedRows.length}）` }}
         </button>
@@ -1676,8 +1691,8 @@ onBeforeUnmount(() => {
 
       <p v-if="cachedNotice" class="notice">{{ cachedNotice }}</p>
 
-      <ul v-if="cachedProducts.length > 0" class="qlist">
-        <li v-for="p in cachedProducts" :key="p.product_id" :class="{ 'checked': cachedSelected.has(p.product_id) }">
+      <ul v-if="cachedProducts.length > 0" ref="cachedList" class="qlist product-list-scroll">
+        <li v-for="p in cachedPageRows" class="product-list-lazy-row" :key="p.product_id" :class="{ 'checked': cachedSelected.has(p.product_id) }">
           <span class="q-check">
             <input
               type="checkbox"
@@ -1697,6 +1712,7 @@ onBeforeUnmount(() => {
         </li>
       </ul>
       <p v-else class="q-empty">缓存为空：在百应打开商品详情或先用上方「批量抓取」收集商品</p>
+      <ProductListPageSize label="缓存商品" v-bind="cachedPage" @update:size="cachedPagination.setSize" @update:page="cachedPagination.setPage" />
     </div>
 
     <!-- ---------- 通用链接批量解析下载（二期 Step 10） ---------- -->
@@ -1753,8 +1769,8 @@ onBeforeUnmount(() => {
 
       <p v-if="queueSummary" class="notice">{{ queueSummary }}</p>
 
-      <ul v-if="queueTasks.length > 0" class="qlist">
-        <li v-for="t in queueTasks" :key="t.id" :class="t.status">
+      <ul v-if="queueTasks.length > 0" ref="downloadList" class="qlist product-list-scroll">
+        <li v-for="t in downloadPageRows" class="product-list-lazy-row" :key="t.id" :class="t.status">
           <span class="q-status" :class="t.status">{{ statusText(t.status) }}</span>
           <span class="q-id mono" :title="t.url">{{ t.id }}</span>
           <span class="q-bar"><i :style="{ width: t.percent + '%' }" /></span>
@@ -1770,15 +1786,18 @@ onBeforeUnmount(() => {
       </ul>
       <p v-else class="q-empty">勾选视频后点「下载全部」开始批量下载</p>
 
+      <ProductListPageSize label="商品视频下载任务" v-bind="downloadPage" @update:size="downloadPagination.setSize" @update:page="downloadPagination.setPage" />
+
       <div v-if="queueHistory.length > 0" class="q-history">
         <div class="q-history-title">最近任务记录（SQLite 持久化，重启后仍可查）</div>
-        <ul>
-          <li v-for="h in queueHistory" :key="h.id">
+        <ul ref="historyList" class="product-list-scroll">
+          <li v-for="h in historyPageRows" class="product-list-lazy-row" :key="h.id">
             <span class="q-status" :class="h.status">{{ statusText(h.status) }}</span>
             <span class="q-id mono" :title="String(h.message)">{{ h.message }}</span>
             <span class="q-h-meta">尝试 {{ h.attempts }} 次</span>
           </li>
         </ul>
+        <ProductListPageSize label="历史下载任务" v-bind="historyPage" @update:size="historyPagination.setSize" @update:page="historyPagination.setPage" />
       </div>
     </div>
 

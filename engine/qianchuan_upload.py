@@ -516,7 +516,7 @@ def _quality_reason(connection: sqlite3.Connection, asset_id: int, path: Path) -
     return f"劣质：{row['reason']}" if row["verdict"] == "poor_quality" else None
 
 
-def eligible_assets(connection: sqlite3.Connection, account_id: int, limit: int = 200) -> Dict[str, Any]:
+def eligible_assets(connection: sqlite3.Connection, account_id: int, limit: int = 200, *, all_rows: bool = False) -> Dict[str, Any]:
     _required_asset_schema(connection)
     account = connection.execute("SELECT name FROM accounts WHERE id = ?", (account_id,)).fetchone()
     if not account:
@@ -538,7 +538,7 @@ def eligible_assets(connection: sqlite3.Connection, account_id: int, limit: int 
         "LEFT JOIN qianchuan_upload_jobs j ON j.asset_id = a.id AND j.account_id = a.account_id "
         "WHERE a.account_id = ? AND a.source_type = 'web_download' "
         "AND a.status = 'ready' AND TRIM(COALESCE(a.product_id, '')) <> '' "
-        "ORDER BY a.id DESC LIMIT ?", (account_id, min(max(limit, 1), 1000)),
+        "ORDER BY a.id DESC LIMIT ?", (account_id, -1 if all_rows else min(max(limit, 1), 1000)),
     ).fetchall()
     result = []
     for row in rows:
@@ -1460,7 +1460,7 @@ def list_jobs(
     connection: sqlite3.Connection, account_id: Optional[int] = None,
     status: Optional[str] = None, limit: int = 200, product_id: Optional[str] = None,
     qianchuan_account_id: Optional[int] = None, due_only: bool = False,
-    evaluation_due: bool = False, after_id: int = 0, evaluation_kind: str = "all",
+    evaluation_due: bool = False, after_id: int = 0, evaluation_kind: str = "all", *, all_rows: bool = False,
 ) -> Dict[str, Any]:
     if after_id < 0:
         raise ValueError("任务游标无效")
@@ -1505,7 +1505,8 @@ def list_jobs(
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY id ASC LIMIT ?" if due_only or evaluation_due or after_id else " ORDER BY id DESC LIMIT ?"
-    rows = connection.execute(sql, (*params, min(max(limit, 1), 1000))).fetchall()
+    bounded = -1 if all_rows and not (after_id or due_only or evaluation_due) else min(max(limit, 1), 1000)
+    rows = connection.execute(sql, (*params, bounded)).fetchall()
     return {"ok": True, "rows": [_job_payload(row) for row in rows]}
 
 
@@ -1540,6 +1541,7 @@ def build_parser() -> argparse.ArgumentParser:
     assets = commands.add_parser("eligible-assets", help="列出本账号网页下载素材及资格原因")
     assets.add_argument("--account-id", type=int, required=True)
     assets.add_argument("--limit", type=int, default=200)
+    assets.add_argument("--all-rows", action="store_true")
     remaining = commands.add_parser("product-quota-remaining", help="只读计算指定商品今日可用 Step17 条数")
     remaining.add_argument("--account-id", type=int, required=True)
     remaining.add_argument("--product-id", required=True)
@@ -1589,6 +1591,7 @@ def build_parser() -> argparse.ArgumentParser:
     jobs.add_argument("--product-id")
     jobs.add_argument("--status")
     jobs.add_argument("--limit", type=int, default=200)
+    jobs.add_argument("--all-rows", action="store_true")
     jobs.add_argument("--qianchuan-account-id", type=int)
     jobs.add_argument("--due-only", action="store_true")
     jobs.add_argument("--evaluation-due", action="store_true")
@@ -1626,7 +1629,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             if args.command == "targets":
                 result = list_targets(connection)
             elif args.command == "eligible-assets":
-                result = eligible_assets(connection, args.account_id, args.limit)
+                result = eligible_assets(connection, args.account_id, args.limit, all_rows=args.all_rows)
             elif args.command == "product-quota-remaining":
                 result = product_quota_remaining(connection, args.account_id, args.product_id)
             elif args.command == "product-progress":
@@ -1664,7 +1667,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "jobs":
                 result = list_jobs(connection, args.account_id, args.status, args.limit, args.product_id,
                                    args.qianchuan_account_id, args.due_only, args.evaluation_due,
-                                   args.after_id, args.evaluation_kind)
+                                   args.after_id, args.evaluation_kind, all_rows=args.all_rows)
             elif args.command == "review-accounts":
                 result = review_accounts(connection)
             elif args.command == "events":

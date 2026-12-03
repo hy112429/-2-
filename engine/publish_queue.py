@@ -643,6 +643,7 @@ def clear_failure_log(connection: sqlite3.Connection, task_id: int) -> Dict[str,
 
 def queue_list(
     connection: sqlite3.Connection, limit: int = 300, *, available_products_only: bool = False,
+    all_rows: bool = False,
 ) -> Dict[str, Any]:
     rows = connection.execute(
         "SELECT q.id, q.account_id, a.name AS account_name, q.product_id, q.product_name, q.product_url, "
@@ -653,7 +654,7 @@ def queue_list(
         "q.created_at, q.updated_at "
         "FROM publish_queue q JOIN accounts a ON a.id = q.account_id "
         "ORDER BY q.schedule_at, q.id LIMIT ?",
-        (max(1, min(1000, limit)),),
+        (-1 if all_rows else max(1, min(1000, limit)),),
     ).fetchall()
     return {
         "ok": True,
@@ -1888,6 +1889,7 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("list", help="读取队列和可选账号")
     listing.add_argument("--limit", type=int, default=300, help="最多返回的队列行数（上限 1000）")
+    listing.add_argument("--all-rows", action="store_true", help="读取本机展示列表的全部记录")
     listing.add_argument("--available-products-only", action="store_true", help="仅返回尚未被发布队列占用的商品")
     product_locks = commands.add_parser("product-locks", help="读取该账号已排队或已发布商品的防重锁定状态")
     product_locks.add_argument("--account-id", type=int, required=True)
@@ -1992,7 +1994,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             initialize_auto_default = args.command == "auto-settings" and args.action == "initialize-default"
             ensure_schema(connection, initialize_auto_publish_default=initialize_auto_default)
             if args.command == "list":
-                result = queue_list(connection, args.limit, available_products_only=args.available_products_only)
+                result = queue_list(connection, args.limit, available_products_only=args.available_products_only,
+                                    all_rows=args.all_rows)
             elif args.command == "product-locks":
                 product_ids = None
                 if args.product_ids_json is not None:

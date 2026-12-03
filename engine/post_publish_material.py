@@ -533,8 +533,8 @@ def _with_cart_state(connection: sqlite3.Connection, row: sqlite3.Row) -> Dict[s
     return item
 
 
-def list_runs(connection: sqlite3.Connection, limit: int = 30) -> Dict[str, Any]:
-    bounded = min(max(int(limit), 1), 200)
+def list_runs(connection: sqlite3.Connection, limit: int = 30, *, all_rows: bool = False) -> Dict[str, Any]:
+    bounded = -1 if all_rows else min(max(int(limit), 1), 200)
     rows = connection.execute(
         "SELECT r.*, p.product_name, COALESCE((SELECT e.stage FROM post_publish_material_events e "
         "WHERE e.publish_queue_id = r.publish_queue_id ORDER BY e.id DESC LIMIT 1), '') AS current_stage "
@@ -669,6 +669,7 @@ def build_parser() -> argparse.ArgumentParser:
     get.add_argument("--publish-queue-id", type=int, required=True)
     listing = commands.add_parser("list")
     listing.add_argument("--limit", type=int, default=30)
+    listing.add_argument("--all-rows", action="store_true")
     due = commands.add_parser("due")
     due.add_argument("--limit", type=int, default=30)
     due.add_argument("--scope-to-stdin", action="store_true", help="从标准输入读取待查询的发布队列 ID 数组")
@@ -717,7 +718,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "get":
                 result = get_run(connection, args.publish_queue_id)
             elif args.command == "list":
-                result = list_runs(connection, args.limit)
+                result = list_runs(connection, args.limit, all_rows=args.all_rows)
             elif args.command == "due":
                 queue_ids = json.load(sys.stdin) if args.scope_to_stdin else None
                 if args.scope_to_stdin and not isinstance(queue_ids, list):
