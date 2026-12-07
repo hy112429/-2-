@@ -14,6 +14,9 @@ let running = false
 let tickRunning = false
 let preparingScheduled = false
 const qianchuanSessionStartedAt = Date.now()
+const sessionStart = new Date(qianchuanSessionStartedAt)
+const supplementSessionStartedAt = new Date(sessionStart.getTime() - sessionStart.getTimezoneOffset() * 60000)
+  .toISOString().slice(0, 19)
 const sessionConfirmedSchedules = new Map<number, string>()
 
 function object(value: unknown): Json { return value && typeof value === 'object' ? value as Json : {} }
@@ -23,6 +26,7 @@ function validId(value: unknown): number {
   return id
 }
 function value(value: unknown): string { return typeof value === 'string' ? value : String(value ?? '') }
+function usesUploadedMaterials(source: unknown): boolean { return source === 'uploaded' || source === 'both' }
 async function command(action: string, args: string[] = []): Promise<Json> {
   const outcome = await runEngineCommand('qianchuan_plan.py', ['--db', getClientPaths().databasePath, action, ...args])
   if (!outcome.ok) throw new Error(outcome.error ?? '千川计划任务处理失败')
@@ -31,18 +35,23 @@ async function command(action: string, args: string[] = []): Promise<Json> {
   return result
 }
 
-async function runOne(jobId: number, expectedDailyBudgetYuan?: number, expectedScheduledAt?: string): Promise<Json> {
+async function runOne(jobId: number, expectedDailyBudgetYuan?: number, expectedScheduledAt?: string,
+  expectedStrategyJson?: string): Promise<Json> {
   if (running || preparingScheduled) return { ok: false, error: '已有千川计划或定时素材正在处理' }
   running = true
-  try { return await runOneCore(jobId, expectedDailyBudgetYuan, expectedScheduledAt) }
+  try { return await runOneCore(jobId, expectedDailyBudgetYuan, expectedScheduledAt, expectedStrategyJson) }
   finally { running = false }
 }
 
-async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expectedScheduledAt?: string): Promise<Json> {
+async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expectedScheduledAt?: string,
+  expectedStrategyJson?: string): Promise<Json> {
   await command('sync-schedules')
   const all = await command('jobs', ['--id', String(jobId)])
   const job = (Array.isArray(all['rows']) ? all['rows'] as Json[] : []).find((row) => Number(row['id']) === jobId)
   if (!job || job['status'] !== 'ready') return { ok: false, error: '任务已经处理或待核查，不能重复发布' }
+  if (expectedStrategyJson && job['execution_strategy_json'] !== expectedStrategyJson) {
+    return { ok: false, error: '计划组合或参数已变化，请刷新后重新确认' }
+  }
   if (expectedScheduledAt && (job['schedule_state'] !== 'scheduled' || job['scheduled_at'] !== expectedScheduledAt)) {
     return { ok: false, error: '定时已取消、暂停或改期，本次调度停止' }
   }
@@ -77,7 +86,8 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
     const claim = await command('claim', [
       '--id', String(jobId),
       ...(scheduledAt ? ['--expected-scheduled-at', scheduledAt] : []),
-      ...(expectedDailyBudgetYuan == null ? [] : ['--expected-daily-budget-yuan', String(expectedDailyBudgetYuan)])
+      ...(expectedDailyBudgetYuan == null ? [] : ['--expected-daily-budget-yuan', String(expectedDailyBudgetYuan)]),
+      ...(expectedStrategyJson ? ['--expected-strategy-json', expectedStrategyJson] : [])
     ])
     if (claim['blocked'] === true) return { ok: false, status: 'blocked', error: value(object(claim['job'])['reason']) }
     claimed = true
@@ -94,7 +104,7 @@ async function runOneCore(jobId: number, expectedDailyBudgetYuan?: number, expec
       ? value(browserResult['status']) : 'needs_review'
     const submitted = status === 'needs_review' || browserResult['submitAttempted'] === true
     if (status === 'blocked' && browserResult['submitAttempted'] === false &&
-      object(claim['settings'])['video_source'] !== 'my_video' &&
+      usesUploadedMaterials(object(claim['settings'])['video_source']) &&
       /尚无可选的已上传视频|发布计划按钮不可用/.test(browserReason)) {
       status = 'waiting_materials'
     }
@@ -140,10 +150,11 @@ async function runSupplementCore(id: number): Promise<Json> {
   if (!reserveQianchuanAccount(principalId)) return { ok: false, error: '该主体千川账号正在执行其他任务' }
   let claimed = false
   try {
+    await command('supplement-preflight', ['--id', String(id), '--session-started-at', supplementSessionStartedAt])
     const prepared = await prepareQianchuanWorkbench(qcId, principalId, advertiserId)
     if (!prepared.connection) return { ok: false, error: prepared.reason || '等待对应主体千川工作台就绪' }
     const connection = prepared.connection
-    await command('claim-supplement', ['--id', String(id)])
+    await command('claim-supplement', ['--id', String(id), '--session-started-at', supplementSessionStartedAt])
     claimed = true
     const diagnosticsDir = join(getClientPaths().dataDir, 'diagnostics', 'qianchuan-plan')
     mkdirSync(diagnosticsDir, { recursive: true })
@@ -153,13 +164,15 @@ async function runSupplementCore(id: number): Promise<Json> {
       '--diagnostics-dir', diagnosticsDir
     ])
     const browser = object(outcome.result)
-    const status = outcome.ok && ['applied', 'already_present', 'waiting', 'needs_review', 'blocked']
+    const status = outcome.ok && ['applied', 'already_present', 'target_met', 'waiting', 'needs_review', 'blocked']
       .includes(value(browser['status'])) ? value(browser['status']) : 'needs_review'
     const submitted = status === 'needs_review' || browser['submitAttempted'] === true
     const result = await command('finish-supplement', [
       '--id', String(id), '--status', status, '--submit-attempted', submitted ? '1' : '0',
       '--reason', value(browser['reason']) || outcome.error || '追加结果不明确，需核查原计划',
-      '--screenshot-path', value(browser['screenshotPath'])
+      '--screenshot-path', value(browser['screenshotPath']),
+      ...(Array.isArray(browser['observedMaterialIds']) ?
+        ['--observed-material-ids-json', JSON.stringify(browser['observedMaterialIds'])] : [])
     ])
     return result
   } catch (error) {
@@ -191,7 +204,7 @@ async function prepareScheduledJob(job: Json): Promise<void> {
       active['scheduled_at'] !== job['scheduled_at']) return
   job = active
   const snapshot = object(JSON.parse(value(job['schedule_snapshot_json']) || '{}'))
-  if (snapshot['video_source'] === 'my_video') return
+  if (!usesUploadedMaterials(snapshot['video_source'])) return
   const prepared = await prepareScheduledQianchuanMaterial(validId(job['publish_queue_id']))
   if (prepared['waiting'] === true && !prepared['status']) {
     await command('defer', ['--id', String(id), '--reason', value(prepared['reason'])])
@@ -265,7 +278,6 @@ async function tick(): Promise<void> {
   try {
     await command('sync-schedules')
     await command('sync')
-    await command('sync-supplements')
     const pausedPrincipals = new Set<number>()
     const attemptedJobs = new Set<number>()
     for (let offset = 0; ; offset += 200) {
@@ -347,6 +359,7 @@ async function tick(): Promise<void> {
       await runAutomaticReadyPlans(pausedPrincipals, attemptedJobs)
     }
 
+    await command('sync-supplements', ['--session-started-at', supplementSessionStartedAt])
     const attemptedSupplements = new Set<number>()
     while (true) {
       let next: Json | undefined
@@ -414,6 +427,11 @@ export function registerQianchuanPlanIpc(): void {
   }))
   ipcMain.handle('qianchuan:plan:settings', (_event, id: unknown) => reply(() =>
     command('settings', ['--qianchuan-account-id', String(validId(id))])))
+  ipcMain.handle('qianchuan:plan:saveSupplementSettings', (_event, id: unknown, enabled: unknown) => reply(() => {
+    if (typeof enabled !== 'boolean') throw new Error('自动补料开关值无效')
+    return command('set-supplement-enabled', ['--qianchuan-account-id', String(validId(id)),
+      '--enabled', enabled ? '1' : '0'])
+  }))
   ipcMain.handle('qianchuan:plan:saveSettings', (_event, raw: unknown) => reply(() => {
     const params = object(raw)
     const budget = Number(params['dailyBudgetYuan'])
@@ -426,7 +444,16 @@ export function registerQianchuanPlanIpc(): void {
       '--enabled', params['enabled'] === true ? '1' : '0',
       '--long-running', params['longRunning'] === false ? '0' : '1',
       '--smart-coupon', params['smartCoupon'] === false ? '0' : '1',
-      '--aigc-enabled', params['aigcEnabled'] === true ? '1' : '0'
+      '--aigc-enabled', params['aigcEnabled'] === true ? '1' : '0',
+      '--strategy-json', JSON.stringify({
+        strategyKey: value(params['strategyKey']),
+        activateStrategy: params['activateStrategy'] !== false,
+        reviewBeforePublish: params['reviewBeforePublish'] === true,
+        roiOverride: value(params['roiOverride']),
+        deliveryStartDate: value(params['deliveryStartDate']),
+        deliveryEndDate: value(params['deliveryEndDate']),
+        homeVisibility: value(params['homeVisibility'])
+      })
     ])
   }))
   ipcMain.handle('qianchuan:plan:jobs', (_event, raw?: unknown) => reply(() => {
@@ -434,6 +461,9 @@ export function registerQianchuanPlanIpc(): void {
     const args = ['--offset', String(Math.max(0, Number(params['offset'] ?? 0))),
       '--limit', String(Math.min(10000, Math.max(1, Math.trunc(Number(params['limit']) || 20))))]
     if (params['allRows'] === true) args.push('--all-rows')
+    if (params['includeSupplementProgress'] === true) {
+      args.push('--include-supplement-progress', '--session-started-at', supplementSessionStartedAt)
+    }
     if (params['qianchuanAccountId'] != null) args.push('--qianchuan-account-id', String(validId(params['qianchuanAccountId'])))
     if (params['accountId'] != null) args.push('--account-id', String(validId(params['accountId'])))
     const status = value(params['status']).trim()
@@ -465,7 +495,9 @@ export function registerQianchuanPlanIpc(): void {
     const params = object(raw)
     return command('candidates', [
       '--account-id', String(validId(params['accountId'])),
-      '--qianchuan-account-id', String(validId(params['qianchuanAccountId']))
+      '--qianchuan-account-id', String(validId(params['qianchuanAccountId'])),
+      ...(params['beforePublishQueueId'] === undefined ? [] :
+        ['--before-publish-queue-id', String(validId(params['beforePublishQueueId']))])
     ])
   }))
   ipcMain.handle('qianchuan:plan:createManual', (_event, raw: unknown) => reply(() => {
@@ -476,11 +508,11 @@ export function registerQianchuanPlanIpc(): void {
     ])
   }))
   ipcMain.handle('qianchuan:plan:supplements', () => reply(() => command('supplement-jobs')))
-  ipcMain.handle('qianchuan:plan:run', (_event, id: unknown, expectedBudget: unknown) => reply(() => {
-    if (expectedBudget == null) return runOne(validId(id))
+  ipcMain.handle('qianchuan:plan:run', (_event, id: unknown, expectedBudget: unknown, strategy: unknown) => reply(() => {
     const budget = Number(expectedBudget)
     if (!Number.isSafeInteger(budget) || budget < 50) throw new Error('发布前确认的日预算须为至少 50 元的整数')
-    return runOne(validId(id), budget)
+    if (typeof strategy !== 'string' || !strategy.trim()) throw new Error('请重新读取计划组合并确认发布')
+    return runOne(validId(id), budget, undefined, strategy)
   }))
   ipcMain.handle('qianchuan:plan:retryBlocked', (_event, id: unknown) => reply(() =>
     command('retry-blocked', ['--id', String(validId(id))])))

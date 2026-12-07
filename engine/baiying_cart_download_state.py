@@ -117,7 +117,7 @@ def start(db: sqlite3.Connection, account_id: int, product_id: str) -> dict[str,
 
 def finish(db: sqlite3.Connection, account_id: int, product_id: str,
            unique_count: int, available_count: int, error: str,
-           source_exhausted: bool = False) -> dict[str, Any]:
+           source_exhausted: bool = False, incomplete_reason: str = "") -> dict[str, Any]:
     row = db.execute(
         "SELECT * FROM baiying_cart_video_downloads WHERE account_id=? AND product_id=?",
         (account_id, product_id),
@@ -133,10 +133,10 @@ def finish(db: sqlite3.Connection, account_id: int, product_id: str,
         status = "failed"
         minutes = (5, 15, 60)[min(int(row["attempt_count"]) - 1, 2)]
         next_retry = (datetime.now() + timedelta(minutes=minutes)).isoformat(timespec="seconds")
-    elif source_exhausted or available_count < target:
+    elif source_exhausted:
         status, next_retry = "exhausted", ""
     else:
-        status = "partial"
+        status, error = "partial", incomplete_reason
         next_retry = (datetime.now() + timedelta(minutes=30)).isoformat(timespec="seconds")
     db.execute(
         "UPDATE baiying_cart_video_downloads SET status=?, unique_count=?, available_count=?, "
@@ -175,6 +175,7 @@ def main() -> int:
             command.add_argument("--available-count", type=int, required=True)
             command.add_argument("--error", default="")
             command.add_argument("--source-exhausted", action="store_true")
+            command.add_argument("--incomplete-reason", default="")
     due_command = commands.add_parser("due")
     due_command.add_argument("--limit", type=int, default=20)
     args = parser.parse_args()
@@ -193,7 +194,7 @@ def main() -> int:
             else:
                 result = finish(db, args.account_id, args.product_id,
                                 args.unique_count, args.available_count, args.error,
-                                args.source_exhausted)
+                                args.source_exhausted, args.incomplete_reason)
         print(json.dumps(result, ensure_ascii=False), flush=True)
         return 0
     except Exception as error:

@@ -460,7 +460,8 @@ def download_one(session: Any, task: Dict[str, Any], dest: Path, timeout: float,
                 matched_name, overlap, visual_note = visual_duplicate(db_con, task, tmp, dest)
                 if matched_name:
                     return {"status": "skipped", "bytes": written,
-                            "message": f"画面高度相似（重合 {overlap:.0%}，对应 {matched_name}），未保存到正式目录"}
+                            "message": f"画面高度相似（重合 {overlap:.0%}，对应 {matched_name}），未保存到正式目录",
+                            "screening": {"kind": "duplicate", "overlap": overlap, "matched": matched_name}}
             dest.parent.mkdir(parents=True, exist_ok=True)
             existing = _existing_download(dest, strict)
             if existing is not None:
@@ -537,6 +538,7 @@ def run_task(session: Any, task: Dict[str, Any], max_retries: int, timeout: floa
                 "attempts": attempt,
                 "message": result.get("message", ""),
                 "file_path": result.get("file_path", ""),
+                **({"data": result["screening"]} if "screening" in result else {}),
             })
             return {**result, "id": task["id"]}
         except Exception as exc:  # noqa: BLE001

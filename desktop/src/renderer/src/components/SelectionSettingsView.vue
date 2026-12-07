@@ -341,7 +341,7 @@ interface BatchCandidatePool {
   filterFingerprint: string
   rows: SelectionCandidate[]
   revalidationRows?: SelectionCandidate[]
-  sourceState: { autoResumeAllowed?: boolean; collectors: Record<string, { tabOffsets: Record<string, number>; samePoolCount: number; rateLimitCount?: number; nextRetryAt?: string; scrollSteps?: number; rawLimit?: number; scrollPositions?: Record<string, number>; detailAttemptedIds?: string[]; ruleStates?: Record<string, { samePoolCount: number; nextRetryAt?: string; exhausted?: boolean; scrollSteps?: number; rawLimit?: number; scrollPosition?: number; categoryTabOffset?: number; detailAttemptedIds?: string[] }> }> }
+  sourceState: { autoResumeAllowed?: boolean; collectors: Record<string, { tabOffsets: Record<string, number>; samePoolCount: number; rateLimitCount?: number; nextRetryAt?: string; nextQuotaRuleIndex?: number; scrollSteps?: number; rawLimit?: number; scrollPositions?: Record<string, number>; detailAttemptedIds?: string[]; ruleStates?: Record<string, { samePoolCount: number; nextRetryAt?: string; exhausted?: boolean; scrollSteps?: number; rawLimit?: number; scrollPosition?: number; categoryTabOffset?: number; detailAttemptedIds?: string[] }> }> }
   status: 'collecting' | 'ready'
   capturedAt: string
 }
@@ -1266,6 +1266,191 @@ watch(error, (message) => {
 })
 
 const recoveryBatch = ref<SelectionRecoveryBatch | null>(null)
+
+interface AccountSelectionLogSummary {
+  accountId: number
+  accountName: string
+  selectionTarget?: number | null
+  progress?: { cartCount: number } | null
+}
+
+interface AccountSelectionProduct {
+  productId: string
+  title: string
+  origin?: '首轮' | '补位'
+  status: '候选待核验' | '已跳过' | '未确认加车' | '已确认加车'
+  reason: string
+}
+
+const accountSelectionDialog = ref<HTMLDialogElement | null>(null)
+const accountSelectionReport = ref<{
+  accounts: AccountSelectionLogSummary[]
+  logs: SelectionRunLog[]
+} | null>(null)
+const accountSelectionExpandedId = ref<number | null>(null)
+const accountSelectionBatchId = ref('')
+const accountSelectionLoading = ref(false)
+const accountSelectionError = ref('')
+let accountSelectionRequest = 0
+
+const accountSelectionRows = computed(() => {
+  const batch = recoveryBatch.value?.batchId === accountSelectionBatchId.value ? recoveryBatch.value : null
+  const report = accountSelectionReport.value
+  const logs = new Map(report?.logs.map((log) => [log.id, log]))
+  for (const log of batch?.runLogs ?? batch?.failureLogs ?? []) logs.set(log.id, log)
+  const logsByAccount = new Map<number, SelectionRunLog[]>()
+  for (const log of [...logs.values()].sort((left, right) => left.id - right.id)) {
+    const items = logsByAccount.get(log.accountId) ?? []
+    items.push(log)
+    logsByAccount.set(log.accountId, items)
+  }
+  const summaries = new Map(report?.accounts.map((account) => [account.accountId, account]))
+  const snapshots = new Map(batch?.accounts.map((account) => [account.accountId, account]))
+  const settings = batch?.payload.settingsSnapshot as Record<string, unknown> | undefined
+  const contexts = batch?.payload.accountContexts as Record<string, AccountRunContext> | undefined
+
+  return (batch?.accounts ?? report?.accounts ?? []).map((account) => {
+    const summary = summaries.get(account.accountId)
+    const snapshot = snapshots.get(account.accountId)
+    const savedLimit = contexts?.[String(account.accountId)]?.settings.candidateLimit ?? settings?.candidateLimit
+    const target = savedLimit != null && Number.isFinite(Number(savedLimit))
+      ? Math.max(1, Math.min(10, Number(savedLimit))) : summary?.selectionTarget ?? null
+    const products = new Map<string, AccountSelectionProduct>()
+    function product(value: unknown, title: unknown): AccountSelectionProduct | undefined {
+      const productId = String(value ?? '').trim()
+      if (!/^\d+$/.test(productId)) return undefined
+      const row: AccountSelectionProduct = products.get(productId) ?? {
+        productId, title: '', status: '候选待核验', reason: ''
+      }
+      row.title ||= String(title ?? '').trim()
+      products.set(productId, row)
+      return row
+    }
+
+    const selected = new Set(snapshot?.selectedIndexes ?? [])
+    for (const candidate of snapshot?.candidates ?? []) {
+      if (selected.has(candidate.cardIndex)) product(candidate.productId, candidate.title)
+    }
+    for (const item of snapshot?.completed ?? []) {
+      const row = product(item.productId, item.title)
+      if (!row) continue
+      row.status = item.cartAdded === true ? '已确认加车' : item.skipped === true ? '已跳过' : '未确认加车'
+      row.reason = conciseFailureMessage(item.status || item.error)
+    }
+
+    let lastReplacementNotice = ''
+    let lastRefillSchedule = ''
+    for (const log of logsByAccount.get(account.accountId) ?? []) {
+      switch (log.code) {
+        case 'INFO_REGISTRY_CANDIDATE_REPLACED':
+          lastReplacementNotice = log.message
+          break
+        case 'INFO_ACCOUNT_REFILL_SCHEDULED':
+          lastRefillSchedule = log.message
+          break
+        case 'INFO_SELECTION_FIRST_PASS_PRODUCT':
+        case 'INFO_SELECTION_REFILL_PRODUCT': {
+          const row = product(log.productId, log.productTitle)
+          if (row) {
+            row.origin ??= log.code === 'INFO_SELECTION_REFILL_PRODUCT' ? '补位' : '首轮'
+            if (!row.reason) row.reason = log.message
+          }
+          break
+        }
+        case 'SUCCESS_PRODUCT_CART_ADDED':
+        case 'SUCCESS_HISTORICAL_CART_CONFIRMED': {
+          const row = product(log.productId, log.productTitle)
+          if (row) {
+            row.status = '已确认加车'
+            row.reason = log.message
+          }
+          break
+        }
+        case 'WARNING_TITLE_BANNED_WORD':
+        case 'WARNING_PRODUCT_ANALYSIS_FILTERED':
+        case 'WARNING_PRODUCT_SKIPPED':
+        case 'WARNING_REGISTRY_CONFLICT':
+        case 'INFO_CROSS_ACCOUNT_PRODUCT_SKIPPED':
+        case 'CART_NOT_CONFIRMED':
+        case 'WARNING_HISTORICAL_CART_PENDING': {
+          const row = product(log.productId, log.productTitle)
+          if (row && row.status !== '已确认加车') {
+            row.status = log.code.startsWith('WARNING_HISTORICAL_CART') || log.code === 'CART_NOT_CONFIRMED'
+              ? '未确认加车' : '已跳过'
+            row.reason = log.message
+          }
+          break
+        }
+      }
+    }
+    const items = [...products.values()]
+    const refill = items.filter((row) => row.origin === '补位')
+    const confirmed = items.filter((row) => row.status === '已确认加车').length
+    const cartCount = Math.max(summary?.progress?.cartCount ?? 0, confirmed)
+    return {
+      id: account.accountId, name: account.accountName, target, cartCount,
+      missing: target === null ? null : Math.max(0, target - cartCount),
+      refillCount: refill.length, refillConfirmed: refill.filter((row) => row.status === '已确认加车').length,
+      lastReplacementNotice, lastRefillSchedule, unlistedCartCount: cartCount - confirmed,
+      items: items.sort((left, right) => Number(right.origin === '补位') - Number(left.origin === '补位') ||
+        Number(right.status === '已确认加车') - Number(left.status === '已确认加车'))
+    }
+  })
+})
+const expandedAccountSelection = computed(() =>
+  accountSelectionRows.value.find((account) => account.id === accountSelectionExpandedId.value))
+const accountSelectionPage = useProductListPage(computed(() => expandedAccountSelection.value?.items ?? []))
+const { items: accountSelectionPageItems, bind: accountSelectionPager } = accountSelectionPage
+
+function toggleAccountSelection(accountId: number): void {
+  accountSelectionExpandedId.value = accountSelectionExpandedId.value === accountId ? null : accountId
+  accountSelectionPage.setPage(1)
+}
+
+async function readAccountSelectionReport(): Promise<void> {
+  const request = ++accountSelectionRequest
+  accountSelectionLoading.value = true
+  accountSelectionError.value = ''
+  try {
+    let batchId = accountSelectionBatchId.value
+    if (!batchId) {
+      const result = await runRecovery(['batch', 'recent'])
+      if (request !== accountSelectionRequest) return
+      batchId = (result.batch as SelectionRecoveryBatch | null)?.batchId ?? ''
+      accountSelectionBatchId.value = batchId
+    }
+    if (!batchId) return
+    const result = await runRecovery(['batch', 'logs', '--batch-id', batchId, '--account-summary'])
+    if (request !== accountSelectionRequest) return
+    accountSelectionReport.value = {
+      accounts: Array.isArray(result.accounts) ? result.accounts as AccountSelectionLogSummary[] : [],
+      logs: Array.isArray(result.runLogs) ? result.runLogs as SelectionRunLog[] : []
+    }
+  } catch (cause) {
+    if (request === accountSelectionRequest) accountSelectionError.value = '读取账号选品明细失败：' + conciseFailureMessage(cause)
+  } finally {
+    if (request === accountSelectionRequest) accountSelectionLoading.value = false
+  }
+}
+
+function openAccountSelection(batchId = recoveryBatch.value?.batchId ?? ''): void {
+  const dialog = accountSelectionDialog.value
+  if (!dialog || dialog.open) return
+  accountSelectionBatchId.value = batchId
+  accountSelectionReport.value = null
+  accountSelectionExpandedId.value = null
+  accountSelectionPage.setPage(1)
+  dialog.showModal()
+  void readAccountSelectionReport()
+}
+
+function closeAccountSelection(): void {
+  accountSelectionRequest += 1
+  accountSelectionLoading.value = false
+  accountSelectionReport.value = null
+  accountSelectionBatchId.value = ''
+}
+
 const selectionProgressNeedsRecovery = computed(() =>
   selectionProgress.value?.mode === 'batch' &&
   selectionProgress.value.state === 'finished' &&
@@ -2759,7 +2944,7 @@ async function loadGlobal(): Promise<void> {
       Boolean(item && typeof item === 'object' && typeof item.id === 'string' && typeof item.categoryId === 'string' && Array.isArray(item.categoryPath)))
     : []
   global.candidateCollectorAccountIds = Array.isArray(settings.candidateCollectorAccountIds)
-    ? [...new Set(settings.candidateCollectorAccountIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))].slice(0, 2)
+    ? [...new Set(settings.candidateCollectorAccountIds.map(Number).filter((id) => Number.isSafeInteger(id) && id > 0))]
     : []
   global.selectionMode = settings.selectionMode === 'category' ? 'category' : 'general'
   global.categoryMode = settings.categoryMode === 'manual' ? 'manual' : 'auto'
@@ -3445,8 +3630,8 @@ async function saveGlobal(): Promise<boolean> {
     if (global.candidatePoolTarget < demand.total) {
       throw new Error(`候选池目标 ${global.candidatePoolTarget} 件小于已启用消费账号目标合计 ${demand.total} 件（${demand.detail || '无账号'}）。请增加池目标后保存。`)
     }
-    if (global.candidateCollectorAccountIds.length > 2 || new Set(global.candidateCollectorAccountIds).size !== global.candidateCollectorAccountIds.length) {
-      throw new Error('候选采集账号最多选择两个不同账号。')
+    if (new Set(global.candidateCollectorAccountIds).size !== global.candidateCollectorAccountIds.length) {
+      throw new Error('候选采集账号不能重复。')
     }
     if (global.selectionMode === 'category' && global.categoryMode === 'manual' && !hasSelectedCategory(global.categorySelection)) {
       throw new Error('已选择手动选类目，请至少勾选一个类目；或切回自动推荐。')
@@ -3910,6 +4095,11 @@ function resetHotSpotRootOnlyCursors(
   return changed
 }
 
+function savedCategoryStartIndex(batch: SelectionRecoveryBatch): number | undefined {
+  const index = batch.payload.categoryStartIndex
+  return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? index : undefined
+}
+
 function batchCandidatePoolFingerprint(snapshot: Record<string, unknown>): string {
   if (snapshot.candidatePoolMode === 'quota') {
     return stableJson({
@@ -4011,10 +4201,11 @@ async function collectBatchCandidatePoolByQuota(
 ): Promise<{ batch: SelectionRecoveryBatch; pool: BatchCandidatePool; ready: boolean; autoResumeAllowed?: boolean; collectorWait?: string }> {
   const snapshot = batch.payload.settingsSnapshot as Record<string, unknown>
   const rules = snapshot.candidatePoolQuotas as CandidatePoolQuotaRule[]
+  const categoryStartIndex = savedCategoryStartIndex(batch)
   const target = Number(snapshot.candidatePoolTarget)
   const collectorIds = (snapshot.candidateCollectorAccountIds as number[]).map(Number)
   if (!Array.isArray(rules) || !rules.length || rules.reduce((sum, rule) => sum + rule.target, 0) !== target ||
-      ![1, 2].includes(collectorIds.length) || new Set(collectorIds).size !== collectorIds.length) {
+      !collectorIds.length || new Set(collectorIds).size !== collectorIds.length) {
     throw new Error('批次品类配额与采集账号快照无效，未开始消费账号选品。')
   }
   if (rules.some((rule) => rule.sourceKey === 'hotSpot' && rule.categoryPath.length > 1)) {
@@ -4118,7 +4309,9 @@ async function collectBatchCandidatePoolByQuota(
     sourceState.collectors[String(collectorId)] = collectorState
     let browserUsed = false
     try {
-      const schedule = Array.from({ length: 3 }, (_, pass) => rules.map((rule) => ({ rule, pass }))).flat()
+      const start = (collectorState.nextQuotaRuleIndex ?? categoryStartIndex ?? 0) % rules.length
+      const orderedRules = [...rules.slice(start), ...rules.slice(0, start)]
+      const schedule = Array.from({ length: 3 }, (_, pass) => orderedRules.map((rule) => ({ rule, pass }))).flat()
       collectorRules: for (const { rule, pass } of schedule) {
         if (currentAccountReady || manualPausePending() || backoffScheduled || sourceState.autoResumeAllowed === false ||
             (collectorState.nextRetryAt && Date.parse(collectorState.nextRetryAt) > Date.now())) break
@@ -4165,6 +4358,7 @@ async function collectBatchCandidatePoolByQuota(
                 categorySelection: selection,
                 _quotaCategoryPath: rule.categoryPath, _visibleSourcesOnly: true, _candidatePoolCollectOnly: true,
                 _collectorSourceKey: rule.sourceKey,
+                _categoryStartIndex: categoryStartIndex,
                 _candidatePoolLimit: Math.min(2000, Math.max(1, effectiveTargets.get(rule.id) ?? rule.target)),
                 _candidateDesiredPoolCount: Math.min(2000, Math.max(1, effectiveTargets.get(rule.id) ?? rule.target)),
                 _candidatePoolRawLimit: state.rawLimit ?? Math.min(2000, Math.max(40, (effectiveTargets.get(rule.id) ?? rule.target) * 8)),
@@ -4282,6 +4476,9 @@ async function collectBatchCandidatePoolByQuota(
                 new Date(Date.now() + Math.min(30, 5 * 2 ** (state.samePoolCount - 1)) * 60_000).toISOString()
             }
             collectorState.nextRetryAt = undefined
+            if (categoryStartIndex !== undefined) {
+              collectorState.nextQuotaRuleIndex = (rules.indexOf(rule) + 1) % rules.length
+            }
             await savePool(newRows, collectorId)
             persisted = true
             if (newRows.length) currentAccountReady = await canUseSavedPool()
@@ -4472,9 +4669,9 @@ async function collectBatchCandidatePool(
   const staleIds = poolConfigMatches ? staleSavedPoolIds(batch, oldPool) : []
   const staleIdSet = new Set(staleIds)
   const preferredIds = preferredSavedPoolIds(batch, poolConfigMatches ? oldPool : undefined)
-  if (!Number.isInteger(target) || target < 1 || target > 2000 || ![1, 2].includes(collectorIds.length) ||
+  if (!Number.isInteger(target) || target < 1 || target > 2000 || !collectorIds.length ||
       new Set(collectorIds).size !== collectorIds.length) {
-    throw new Error('批次候选池缺少有效的目标数量或 1–2 个已启用采集账号；未开始消费账号选品。')
+    throw new Error('批次候选池缺少有效的目标数量或至少一个已启用采集账号；未开始消费账号选品。')
   }
   const collectorAccess = await loadCandidatePoolCollectorAccess(batch, collectorIds, recheckBlockedCollectors)
   if (snapshot?.candidatePoolMode === 'quota') {
@@ -4582,6 +4779,7 @@ async function collectBatchCandidatePool(
               excludedCategorySelection: snapshot?.excludedCategorySelection,
               _visibleSourcesOnly: true, _candidatePoolCollectOnly: true,
               _collectorSourceKey: sourceKey,
+              _categoryStartIndex: savedCategoryStartIndex(batch),
               _candidatePoolLimit: Math.min(2000, target),
               _candidateDesiredPoolCount: Math.min(2000, target),
               _candidatePoolRawLimit: collectorState.rawLimit ?? Math.min(2000, Math.max(40, target * 8)),
@@ -5461,6 +5659,10 @@ async function executeAccountSelection(
       ? recovery.state.selectedIndexes : []
     let completed: Array<Record<string, unknown>> = Array.isArray(recovery?.state.completed)
       ? recovery.state.completed : []
+    const accountRefill = Number(recovery?.state.sourcePoolState?.refillRound ?? 0) > 0 ||
+      recovery?.state.sourcePoolState?.firstSelectionPassFinished === true ||
+      (recovery?.state.stage === 'candidate_refilling' && completed.length > 0)
+    const newlyCollectedRefillIds = new Set<string>()
     const prepareSavedVideo = !publishPreparedOnly && completed.some(hasBatchVideoToPrepare)
     const blockedCartProductIds = new Set([
       ...blockedOtherProductIds,
@@ -5845,7 +6047,11 @@ async function executeAccountSelection(
             ? refill.categoryEnrichment as AccountCandidatePlan['categoryEnrichment'] : undefined
           const previousCount = fetched.length
           const byProduct = new Map(fetched.map((row) => [row.productId, row]))
-          for (const row of newRows) if (!byProduct.has(row.productId)) byProduct.set(row.productId, row)
+          for (const row of newRows) {
+            if (byProduct.has(row.productId)) continue
+            byProduct.set(row.productId, row)
+            newlyCollectedRefillIds.add(row.productId)
+          }
           fetched = [...byProduct.values()].map((row, index) => ({ ...row, cardIndex: index }))
           const hasPendingWork = Number(refillEnrichment?.deferredCount ?? 0) > 0 || refillSources.some((item) =>
             item.status === 'skipped' || Number(item.categoryTabNextOffset ?? 0) < Number(item.categoryTabTotal ?? 0)
@@ -6275,11 +6481,13 @@ async function executeAccountSelection(
           })
         }
         const registryReplacementCount = Math.max(0, Number(result.registryReplacementCount) || 0)
+        const registryReplacementIds = new Set(Array.isArray(result.registryReplacementProductIds)
+          ? result.registryReplacementProductIds.map(String).filter((id) => /^\d+$/.test(id)) : [])
         if (registryReplacementCount) {
           await recovery?.logEvent({
             stage: '选品登记', code: 'INFO_REGISTRY_CANDIDATE_REPLACED',
-            message: `已自动从后续候选补位 ${registryReplacementCount} 个，继续完成本轮选品。`,
-            detail: '前序候选因本机重复登记或类目冲突未能预留；补位商品仍经过同一筛选和加车核验。'
+            message: `本轮预留了 ${registryReplacementCount} 个备用候选。`,
+            detail: '备用候选仍经过同一筛选和加车核验，具体结果以逐商品回执为准。'
           })
         }
         const settlementWarnings = Array.isArray(result.registrySettlementWarnings)
@@ -6311,8 +6519,39 @@ async function executeAccountSelection(
         }
 
         const returned = Array.isArray(result.completed) ? result.completed as Array<Record<string, unknown>> : []
-        if (!returned.length && !poolConsumerTimedOut) throw new Error('百应没有返回已执行的商品结果。')
         const productEvents: SelectionRunLogInput[] = []
+        if (recovery) {
+          const priorIds = new Set(completed.map((item) => String(item.productId ?? '').trim()))
+          const candidateTitles = new Map(fetched.map((item) => [item.productId, item.title]))
+          const executionIndexes = new Set(selectedIndexesToExecute)
+          const selectedIds = new Set(fetched.filter((item) => executionIndexes.has(item.cardIndex)).map((item) => item.productId))
+          const refillIds = new Set(registryReplacementIds)
+          for (const item of returned) {
+            const productId = String(item.productId ?? '').trim()
+            if (!/^\d+$/.test(productId) || priorIds.has(productId) ||
+                (item.registryExcluded === true && !selectedIds.has(productId))) continue
+            if (accountRefill || newlyCollectedRefillIds.has(productId)) {
+              refillIds.add(productId)
+            } else if (!refillIds.has(productId)) {
+              productEvents.push({
+                stage: '账号选品', code: 'INFO_SELECTION_FIRST_PASS_PRODUCT',
+                message: '首轮处理此商品。', productId, productTitle: String(item.title ?? '')
+              })
+            }
+          }
+          for (const productId of refillIds) {
+            if (priorIds.has(productId)) continue
+            productEvents.push({
+              stage: '账号选品与补品', code: 'INFO_SELECTION_REFILL_PRODUCT',
+              message: registryReplacementIds.has(productId) ? '已预留为本轮备用候选。' : '为当前账号补充候选。',
+              productId, productTitle: candidateTitles.get(productId)
+            })
+          }
+        }
+        if (!returned.length && !poolConsumerTimedOut) {
+          await recovery?.logEvents(productEvents)
+          throw new Error('百应没有返回已执行的商品结果。')
+        }
         if (poolConsumerOnly && recovery) {
           const stages = [
             ['decisionDetailMs', '决策页加载及校验'],
@@ -8341,9 +8580,9 @@ async function runSelectionBatch(): Promise<void> {
       snapshot.candidatePoolTarget = selectedPoolTarget
       if (!Number.isInteger(Number(snapshot.candidatePoolTarget)) ||
           Number(snapshot.candidatePoolTarget) < 1 || Number(snapshot.candidatePoolTarget) > 2000 ||
-          ![1, 2].includes(collectorIds.length) || new Set(collectorIds).size !== collectorIds.length ||
+          !collectorIds.length || new Set(collectorIds).size !== collectorIds.length ||
           collectorIds.some((id) => !enabled.some((account) => account.id === id))) {
-        throw new Error('请先设置候选池目标数量，并从已启用账号中指定 1–2 个采集账号。')
+        throw new Error('请先设置候选池目标数量，并从已启用账号中指定至少一个采集账号。')
       }
       const consumerDemand = await activeConsumerDemand(snapshot)
       if (Number(snapshot.candidatePoolTarget) < consumerDemand.total) {
@@ -10138,6 +10377,7 @@ onUnmounted(() => {
     <div class="selection-list-toolbar" role="group" aria-label="候选商品列表">
       <button class="btn" type="button" :class="{ active: selectionListView === 'current' }" :aria-pressed="selectionListView === 'current'"
         data-workspace-section-trigger="selection-pools" data-workspace-section-stage="0" @click="showSelectionList('current')">当前候选</button>
+      <button class="btn" type="button" aria-haspopup="dialog" @click="openAccountSelection()">账号选品与补品</button>
       <button class="btn" type="button" :class="{ active: selectionListView === 'history' }" :aria-pressed="selectionListView === 'history'" @click="showSelectionList('history')">历史池</button>
       <button v-if="selectionListView === 'preview' || candidates.length" class="btn" type="button" :class="{ active: selectionListView === 'preview' }"
         :aria-pressed="selectionListView === 'preview'" @click="showSelectionList('preview')">预览（{{ candidates.length }}）</button>
@@ -10177,6 +10417,8 @@ onUnmounted(() => {
           <div class="selection-history-tools">
             <button v-if="savedPoolBrowserBatchId" class="btn" type="button" @click="closeSavedPoolBrowser">返回历史批次</button>
             <button v-else class="btn" type="button" :disabled="busy || savedLocalPoolLoading" @click="loadSavedLocalPools">刷新候选池</button>
+            <button v-if="savedPoolBrowserBatchId" class="btn" type="button" aria-haspopup="dialog"
+              @click="openAccountSelection(savedPoolBrowserBatchId)">本批账号选品与补品</button>
             <form v-if="savedPoolBrowserBatchId" class="saved-pool-search" @submit.prevent="loadSavedPoolItems(1)">
               <input v-model="savedPoolSearch" type="search" aria-label="按商品 ID 或名称搜索候选池" placeholder="搜索商品 ID 或名称">
               <button class="btn" type="submit" :disabled="savedPoolItemsLoading">搜索</button>
@@ -10259,6 +10501,63 @@ onUnmounted(() => {
     </div>
 
     <Teleport to="body">
+      <dialog ref="accountSelectionDialog" class="selection-info-dialog account-selection-dialog"
+        aria-labelledby="account-selection-heading" @close="closeAccountSelection">
+        <header class="section-title">
+          <h2 id="account-selection-heading">账号选品与补品</h2>
+          <div class="account-selection-actions">
+            <button class="btn" type="button" :disabled="accountSelectionLoading" @click="readAccountSelectionReport">刷新明细</button>
+            <form method="dialog"><button class="btn" type="submit" autofocus>关闭</button></form>
+          </div>
+        </header>
+        <div class="selection-info-content">
+          <p v-if="accountSelectionBatchId" class="hint">批次 {{ accountSelectionBatchId }}</p>
+          <p v-if="accountSelectionLoading" class="hint" role="status">正在读取账号选品记录…</p>
+          <p v-if="accountSelectionError" class="error" role="alert">{{ accountSelectionError }}</p>
+          <p v-if="!accountSelectionLoading && !accountSelectionError && !accountSelectionRows.length" class="hint">
+            {{ accountSelectionBatchId ? '此批次尚无账号选品记录。' : '本机尚无选品批次。' }}
+          </p>
+          <div v-if="accountSelectionRows.length" class="account-selection-table">
+            <table aria-label="账号选品汇总">
+              <thead><tr><th>账号</th><th>本批目标</th><th>确认加车</th><th>剩余缺额</th><th>补位加车 / 候选</th><th>商品明细</th></tr></thead>
+              <tbody>
+                <tr v-for="account in accountSelectionRows" :key="account.id" :class="{ 'account-selection-active': account.id === accountSelectionExpandedId }">
+                  <th scope="row">{{ account.name }}</th>
+                  <td>{{ account.target ?? '未记录' }}</td>
+                  <td>{{ account.cartCount }}</td>
+                  <td>{{ account.missing ?? '未记录' }}</td>
+                  <td>{{ account.refillCount ? `${account.refillConfirmed} / ${account.refillCount} 件` : '无逐件记录' }}</td>
+                  <td><button class="btn" type="button" :aria-expanded="account.id === accountSelectionExpandedId"
+                    @click="toggleAccountSelection(account.id)">{{ account.id === accountSelectionExpandedId ? '收起' : '展开' }}</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <section v-if="expandedAccountSelection" class="account-selection-details" aria-label="选中账号的商品明细">
+            <h3>{{ expandedAccountSelection.name }} · 商品明细</h3>
+            <p v-if="expandedAccountSelection.unlistedCartCount" class="hint">历史记录额外确认加车 {{ expandedAccountSelection.unlistedCartCount }} 件，未保存对应商品明细。</p>
+            <p v-if="expandedAccountSelection.lastReplacementNotice" class="hint">最近一次登记补位记录 · {{ expandedAccountSelection.lastReplacementNotice }}</p>
+            <p v-if="expandedAccountSelection.lastRefillSchedule" class="hint">最近一次补品安排 · {{ expandedAccountSelection.lastRefillSchedule }}</p>
+            <p v-if="!expandedAccountSelection.items.length" class="hint">此账号尚无逐商品明细。</p>
+            <template v-else>
+              <div class="account-selection-table">
+                <table aria-label="逐商品选品结果">
+                  <thead><tr><th>商品</th><th>选品阶段</th><th>处理结果</th></tr></thead>
+                  <tbody>
+                    <tr v-for="item in accountSelectionPageItems" :key="item.productId" class="product-list-lazy-row">
+                      <td><strong>{{ item.title || '未记录名称' }}</strong><small>商品 ID {{ item.productId }}</small></td>
+                      <td>{{ item.origin ?? '未记录' }}</td>
+                      <td><strong>{{ item.status }}</strong><small v-if="item.reason">{{ item.reason }}</small></td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <ProductListPageSize label="账号商品明细" v-bind="accountSelectionPager"
+                @update:size="accountSelectionPage.setSize" @update:page="accountSelectionPage.setPage" />
+            </template>
+          </section>
+        </div>
+      </dialog>
       <div v-if="selectionDetailsOpen" class="selection-settings-dialog-backdrop selection-info-mask" @click.self="selectionDetailsOpen = false" @keydown.esc.window.stop="selectionDetailsOpen = false">
         <section class="selection-info-dialog" role="dialog" aria-modal="true" aria-label="批次详情与定时选品">
           <header class="section-title"><h2>批次详情与定时</h2><button class="btn" type="button" @click="selectionDetailsOpen = false">关闭</button></header>
@@ -10669,9 +10968,9 @@ onUnmounted(() => {
           <section v-if="settingsSection === 'pool'" id="candidate-collector-pool" class="card">
             <h2>候选池采集设置</h2>
             <fieldset class="settings-collector-list">
-              <legend>采集账号（选 1–2 个）</legend>
+              <legend>采集账号（已选 {{ global.candidateCollectorAccountIds.length }} 个）</legend>
               <label v-for="account in selectionScopeAccounts" :key="account.id">
-                <input v-model="global.candidateCollectorAccountIds" type="checkbox" :value="account.id" :disabled="busy || (!global.candidateCollectorAccountIds.includes(account.id) && (account.status !== 'active' || global.candidateCollectorAccountIds.length >= 2))">
+                <input v-model="global.candidateCollectorAccountIds" type="checkbox" :value="account.id" :disabled="busy || (!global.candidateCollectorAccountIds.includes(account.id) && account.status !== 'active')">
                 {{ account.name }}（ID {{ account.id }}）
               </label>
             </fieldset>
@@ -11071,6 +11370,18 @@ onUnmounted(() => {
 .selection-info-dialog > header h2 { margin: 0; font-size: 17px; }
 .selection-info-content { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .selection-info-content > * { flex-shrink: 0; }
+.account-selection-dialog { width: min(1040px, calc(100vw - 32px)); color: var(--text); border: 1px solid var(--border); }
+.account-selection-dialog:not([open]) { display: none; }
+.account-selection-dialog::backdrop { background: rgb(0 0 0 / 38%); }
+.account-selection-actions { display: flex; gap: 8px; }
+.account-selection-table { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); }
+.account-selection-table table { width: 100%; border-collapse: collapse; }
+.account-selection-table th, .account-selection-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
+.account-selection-table thead th, .account-selection-table td:nth-child(2) { white-space: nowrap; }
+.account-selection-table tbody tr:last-child > * { border-bottom: 0; }
+.account-selection-table small { display: block; margin-top: 2px; color: var(--text-muted); }
+.account-selection-active { background: var(--bg-soft, #edf5ff); }
+.account-selection-details h3 { margin: 8px 0; font-size: 14px; }
 .selection-path-warning { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; margin: 0; padding: 10px 12px; border: 1px solid #e8cf96; border-radius: var(--radius); background: #fff8e9; color: #74511c; font-size: 12px; line-height: 1.5; }
 .selection-path-warning .btn { flex-shrink: 0; }
 .selection-top-feedback { flex-shrink: 0; margin: 0; line-height: 1.5; }

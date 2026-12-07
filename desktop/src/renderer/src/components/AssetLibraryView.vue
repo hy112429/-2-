@@ -78,6 +78,11 @@ const downloadRows = computed(() => {
   const active = (row: MaterialDownloadProgress): boolean => activeDownloadStatuses.has(row.status) || waitingToRetry(row)
   return [...downloads.value].sort((a, b) => Number(active(b)) - Number(active(a)) ||
     (active(a) && active(b) ? a.id.localeCompare(b.id) : b.updatedAt - a.updatedAt))
+    .map((row) => {
+      const screening = row.screening ?? []
+      const duplicateCount = screening.filter(entry => entry.kind === 'duplicate').length
+      return { ...row, screening, duplicateCount, watermarkCount: screening.length - duplicateCount }
+    })
 })
 const thumbMap = reactive<Record<number, string>>({})
 const UNASSIGNED_ACCOUNT = '__unassigned__'
@@ -479,6 +484,24 @@ onBeforeUnmount(() => {
             <span>{{ row.filePercent === undefined ? '下载中' : `${row.filePercent}%` }}</span>
           </div>
           <p v-if="row.reason" class="download-reason">{{ row.reason }}</p>
+          <details v-if="row.screening.length" class="download-screening">
+            <summary>
+              <span>筛查明细</span>
+              <span>重复跳过 {{ row.duplicateCount }} 条</span>
+              <span>确认水印拦截 {{ row.watermarkCount }} 条</span>
+            </summary>
+            <ul>
+              <li v-for="entry in row.screening" :key="`${entry.kind}:${entry.item}`">
+                <strong>{{ entry.item }}</strong>
+                <span>{{ entry.kind === 'duplicate' ? '重复跳过' : '确认水印拦截' }} · {{ entry.reason }}</span>
+                <small v-if="entry.overlap !== undefined || entry.matched">
+                  <template v-if="entry.overlap !== undefined">画面重合 {{ Math.round(entry.overlap * 100) }}%</template>
+                  <template v-if="entry.overlap !== undefined && entry.matched"> · </template>
+                  <template v-if="entry.matched">匹配 {{ entry.matched }}</template>
+                </small>
+              </li>
+            </ul>
+          </details>
         </article>
       </div>
       <ProductListPageSize label="素材下载进度" v-bind="downloadPage" @update:size="downloadPager.setSize" @update:page="downloadPager.setPage" />
@@ -670,6 +693,12 @@ onBeforeUnmount(() => {
 .download-file-progress progress { width: min(100%, 480px); height: 11px; accent-color: var(--brand); }
 .download-file-progress span { flex-shrink: 0; }
 .download-reason { color: var(--text-muted); overflow-wrap: anywhere; }
+.download-screening { margin-top: 8px; font-size: 12px; }
+.download-screening summary { cursor: pointer; padding-block: 3px; color: var(--brand); }
+.download-screening summary span + span { margin-inline-start: 10px; color: var(--text-muted); }
+.download-screening ul { list-style: none; padding: 0; margin: 4px 0 0; }
+.download-screening li { display: flex; flex-wrap: wrap; gap: 4px 10px; border-top: 1px solid var(--border); padding: 6px 0; overflow-wrap: anywhere; }
+.download-screening li small { color: var(--text-muted); }
 
 .fld {
   display: flex;

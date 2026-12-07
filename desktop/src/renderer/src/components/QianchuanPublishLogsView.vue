@@ -17,6 +17,7 @@ interface PlanLogSummary {
   daily_budget_yuan: number
   commission_rate: number
   roi_target: number
+  strategy_snapshot_json?: string
   scheduled_at?: string
   schedule_state?: string
   status: string
@@ -67,6 +68,18 @@ const error = ref('')
 const detailError = ref('')
 
 const pageCount = computed(() => Math.max(1, Math.ceil(total.value / pageSize.value)))
+const planStrategy = computed(() => {
+  const json = selectedJob.value?.strategy_snapshot_json
+  return (json ? JSON.parse(json) : {}) as {
+    delivery_mode?: string; video_source?: string; long_running?: number
+    delivery_start_date?: string; delivery_end_date?: string; home_visibility?: string
+  }
+})
+const displayedMaterial = computed(() => ({
+  smart: '仅智能优选', uploaded: '智能优选 + 自选上传视频', my_video: '智能优选 + 自选已发布视频',
+  both: '智能优选 + 自选上传与已发布视频'
+} as Record<string, string>)[planStrategy.value.video_source ?? ''] || '智能优选 + 自选')
+
 
 function statusLabel(status: string): string {
   return ({ ready: '待发布', submitting: '发布中', published: '已发布', blocked: '发布前停止', needs_review: '待核查' } as Record<string, string>)[status] ?? status
@@ -212,7 +225,7 @@ onMounted(() => { void load() })
         <p v-else-if="detailError" class="error-banner">{{ detailError }}</p>
         <div v-else-if="selectedJob" class="plan-detail">
           <header class="detail-header"><div><div class="detail-title"><h2>计划发布详情</h2><i class="state-pill" :class="'is-' + statusTone(selectedJob.status)">{{ statusLabel(selectedJob.status) }}</i></div><p>{{ selectedJob.plan_name }} · 任务 #{{ selectedJob.id }}</p><small>创建：{{ format(selectedJob.created_at) }}　最近更新：{{ format(selectedJob.updated_at) }}</small></div></header>
-          <section class="summary-card"><div><b>账号</b><span>{{ selectedJob.account_name || selectedJob.account_id }}</span></div><div><b>商品 ID</b><span>{{ selectedJob.product_id }}</span></div><div><b>广告主 ID</b><span>{{ selectedJob.advertiser_id || '未记录' }}</span></div><div><b>日预算</b><span>{{ selectedJob.daily_budget_yuan }} 元</span></div><div><b>保本 ROI</b><span>{{ Number(selectedJob.roi_target || 0).toFixed(2) }}</span></div><div><b>千川计划 ID</b><span>{{ selectedJob.remote_plan_id || '尚未确认' }}</span></div><div class="wide"><b>素材上传结果</b><span>{{ uploadLabel(selectedJob.upload_summary) }}</span></div><div class="wide"><b>远端素材 ID</b><span class="material-ids">{{ materialIds(selectedJob.upload_summary) }}</span></div><div><b>当前阶段</b><span>{{ currentStage() }}</span></div></section>
+          <section class="summary-card"><div><b>账号</b><span>{{ selectedJob.account_name || selectedJob.account_id }}</span></div><div><b>商品 ID</b><span>{{ selectedJob.product_id }}</span></div><div><b>广告主 ID</b><span>{{ selectedJob.advertiser_id || '未记录' }}</span></div><div><b>日预算</b><span>{{ selectedJob.daily_budget_yuan }} 元</span></div><div><b>投放方式</b><span>{{ planStrategy.delivery_mode || '控成本投放' }}</span></div><div><b>素材方式</b><span>{{ displayedMaterial }}</span></div><div v-if="planStrategy.delivery_mode !== '放量投放'"><b>净成交 ROI</b><span>{{ Number(selectedJob.roi_target || 0).toFixed(2) }}</span></div><div v-if="planStrategy.delivery_mode"><b>投放时间</b><span>{{ planStrategy.long_running ? '长期投放' : planStrategy.delivery_start_date + ' 至 ' + planStrategy.delivery_end_date }}</span></div><div><b>千川计划 ID</b><span>{{ selectedJob.remote_plan_id || '尚未确认' }}</span></div><div class="wide"><b>素材上传结果</b><span>{{ uploadLabel(selectedJob.upload_summary) }}</span></div><div class="wide"><b>远端素材 ID</b><span class="material-ids">{{ materialIds(selectedJob.upload_summary) }}</span></div><div><b>当前阶段</b><span>{{ currentStage() }}</span></div></section>
           <p v-if="selectedJob.upload_summary?.lastFailure" class="reason">素材待核查：{{ selectedJob.upload_summary.lastFailure }}</p>
           <p v-if="selectedJob.reason" class="reason">当前说明：{{ selectedJob.reason }}</p>
           <p v-if="selectedJob.scheduled_at">定时提交（北京时间）：{{ format(selectedJob.scheduled_at) }} · {{ scheduleStateLabel(selectedJob.schedule_state) }}</p>

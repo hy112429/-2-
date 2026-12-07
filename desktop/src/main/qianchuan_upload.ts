@@ -99,13 +99,19 @@ export async function enqueuePostPublishAssets(
   const eligible = await getPostPublishEligibleAssets(accountId)
   const rows = Array.isArray(eligible['rows']) ? eligible['rows'] as Json[] : []
   const requested = new Set(assetIds.map((value) => positiveId(value, '素材 ID')))
-  const allowed = rows.filter((row) => row['eligible'] === true &&
+  const matching = rows.filter((row) =>
     row['sourceType'] === 'web_download' && Number(row['accountId']) === accountId &&
     String(row['productId'] ?? '') === productId && requested.has(Number(row['assetId'])))
+  const allowed = matching.filter((row) => row['eligible'] === true)
+  const watermarkRejections = new Map(matching.filter((row) => row['reasonCode'] === 'moving_watermark')
+    .map((row) => [Number(row['assetId']), {
+      assetId: Number(row['assetId']), code: 'moving_watermark', reason: stringValue(row['reason'])
+    }]))
   const allowedIds = [...new Set(allowed.map((row) => positiveId(row['assetId'], '素材 ID')))]
   if (!allowedIds.length) {
     return { ok: true, acceptedCount: 0, rejectedCount: assetIds.length,
-      jobs: [], rejected: assetIds.map((assetId) => ({ assetId, reason: '入队前复核时已不满足 Step17 eligible 资格' })) }
+      jobs: [], rejected: assetIds.map((assetId) => watermarkRejections.get(assetId) ??
+        { assetId, reason: '入队前复核时已不满足 Step17 eligible 资格' }) }
   }
   const queued = await queueCommand('enqueue', [
     '--account-id', String(positiveId(accountId, '抖音账号 ID')),
@@ -115,7 +121,9 @@ export async function enqueuePostPublishAssets(
     '--advertiser-id', advertiserId
   ])
   activateQueuedUploads(queued)
-  return queued
+  if (!watermarkRejections.size) return queued
+  const rejected = [...(Array.isArray(queued['rejected']) ? queued['rejected'] : []), ...watermarkRejections.values()]
+  return { ...queued, rejected, rejectedCount: rejected.length }
 }
 
 export function isQianchuanUploadActiveInSession(id: number): boolean {

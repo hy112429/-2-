@@ -1,5 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain } from 'electron'
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'path'
 
 /**
@@ -61,24 +61,60 @@ function settingsPath(): string {
   return join(app.getPath('userData'), 'app-settings.json')
 }
 
+interface QianchuanExecutionTarget {
+  accountId: number
+  accountName: string
+  qianchuanAccountId: number
+  principalAccountId: number
+  advertiserId: string
+}
+
 interface AppSettings {
   downloadDir?: string
   lastPublishVideoDir?: string
   lastProfileDir?: string
   lastAccountDownloadDir?: string
+  qianchuanExecutionTargets?: QianchuanExecutionTarget[]
 }
 
-function readSettings(): AppSettings {
+function readSettings(strict = false): AppSettings {
   try {
-    return JSON.parse(readFileSync(settingsPath(), 'utf-8')) as AppSettings
-  } catch {
+    const settings: unknown = JSON.parse(readFileSync(settingsPath(), 'utf-8'))
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('本机设置格式无效')
+    return settings as AppSettings
+  } catch (error) {
+    if (strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
     return {}
   }
 }
 
 function writeSettings(next: AppSettings): void {
-  mkdirSync(dirname(settingsPath()), { recursive: true })
-  writeFileSync(settingsPath(), JSON.stringify(next, null, 2), 'utf-8')
+  const path = settingsPath()
+  const temporaryPath = `${path}.${process.pid}.tmp`
+  mkdirSync(dirname(path), { recursive: true })
+  try {
+    writeFileSync(temporaryPath, JSON.stringify(next, null, 2), 'utf-8')
+    renameSync(temporaryPath, path)
+  } finally {
+    rmSync(temporaryPath, { force: true })
+  }
+}
+
+function parseQianchuanExecutionTargets(value: unknown): QianchuanExecutionTarget[] {
+  if (!Array.isArray(value)) throw new Error('千川执行账号设置格式无效')
+  const accountIds = new Set<number>()
+  return value.map((entry: unknown) => {
+    const target = entry as Partial<QianchuanExecutionTarget> | null
+    if (!target || typeof target.accountId !== 'number' || typeof target.qianchuanAccountId !== 'number' ||
+      typeof target.principalAccountId !== 'number' || ![target.accountId, target.qianchuanAccountId, target.principalAccountId]
+        .every((id) => Number.isSafeInteger(id) && id > 0) || accountIds.has(target.accountId) ||
+      typeof target.accountName !== 'string' || typeof target.advertiserId !== 'string' || !/^\d{8,20}$/.test(target.advertiserId)) {
+      throw new Error('千川执行账号或绑定信息无效')
+    }
+    accountIds.add(target.accountId)
+    return { accountId: target.accountId, accountName: target.accountName, qianchuanAccountId: target.qianchuanAccountId,
+      principalAccountId: target.principalAccountId, advertiserId: target.advertiserId }
+  })
 }
 
 /** 当前下载目录（未设置时用默认值） */
@@ -96,13 +132,20 @@ function existingDirectory(value: string | undefined): string | undefined {
   }
 }
 
-function rememberDirectory(key: keyof AppSettings, directory: string): void {
+function rememberDirectory(key: Exclude<keyof AppSettings, 'qianchuanExecutionTargets'>, directory: string): void {
   writeSettings({ ...readSettings(), [key]: directory })
 }
 
 export function registerAppDirsIpc(): void {
   ipcMain.handle('app:getPaths', () => getClientPaths())
   ipcMain.handle('dir:getDownloadDir', () => getDownloadDir())
+  ipcMain.handle('qianchuan:execution-scope:get', () =>
+    parseQianchuanExecutionTargets(readSettings(true).qianchuanExecutionTargets ?? []))
+  ipcMain.handle('qianchuan:execution-scope:save', (_event, value: unknown) => {
+    const targets = parseQianchuanExecutionTargets(value)
+    writeSettings({ ...readSettings(true), qianchuanExecutionTargets: targets })
+    return targets
+  })
 
   // 本地发布计划仅接收 MP4 文件，不触发任何平台上传。
   ipcMain.handle('dir:choosePublishVideoFile', async () => {

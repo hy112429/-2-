@@ -1,9 +1,12 @@
-import { app, shell, BrowserWindow, ipcMain, protocol, screen } from 'electron'
+import { app, shell, BrowserWindow, dialog, ipcMain, protocol, screen } from 'electron'
+import { execFile } from 'node:child_process'
+import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'path'
+import { promisify } from 'node:util'
 import { electronApp, optimizer, is } from '@electron-toolkit/utils'
 import { registerLoginIpc, disposeLogin } from './login'
-import { registerEngineIpc, disposeEngine, runEngineCommand } from './engine'
-import { getClientPaths, getIsolatedTestRoot, registerAppDirsIpc } from './app-dirs'
+import { getEngineDir, getPythonPath, getPythonSpawnEnvironment, registerEngineIpc, disposeEngine, runEngineCommand } from './engine'
+import { getClientPaths, getDownloadDir, getIsolatedTestRoot, registerAppDirsIpc } from './app-dirs'
 import { registerAssetsIpc } from './assets'
 import { registerBaiyingBatchIpc, disposeBaiyingBatch, startCartVideoDownloadScheduler } from './baiying_batch'
 import { registerToutiaoBatchIpc, disposeToutiaoBatch } from './toutiao_batch'
@@ -120,10 +123,94 @@ async function ensureDatabaseSchema(): Promise<void> {
   }
 }
 
+async function runClientMaintenance(args: string[], failureMessage: string): Promise<Record<string, unknown>> {
+  const run = await promisify(execFile)(getPythonPath(),
+    [join(getEngineDir(), 'client_upgrade.py'), '--user-data', app.getPath('userData'), ...args], {
+      windowsHide: true,
+      env: getPythonSpawnEnvironment()
+    }).catch((error: unknown) => {
+      const output = (error as { stdout?: string } | undefined)?.stdout
+      if (output) {
+        const result = JSON.parse(output) as { error?: string }
+        throw new Error(result.error ?? failureMessage)
+      }
+      throw error
+    })
+  const result = JSON.parse(run.stdout) as Record<string, unknown>
+  if (result.ok !== true) throw new Error(typeof result.error === 'string' ? result.error : failureMessage)
+  return result
+}
+
+async function migrateInstalledData(): Promise<void> {
+  if (!app.isPackaged || !existsSync(join(app.getPath('userData'), 'pending-legacy-upgrade.json'))) return
+  await runClientMaintenance([], '旧版资料升级未完成')
+}
+
+async function runLocalTaskCleanup(action: 'preview' | 'schedule' | 'apply'): Promise<Record<string, unknown>> {
+  return runClientMaintenance(['--cleanup', action, '--db', getClientPaths().databasePath], '本地清理执行失败')
+}
+
+function registerLocalTaskCleanupIpc(): void {
+  let requesting = false
+  ipcMain.handle('app:taskCleanupPreview', async () => {
+    const last = join(app.getPath('userData'), 'last-task-cleanup.json')
+    const summary = await runLocalTaskCleanup('preview')
+    return {
+      ...summary, canApply: app.isPackaged || Boolean(isolatedTestRoot),
+      lastCleanup: existsSync(last) ? JSON.parse(readFileSync(last, 'utf8')) : null
+    }
+  })
+  ipcMain.handle('app:openTaskCleanupFolder', async (_event, target: 'downloads' | 'backups') => {
+    const path = target === 'downloads' ? getDownloadDir()
+      : target === 'backups' ? join(getClientPaths().rootDir, 'task-cleanup-backups') : ''
+    if (!path || !statSync(path, { throwIfNoEntry: false })?.isDirectory()) throw new Error('该目录还没有创建')
+    const error = await shell.openPath(path)
+    if (error) throw new Error(error)
+  })
+  ipcMain.handle('app:scheduleTaskCleanup', async () => {
+    if (requesting || (!app.isPackaged && !isolatedTestRoot)) throw new Error('当前客户端不可执行清理')
+    requesting = true
+    try {
+      const { response } = await dialog.showMessageBox({
+        type: 'warning', title: '清理本地旧任务', message: '确认重启并清理本地旧任务？',
+        detail: '请先结束正在运行的任务。重启后先备份再清理，保留登录资料和已发布商品。每日选品、自动发布及千川自动任务开关会关闭，之后可重新开启。',
+        buttons: ['取消', '备份并重启清理'], defaultId: 0, cancelId: 0, noLink: true
+      })
+      if (response !== 1) return { scheduled: false }
+      if (getAutoPublisherProgress().state === 'running') throw new Error('抖音发布正在运行，请等发布结束后再清理')
+      await runLocalTaskCleanup('schedule')
+      app.relaunch()
+      setImmediate(() => app.quit())
+      return { scheduled: true }
+    } finally {
+      requesting = false
+    }
+  })
+}
+
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return
   // 让 Windows 任务栏正确识别本应用（通知、任务栏分组都依赖它）
   electronApp.setAppUserModelId('com.touguang.client')
+
+  try {
+    await migrateInstalledData()
+  } catch (error) {
+    dialog.showErrorBox('旧版资料升级未完成', error instanceof Error ? error.message : String(error))
+    app.quit()
+    return
+  }
+
+  if (existsSync(join(app.getPath('userData'), 'pending-task-cleanup.json'))) {
+    try {
+      await runLocalTaskCleanup('apply')
+    } catch (error) {
+      dialog.showErrorBox('本地清理未完成', `${error instanceof Error ? error.message : String(error)}\n备份和清理计划已保留，下次启动继续。`)
+      app.quit()
+      return
+    }
+  }
+  registerLocalTaskCleanupIpc()
 
   // 注册系统浏览器登录入口，以及客户端缓存态查询 / 导出给 Python 引擎
   // 必须在 whenReady 之后，因为里面要用到 session 和 safeStorage

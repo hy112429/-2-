@@ -1,9 +1,9 @@
 import { ipcMain } from 'electron'
 import { createHash } from 'node:crypto'
 import { createReadStream, mkdirSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { getClientPaths, getDownloadDir } from './app-dirs'
-import { failActiveMaterialDownload, reportMaterialDownloadFile, startMaterialDownload, updateMaterialDownload } from './assets'
+import { failActiveMaterialDownload, recordMaterialScreening, reportMaterialDownloadFile, startMaterialDownload, updateMaterialDownload, type MaterialScreeningDetail } from './assets'
 import { getCartVideoDownloadStatus, getPromotionVideoQuota, scheduleCartVideoTopUp } from './baiying_batch'
 import { runEngineCommand, runScript } from './engine'
 import { queryPlayableVideos, resolveAuthorizedAweme } from './qianchuan_api'
@@ -156,6 +156,23 @@ async function enabled(): Promise<boolean> {
   return settings['enabled'] === true
 }
 
+async function resumeCompletedReviewCollection(id: number, current: Json): Promise<boolean> {
+  if (current['status'] !== 'completed' || activeQueueIds.has(id)) return false
+  const qc = Number(current['qianchuanAccountId'])
+  if (!Number.isSafeInteger(qc) || qc < 1) return false
+  const account = safeId(current['accountId'], '素材任务账号 ID')
+  const product = String(current['productId'] ?? '')
+  const progress = await getPostPublishProductProgress(account, product, qc)
+  if (progress['reviewBeforePublish'] !== true) return false
+  const target = await getPromotionVideoQuota(account)
+  const uploaded = Number(progress['receivedUniqueCount'] ?? 0)
+  if (uploaded >= target || activeQueueIds.has(id)) return false
+  await saveStatus(id, 'needs_fill', `按审核后投放模式继续准备素材，已上传 ${uploaded}/${target} 条。`, {
+    stage: 'review_collection_resume', videoCount: uploaded
+  })
+  return true
+}
+
 function rows(value: unknown): Json[] {
   return Array.isArray(value) ? value.map(object) : []
 }
@@ -248,9 +265,10 @@ export async function runPostPublishQianchuanMaterialForQueue(
       const progress = await getPostPublishProductProgress(accountId, productId, localQianchuanId)
       accountVideoLimit = await getPromotionVideoQuota(accountId)
       const limits = object(quota['limits'])
-      targetCount = Math.min(accountVideoLimit, Math.max(1, Number(limits['perProductVideos'] ?? 10)))
-      uploadedUniqueCount = Math.max(0, Number(progress['uploadedUniqueCount'] ?? 0))
-      pendingCount = Math.max(0, Number(progress['activePendingCount'] ?? 0))
+      const reviewMode = progress['reviewBeforePublish'] === true
+      targetCount = reviewMode ? accountVideoLimit : Math.min(accountVideoLimit, Math.max(1, Number(limits['perProductVideos'] ?? 10)))
+      uploadedUniqueCount = Math.max(0, Number(progress[reviewMode ? 'receivedUniqueCount' : 'uploadedUniqueCount'] ?? 0))
+      pendingCount = Math.max(0, Number(progress[reviewMode ? 'scopedActiveUploadCount' : 'activePendingCount'] ?? 0))
       // Step17 入队时才按每日额度排期，准备不同的新素材无需等待额度释放。
       remaining = Math.max(0, targetCount - uploadedUniqueCount - pendingCount)
     } catch (error) {
@@ -276,14 +294,42 @@ export async function runPostPublishQianchuanMaterialForQueue(
     }
 
     // 下载逐条登记，先复用当前已归属本商品的素材。
+    let progressStarted = false
+    const ensureProgress = (): void => {
+      if (progressStarted) return
+      startMaterialDownload({ id: downloadId, source: 'postPublish', accountId, productId, status: 'preparing' })
+      progressStarted = true
+    }
+    const reportScreening = (entry: MaterialScreeningDetail): void => {
+      ensureProgress()
+      recordMaterialScreening(downloadId, entry)
+    }
+    const reportWatermark = (assetId: unknown, reason: unknown): void => {
+      const id = Number(assetId)
+      if (!Number.isSafeInteger(id) || id < 1) return
+      reportScreening({ kind: 'watermark', item: `素材 ID ${id}`,
+        reason: typeof reason === 'string' && reason.trim() ? reason : '已确认移动水印' })
+    }
+    const enqueueAssets = async (assetIds: number[]): Promise<Json> => {
+      const result = await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
+        principalAccountId, advertiserId, assetIds)
+      for (const rejection of rows(result['rejected'])) {
+        if (rejection['code'] === 'moving_watermark') reportWatermark(rejection['assetId'], rejection['reason'])
+      }
+      return result
+    }
+
     const previouslyQueuedVideoIds = new Set<string>()
     const videoIdPattern = new RegExp(`^${productId}_(\\d{8,25})_`)
     const findReusableAssets = async (paths?: ReadonlySet<string>, limit = remaining): Promise<number[]> => {
       const existing = await getPostPublishEligibleAssets(accountId)
       const productRows = rows(existing['rows']).filter((row) => row['sourceType'] === 'web_download' &&
         Number(row['accountId']) === accountId && String(row['productId'] ?? '') === productId)
-      const candidates = productRows.filter((row) => row['eligible'] === true &&
-        (!paths || paths.has(resolve(String(row['filePath'] ?? '')).toLowerCase())))
+      const scoped = paths ? productRows.filter((row) => paths.has(resolve(String(row['filePath'] ?? '')).toLowerCase())) : productRows
+      for (const row of scoped) {
+        if (row['reasonCode'] === 'moving_watermark') reportWatermark(row['assetId'], row['reason'])
+      }
+      const candidates = scoped.filter((row) => row['eligible'] === true)
       const seenContent = new Set<string>()
       const anchors: Array<{ id: string; path: string }> = []
       for (const row of productRows) {
@@ -301,14 +347,24 @@ export async function runPostPublishQianchuanMaterialForQueue(
         }
       }
       const uniqueAssets: Array<{ id: number; path: string }> = []
+      const itemByAssetId = new Map<number, string>()
       for (const row of candidates) {
+        const assetId = safeId(row['assetId'], '素材 ID')
         const videoId = videoIdPattern.exec(String(row['fileName'] ?? ''))?.[1]
-        if (videoId && previouslyQueuedVideoIds.has(videoId)) continue
+        const item = videoId ? `视频 ID ${videoId}` : `素材 ID ${assetId}`
+        if (videoId && previouslyQueuedVideoIds.has(videoId)) {
+          reportScreening({ kind: 'duplicate', item, reason: '该来源视频已有千川上传任务' })
+          continue
+        }
         const filePath = String(row['filePath'] ?? '')
         const fingerprint = filePath ? await fileSha256(filePath) : `asset:${row['assetId']}`
-        if (seenContent.has(fingerprint)) continue
+        if (seenContent.has(fingerprint)) {
+          reportScreening({ kind: 'duplicate', item, reason: '文件内容与已处理素材相同' })
+          continue
+        }
         seenContent.add(fingerprint)
-        uniqueAssets.push({ id: safeId(row['assetId'], '素材 ID'), path: filePath })
+        uniqueAssets.push({ id: assetId, path: filePath })
+        itemByAssetId.set(assetId, item)
       }
       if (!uniqueAssets.length) return []
       const checked = await runScript('video_visual_dedupe.py', {
@@ -328,6 +384,16 @@ export async function runPostPublishQianchuanMaterialForQueue(
       }
       if (Array.isArray(result['duplicates']) && result['duplicates'].length) {
         console.info(`[发布后素材] 账号 ${accountId} 商品 ${productId}：跳过 ${result['duplicates'].length} 条画面高度重复的视频`)
+        for (const duplicate of rows(result['duplicates'])) {
+          const item = itemByAssetId.get(Number(duplicate['assetId']))
+          if (!item) continue
+          const match = duplicate['matches']
+          const matched = uniqueAssets.find((asset) => asset.id === match)?.path ??
+            anchors.find((asset) => asset.id === match)?.path
+          reportScreening({ kind: 'duplicate', item, reason: '复核已有素材时发现画面高度相似',
+            overlap: typeof duplicate['overlap'] === 'number' ? duplicate['overlap'] : undefined,
+            matched: matched ? basename(matched) : undefined })
+        }
       }
       return acceptedIds
     }
@@ -336,6 +402,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
       reusableAssets = await findReusableAssets()
     } catch (error) {
       const reason = `无法复核已下载素材：${error instanceof Error ? error.message : String(error)}`
+      if (progressStarted) failActiveMaterialDownload(downloadId, reason)
       await saveStatus(id, 'needs_review', reason, { stage: 'existing_asset_check' })
       return { ok: false, status: 'needs_review', error: reason }
     }
@@ -355,18 +422,20 @@ export async function runPostPublishQianchuanMaterialForQueue(
       }
     }
     if (reusableAssets.length) {
-      const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
-        principalAccountId, advertiserId, reusableAssets)
+      const enqueued = await enqueueAssets(reusableAssets)
       const jobs = rows(enqueued['jobs'])
       const accepted = Math.max(0, Number(enqueued['acceptedCount'] ?? jobs.length))
       const acceptedAssetIds = jobs.map((job) => Number(job['assetId'])).filter((value) => Number.isSafeInteger(value) && value > 0)
       const uploadJobIds = jobs.map((job) => Number(job['id'])).filter((value) => Number.isSafeInteger(value) && value > 0)
       if (accepted < 1) {
         const reason = '加车后已下载素材在 Step17 入队复核时不再符合资格，请先核查素材归属。'
+        if (progressStarted) updateMaterialDownload(downloadId, { status: 'skipped', reason })
         await saveStatus(id, 'needs_review', reason, { stage: 'existing_asset_enqueue', assetIds: reusableAssets })
         return { ok: false, status: 'needs_review', error: reason }
       }
       const reason = `本次新增 ${accepted} 条同账号同商品素材到 Step17；千川不同素材 ${uploadedUniqueCount}/${targetCount}，上传后继续核对补位。`
+      if (progressStarted) updateMaterialDownload(downloadId, { status: 'skipped',
+        reason: `已复用 ${accepted} 条本地素材，本轮无需重新下载这些素材。` })
       await saveStatus(id, 'awaiting_upload', reason, {
         stage: 'step17_enqueue_existing', videoCount: accepted,
         assetIds: acceptedAssetIds, uploadJobIds
@@ -382,11 +451,12 @@ export async function runPostPublishQianchuanMaterialForQueue(
       const reason = status === 'candidate_exhausted'
         ? `已检查的百应采集会话暂无更多可用同款视频；千川不同素材 ${uploadedUniqueCount}/${targetCount}，另有 ${pendingCount} 条新素材正在处理。`
         : `百应同款视频尚未补齐，本地累计 ${Number(downloadState['uniqueCount'] ?? 0)} 条不同视频；千川不同素材 ${uploadedUniqueCount}/${targetCount}。${[...new Set(detail)].join('；')}`
+      if (progressStarted) updateMaterialDownload(downloadId, { status: 'skipped', reason })
       await saveStatus(id, status, reason, { stage: 'baiying_fill_wait', videoCount: uploadedUniqueCount })
       return { ok: true, status, reason, manualDownloadCheckpoint }
     }
 
-    startMaterialDownload({ id: downloadId, source: 'postPublish', accountId, productId, status: 'preparing' })
+    ensureProgress()
     let accountName: string
     let resolvedAweme: { advertiserId: string; awemeId: string; awemeName: string }
     try {
@@ -454,7 +524,11 @@ export async function runPostPublishQianchuanMaterialForQueue(
     await saveStatus(id, 'running', `开始下载 ${tasks.length} 条；重试上限为每条 2 次（最多 3 次尝试）。`, {
       stage: 'download_started', videoCount: videos.length
     })
-    const taskFiles = new Map(tasks.map((task, index) => [task.id, { path: resolve(task.dest).toLowerCase(), index: index + 1 }]))
+    const taskFiles = new Map(tasks.map((task, index) => {
+      const videoId = videos[index]?.videoId || videos[index]?.awemeItemId
+      return [task.id, { path: resolve(task.dest).toLowerCase(), index: index + 1,
+        item: videoId ? `视频 ID ${videoId}` : `下载任务 ${task.id}` }]
+    }))
     const registeredDownloads = new Set<string>()
     const registrationWarnings = new Set<string>()
     let downloadIssue = ''
@@ -474,7 +548,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
           registrationWarnings.add(tid)
           downloadIssue ||= String(data['message'] ?? '素材登记待核查')
         }
-        reportMaterialDownloadFile(downloadId, data, file.index, tasks.length)
+        reportMaterialDownloadFile(downloadId, data, file.index, tasks.length, file.item)
         if (data['type'] !== 'task') return
         if (data['status'] === 'failed') downloadIssue ||= String(data['message'] ?? '视频下载失败')
         if (data['status'] !== 'success') return
@@ -488,8 +562,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
           if (earlyJobs.length >= remaining) return
           const assets = await findReusableAssets(new Set([file.path]), 1)
           if (!assets.length) return
-          const enqueued = await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
-            principalAccountId, advertiserId, assets)
+          const enqueued = await enqueueAssets(assets)
           earlyJobs.push(...rows(enqueued['jobs']))
         }).catch((error) => {
           // 事件入队失效时，下载结束后仍会对已登记素材做一次完整资格复核。
@@ -557,8 +630,7 @@ export async function runPostPublishQianchuanMaterialForQueue(
     }
 
     const enqueued: Json = assetIds.length
-      ? await enqueuePostPublishAssets(accountId, productId, localQianchuanId,
-        principalAccountId, advertiserId, assetIds)
+      ? await enqueueAssets(assetIds)
       : { jobs: [] }
     const jobs = [...earlyJobs, ...rows(enqueued['jobs'])]
     const accepted = earlyJobs.length + Math.max(0, Number(enqueued['acceptedCount'] ?? rows(enqueued['jobs']).length))
@@ -604,6 +676,9 @@ export async function prepareScheduledQianchuanMaterial(queueId: number): Promis
   if (!await enabled()) return { ok: true, waiting: true, reason: '自动素材准备已关闭；开启后继续定时素材准备' }
   const current = object((await stateCommand('get', '--publish-queue-id', String(queueId)))['run'])
   const status = String(current['status'] ?? '')
+  if (status === 'completed' && await resumeCompletedReviewCollection(queueId, current)) {
+    return runPostPublishQianchuanMaterialForQueue(queueId, 'reconcile')
+  }
   if (!status || status === 'enqueued' || status === 'running') {
     return runPostPublishQianchuanMaterialForQueue(queueId, 'reconcile')
   }
@@ -759,6 +834,9 @@ async function preparePostPublishMaterialOnRequest(id: number, target?: Material
   }
   const current = object((await stateCommand('get', '--publish-queue-id', String(id)))['run'])
   const status = String(current['status'] ?? '')
+  if (status === 'completed' && await resumeCompletedReviewCollection(id, current)) {
+    return runPostPublishQianchuanMaterialForQueue(id, 'reconcile', false, target)
+  }
   if (status === 'running' || status === 'completed') return { ok: true, status, run: current }
   if (status === 'awaiting_upload') {
     return target

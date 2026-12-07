@@ -1,6 +1,14 @@
 import { BrowserWindow, ipcMain, shell } from 'electron'
 import { readFileSync } from 'fs'
 
+export interface MaterialScreeningDetail {
+  kind: 'duplicate' | 'watermark'
+  item: string
+  reason: string
+  overlap?: number
+  matched?: string
+}
+
 export interface MaterialDownloadProgress {
   id: string
   source: 'cart' | 'postPublish'
@@ -15,6 +23,7 @@ export interface MaterialDownloadProgress {
   filePercent?: number
   retryAt?: string
   reason?: string
+  screening?: MaterialScreeningDetail[]
   updatedAt: number
 }
 
@@ -55,21 +64,28 @@ function queueDownloadUpdate(id: string): void {
 }
 
 export function startMaterialDownload(task: Pick<MaterialDownloadProgress, 'id' | 'source' | 'accountId' | 'productId' | 'status'>): void {
-  materialDownloads.set(task.id, { ...task, completedCount: 0, updatedAt: Date.now() })
+  const previous = materialDownloads.get(task.id)
+  const screening = previous?.source === task.source && previous.accountId === task.accountId && previous.productId === task.productId
+    ? previous.screening : undefined
+  materialDownloads.set(task.id, { ...task, screening, completedCount: 0, updatedAt: Date.now() })
   queueDownloadUpdate(task.id)
 }
 
 type MaterialDownloadPatch = Partial<Omit<MaterialDownloadProgress, 'id' | 'source' | 'accountId' | 'productId' | 'updatedAt'>>
 
+function safeProgressText(text: string): string {
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[链接已省略]')
+    .replace(/[\w.-]*(?:authorization|cookie|token|secret|password|signature)[\w.-]*["']?\s*[:=][^\r\n]*/gi, '[凭证已省略]')
+    .replace(/\bBearer\s+\S+/gi, '[凭证已省略]')
+    .replace(/\s+/g, ' ').slice(0, 240)
+}
+
 export function updateMaterialDownload(id: string, patch: MaterialDownloadPatch): void {
   const row = materialDownloads.get(id)
   if (!row) return
   if (patch.reason) {
-    patch = { ...patch, reason: patch.reason
-      .replace(/https?:\/\/[^\s"'<>]+/gi, '[链接已省略]')
-      .replace(/[\w.-]*(?:authorization|cookie|token|secret|password|signature)[\w.-]*["']?\s*[:=][^\r\n]*/gi, '[凭证已省略]')
-      .replace(/\bBearer\s+\S+/gi, '[凭证已省略]')
-      .replace(/\s+/g, ' ').slice(0, 240) }
+    patch = { ...patch, reason: safeProgressText(patch.reason) }
   }
   if ((Object.keys(patch) as Array<keyof MaterialDownloadPatch>).every(key => row[key] === patch[key])) return
   materialDownloads.set(id, { ...row, ...patch, updatedAt: Date.now() })
@@ -83,6 +99,20 @@ export function updateMaterialDownload(id: string, patch: MaterialDownloadPatch)
   }
 }
 
+export function recordMaterialScreening(id: string, detail: MaterialScreeningDetail): void {
+  const row = materialDownloads.get(id)
+  if (!row) return
+  const item = safeProgressText(detail.item)
+  const screening = row.screening ?? []
+  if (screening.some((entry) => entry.kind === detail.kind && entry.item === item)) return
+  const overlap = detail.overlap
+  updateMaterialDownload(id, { screening: [...screening, {
+    kind: detail.kind, item, reason: safeProgressText(detail.reason),
+    overlap: typeof overlap === 'number' && Number.isFinite(overlap) && overlap >= 0 && overlap <= 1 ? overlap : undefined,
+    matched: detail.matched ? safeProgressText(detail.matched) : undefined
+  }] })
+}
+
 export function failActiveMaterialDownload(id: string, reason: string): void {
   const row = materialDownloads.get(id)
   if (row && !finishedDownloadStatuses.has(row.status)) {
@@ -91,8 +121,8 @@ export function failActiveMaterialDownload(id: string, reason: string): void {
 }
 
 export function reportMaterialDownloadFile(
-  id: string, event: { type?: unknown; status?: unknown; percent?: unknown; message?: unknown },
-  fileIndex: number, fileTotal: number
+  id: string, event: { type?: unknown; status?: unknown; percent?: unknown; message?: unknown; data?: unknown },
+  fileIndex: number, fileTotal: number, item: string
 ): void {
   if (event.type !== 'task') return
   const message = typeof event.message === 'string' ? event.message : ''
@@ -112,6 +142,16 @@ export function reportMaterialDownloadFile(
       break
     case 'failed':
     case 'skipped':
+      if (event.status === 'skipped' && typeof event.data === 'object' && event.data !== null) {
+        const data = event.data as Record<string, unknown>
+        if (data['kind'] === 'duplicate') {
+          recordMaterialScreening(id, {
+            kind: 'duplicate', item, reason: '与已保存素材画面高度相似',
+            overlap: typeof data['overlap'] === 'number' ? data['overlap'] : undefined,
+            matched: typeof data['matched'] === 'string' ? data['matched'] : undefined
+          })
+        }
+      }
       updateMaterialDownload(id, { ...file, status: 'preparing', reason: message })
       break
   }

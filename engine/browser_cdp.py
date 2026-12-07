@@ -19,8 +19,9 @@ import threading
 import time
 import math
 from datetime import datetime
+from itertools import chain
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional, Sequence
+from typing import Any, Callable, Dict, Optional, Sequence, TypeVar
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from playwright.sync_api import (
@@ -85,6 +86,7 @@ BAIYING_WORKBENCH_URL = (
     "?universal_page_params_id=a95eb4c6-75c7-4108-8334-12f7527a451c"
 )
 BAIYING_SELECTION_LIBRARY_URL = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
+MANAGED_START_PAGE = "about:blank#touguang-managed-start"
 BAIYING_LOGIN_CHECK_URL = BAIYING_WORKBENCH_URL
 SEARCHBOX_RECOVERY_RETRIES = 2
 SEARCHBOX_READY_TIMEOUT_MS = 10_000
@@ -5922,6 +5924,7 @@ def run_watch(profile_path: Path) -> int:
                         if not is_allowed_url(url):
                             emit({"type": "result", "id": command_id, "ok": False, "error": "目标网址不在允许的平台范围内"})
                         else:
+                            owned_page = None
                             try:
                                 target_path = urlparse(url).path.rstrip("/")
                                 page = next((
@@ -5934,8 +5937,13 @@ def run_watch(profile_path: Path) -> int:
                                     )
                                 ), None)
                                 if page is None:
-                                    page = context.new_page()
+                                    page = next((candidate for candidate in context.pages
+                                                 if not candidate.is_closed() and candidate.url == MANAGED_START_PAGE), None)
+                                    if page is None:
+                                        page = context.new_page()
+                                    owned_page = page
                                     attach_page(page, attached)
+                                    page.bring_to_front()
                                     page.goto(url, wait_until="domcontentloaded", timeout=45_000)
                                 else:
                                     page.bring_to_front()
@@ -5943,6 +5951,12 @@ def run_watch(profile_path: Path) -> int:
                                         page.goto(url, wait_until="domcontentloaded", timeout=45_000)
                                 emit({"type": "result", "id": command_id, "ok": True, "url": page.url, "title": page.title()})
                             except Exception as error:
+                                if owned_page is not None:
+                                    try:
+                                        if not owned_page.is_closed():
+                                            owned_page.close()
+                                    except PlaywrightError:
+                                        pass
                                 emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
                     elif action == "inspect":
                         emit({"type": "result", "id": command_id, "ok": True, "pages": page_snapshot(context)})
@@ -6127,6 +6141,12 @@ def run_watch(profile_path: Path) -> int:
                             emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
                     elif action == "close-browser":
                         try:
+                            if command.get("onlyLaunchPage") is True and any(
+                                not page.is_closed() and page.url != MANAGED_START_PAGE
+                                for browser_context in browser.contexts for page in browser_context.pages
+                            ):
+                                emit({"type": "result", "id": command_id, "ok": True, "browserClosed": False})
+                                continue
                             # 仅由主进程在确认 Chrome 是本轮自动启动后调用；关闭浏览器窗口会保留磁盘 profile 和登录态。
                             browser_cdp = browser.new_browser_cdp_session()
                             browser_cdp.send("Browser.close")
@@ -6328,21 +6348,25 @@ def _login_preflight_page(context: BrowserContext, browser: Browser, account_id:
     page = matches[0][1] if matches else _create_background_page(context, browser)
     setattr(page, "_touguang_login_preflight_marker", marker)
     setattr(page, "_touguang_skip_baiying_capture", True)
-    last_error: Optional[Exception] = None
-    for attempt in range(3):
-        try:
-            if page.is_closed():
-                raise RuntimeError("登录检查标签页已关闭")
-            page.evaluate("marker => { window.name = marker; window.__touguangSkipBaiyingCapture = true; }", marker)
-            break
-        except Exception as error:
-            last_error = error
-            if not _is_login_navigation_race(error) or attempt == 2:
-                raise
-            _wait_for_login_page_stable(page)
-    else:
-        if last_error:
-            raise last_error
+    try:
+        for attempt in range(3):
+            try:
+                if page.is_closed():
+                    raise RuntimeError("登录检查标签页已关闭")
+                page.evaluate("marker => { window.name = marker; window.__touguangSkipBaiyingCapture = true; }", marker)
+                break
+            except Exception as error:
+                if not _is_login_navigation_race(error) or attempt == 2:
+                    raise
+                _wait_for_login_page_stable(page)
+    except Exception:
+        if not matches:
+            try:
+                if not page.is_closed():
+                    page.close()
+            except PlaywrightError:
+                pass
+        raise
 
     # 只关闭旧版由客户端打过标记的登录检查页，不碰用户自己的标签页。
     for _, duplicate in matches[1:]:
@@ -6853,6 +6877,28 @@ def _dismiss_baiying_selection_top_menu(page: Page) -> None:
     raise BaiyingCollectorPageBlocked("百应顶部「选品」菜单遮住了广场筛选区，未能安全收起。")
 
 
+def _dismiss_baiying_invoice_upgrade_prompt(page: Page) -> bool:
+    visible = page.locator(":visible")
+    title = page.get_by_text("开票服务升级了", exact=True).and_(visible)
+    if title.count() != 1:
+        return False
+
+    # 从标题向上找到同时包含两个操作的弹窗，避免点到页面其他地方的同名按钮。
+    prompt = title.locator(
+        "xpath=ancestor::*[not(self::body or self::html)"
+        " and .//*[normalize-space(.)='前往开启']"
+        " and .//*[normalize-space(.)='暂不开启']][1]"
+    )
+    dismiss = prompt.get_by_text("暂不开启", exact=True).and_(visible)
+    enable = prompt.get_by_text("前往开启", exact=True).and_(visible)
+    if dismiss.count() != 1 or enable.count() != 1:
+        return False
+
+    dismiss.click(timeout=2_000)
+    title.wait_for(state="hidden", timeout=3_000)
+    return True
+
+
 def _recover_baiying_workbench_navigation_click(page: Page, item: Any) -> bool:
     workbench = urlparse(BAIYING_WORKBENCH_URL)
     original_url = page.url
@@ -6862,6 +6908,9 @@ def _recover_baiying_workbench_navigation_click(page: Page, item: Any) -> bool:
     ):
         return False
     try:
+        if _dismiss_baiying_invoice_upgrade_prompt(page):
+            _require_baiying_collector_access(page)
+            return page.url == original_url
         point = _baiying_workbench_blank_point(page)
         if point is None:
             return False
@@ -6983,7 +7032,9 @@ def _navigate_to_baiying_selection_library(
     def close_unused_square_popups(popups: list[Page], selected: Optional[Page]) -> None:
         for popup in popups:
             try:
-                if popup is not selected and not popup.is_closed() and _is_baiying_selection_square(popup.url):
+                if popup is not selected and not popup.is_closed() and (
+                    popup.url in ("", "about:blank") or _is_baiying_selection_square(popup.url)
+                ):
                     popup.close()
             except PlaywrightError:
                 pass
@@ -7532,6 +7583,10 @@ def _click_filter_option(
 
 class CommissionFilterUnconfirmed(RuntimeError):
     """平台佣金筛选结果未核实；仅跳过选品广场，不放宽商品佣金门槛。"""
+
+
+class SquareCategoryUnconfirmed(RuntimeError):
+    """选品广场当前类目需要补查。"""
 
 
 class BaiyingLoginRequired(RuntimeError):
@@ -11732,6 +11787,7 @@ def _collect_priority_source_ids(
                     raise RecoverablePrioritySourceReadError(
                         f"{label}没有可核实的允许类目路径；未查询总榜或放宽排除类目"
                     )
+                rank_paths = _rotate_batch_categories(rank_paths, settings)
                 try:
                     rank_offset = max(0, min(len(rank_paths), int(tab_offsets.get(source_key, 0))))
                 except (TypeError, ValueError):
@@ -11827,6 +11883,7 @@ def _collect_priority_source_ids(
                     raise RecoverablePrioritySourceReadError(
                         f"{label}当前一级分类控件没有可唯一定位的类目；未读取全部页"
                     )
+                visible_hot_paths = _rotate_batch_categories(visible_hot_paths, settings)
                 try:
                     hot_offset = max(0, min(len(visible_hot_paths), int(tab_offsets.get(source_key, 0))))
                 except (TypeError, ValueError):
@@ -12016,6 +12073,7 @@ def _collect_priority_source_ids(
             by_product: Dict[str, Dict[str, Any]] = {}
             if not category_tabs_available:
                 warnings.append(f"{label}未回读到稳定的分类 ID；全部页商品不计入候选池")
+            mapped_tabs = _rotate_batch_categories(mapped_tabs, settings)
             try:
                 tab_offset = max(0, min(len(mapped_tabs), int(tab_offsets.get(source_key, 0))))
             except (TypeError, ValueError):
@@ -12480,6 +12538,18 @@ def _effective_excluded_category_branches(
     return roots, seconds
 
 
+_Category = TypeVar("_Category")
+
+
+def _rotate_batch_categories(categories: list[_Category], settings: Dict[str, Any]) -> list[_Category]:
+    """先固定本批类目顺序，再使用已保存的分页游标。"""
+    batch_index = settings.get("_categoryStartIndex")
+    if len(categories) < 2 or type(batch_index) is not int or batch_index <= 0:
+        return categories
+    start = batch_index % len(categories)
+    return categories[start:] + categories[:start]
+
+
 def _selection_square_allowed_category_paths(settings: Dict[str, Any]) -> list[tuple[str, ...]]:
     """无下级排除时查一级；有下级排除时只查允许的二级兄弟分支。"""
     tree = settings.get("categoryTree") if isinstance(settings.get("categoryTree"), list) else []
@@ -12646,11 +12716,12 @@ def _collect_selection_square_rows_impl(
             queries.append(query)
     else:
         queries = _category_query_settings(query_base)
+    queries = _rotate_batch_categories(queries, settings)
     raw_category_offsets = settings.get("_sourceCategoryTabOffsets")
     saved_query_offset = 0
-    if isinstance(raw_category_offsets, dict) and not (
-        isinstance(settings.get("_quotaCategoryPath"), list) and settings.get("_quotaCategoryPath")
-    ):
+    explicit_quota_path = isinstance(settings.get("_quotaCategoryPath"), list) and bool(settings["_quotaCategoryPath"])
+    resumes_expanded_quota = len(queries) > 1 and type(settings.get("_categoryStartIndex")) is int
+    if isinstance(raw_category_offsets, dict) and (not explicit_quota_path or resumes_expanded_quota):
         try:
             saved_query_offset = max(0, min(len(queries), int(raw_category_offsets.get("selectionSquare", 0))))
         except (TypeError, ValueError):
@@ -12668,32 +12739,44 @@ def _collect_selection_square_rows_impl(
                                           (settings.get("_candidatePoolLimit") or settings.get("candidateLimit") or 5) * 8)))
     except (TypeError, ValueError):
         raw_target = 40
-    query_limit_reached = False
     next_query_offset = saved_query_offset
     scroll_limit_reached = False
-    for index, query in enumerate(query_batch, start=saved_query_offset + 1):
-        if len(rows_by_id) >= raw_target:
-            query_limit_reached = True
-            break
-        next_query_offset = index
+    pending_categories: set[int] = set()
+    retry_queries: list[tuple[int, Dict[str, Any], bool]] = []
+
+    def defer_category(index: int, query: Dict[str, Any], retry: bool, reason: str) -> None:
+        pending_categories.add(index)
+        if not retry:
+            retry_queries.append((index, query, True))
+        stage = "补查后仍待补采" if retry else "首次未确认，稍后补查"
+        warnings.append(f"选品广场类目查询 {index}/{len(queries)} {stage}：{reason}")
+
+    first_queries = ((index, query, False) for index, query in enumerate(query_batch, start=saved_query_offset + 1))
+    for index, query, retry in chain(first_queries, retry_queries):
+        if not retry:
+            if len(rows_by_id) >= raw_target:
+                continue
+            next_query_offset = index
         query_settings = copy.deepcopy(query)
         # 来源原始行先保留，平台自定义佣金区间单独应用；商品数据随后统一核验。
         query_settings["_platformCommissionRateBounds"] = list(_commission_rate_bounds(settings))
         query_settings["thresholds"] = {}
         query_settings["_unifiedSourceCollection"] = True
+        query_settings["_lightSquareCategoryConfirmation"] = True
+        query_settings["_retrySquareCategoryConfirmation"] = retry
         pool_limit = max(1, min(2_000, int(settings.get("_candidatePoolLimit") or settings.get("candidateLimit") or 5)))
         query_settings["_candidatePoolLimit"] = pool_limit
         query_settings["candidateLimit"] = pool_limit
         _report_operation_progress(
             progress, "读取选品广场候选", index=index - 1, total=len(queries),
             percent=int((index - 1) * 100 / max(1, len(queries))),
-            message=f"采集选品广场当前可见商品（类目查询 {index}/{len(queries)}）",
+            message=f"{'补查选品广场类目' if retry else '采集选品广场当前可见商品'}（类目查询 {index}/{len(queries)}）",
         )
         try:
             result = _apply_one_category_and_collect_candidates(
                 page,
                 query_settings,
-                force_refresh=index == 1,
+                force_refresh=index == 1 or retry,
                 preserve_other_filters=(
                     index > 1 and _can_reuse_applied_non_category_filters(
                         _page_applied_filter_signature(page), query_settings
@@ -12707,10 +12790,7 @@ def _collect_selection_square_rows_impl(
         except Exception as error:
             if _selection_error_requires_pause(error):
                 raise
-            warnings.append(
-                f"跳过选品广场类目查询 {index}/{len(queries)}；"
-                f"未执行加车：{_safe_diagnostic_text(error, 240)}"
-            )
+            defer_category(index, query, retry, _safe_diagnostic_text(error, 240))
             continue
         category_warnings = [
             str(warning) for warning in result.get("warnings", [])
@@ -12719,17 +12799,13 @@ def _collect_selection_square_rows_impl(
             )
         ]
         if category_warnings:
-            warnings.extend(
-                f"选品广场类目查询 {index}/{len(queries)} 未确认，结果不计入候选池：{warning}"
-                for warning in category_warnings
-            )
+            defer_category(index, query, retry, "；".join(category_warnings))
             continue
         payload = _get_cached_material_list(id(page), _selection_filter_signature(query_settings))
         if payload is None:
-            warnings.append(
-                f"选品广场类目查询 {index}/{len(queries)} 未收到与当前筛选类目路径关联的列表响应，结果不计入候选池"
-            )
+            defer_category(index, query, retry, "未收到与当前筛选类目关联的新列表")
             continue
+        pending_categories.discard(index)
         raw_rows = _promotion_items(payload)
         if not raw_rows:
             raw_rows = [
@@ -12815,17 +12891,18 @@ def _collect_selection_square_rows_impl(
                     category_selection_by_id[product_id] = selection
             else:
                 rows_by_id[product_id] = _merge_candidate_source_rows(rows_by_id[product_id], row)
-        if len(rows_by_id) >= raw_target:
-            query_limit_reached = True
     for product_id, row in rows_by_id.items():
         if product_id in category_selection_by_id:
             row["_sourceCategorySelection"] = category_selection_by_id[product_id]
     ids = set(rows_by_id)
+    queried_count = next_query_offset - saved_query_offset
+    if pending_categories:
+        next_query_offset = min(pending_categories) - 1
     query_limit_reached = next_query_offset < len(queries)
     detail = (
         f"{label}读取 material_list {observed_rows} 行，去重后 {len(ids)} 个商品 ID；"
-        f"类目模式 {selection_mode}，本轮查询 {next_query_offset - saved_query_offset} 组；"
-        f"{'达到本轮原始候选上限后停止' if query_limit_reached else '未触发原始候选上限'}；"
+        f"类目模式 {selection_mode}，本轮查询 {queried_count} 组，补查 {len(retry_queries)} 组；"
+        f"仍待补采 {len(pending_categories)} 组，下一类目序号 {next_query_offset + 1 if query_limit_reached else '已读完'}；"
         f"实际滚动 {len(page_reads)} 次，新增响应商品 {sum(item.get('newProductIds', 0) for item in page_reads)} 个。"
     )
     return list(rows_by_id.values()), {
@@ -12848,6 +12925,7 @@ def _collect_selection_square_rows_impl(
             for item in page_reads if item.get("scrollKey") and _scroll_position_top(item.get("scrollTop")) is not None
         },
         "categoryQueryLimitReached": query_limit_reached,
+        "readError": f"仍有 {len(pending_categories)} 个类目待补采" if pending_categories else "",
         "categoryTabNextOffset": next_query_offset,
         "categoryTabTotal": len(queries),
         "categoryTabReadLimitReached": query_limit_reached,
@@ -15100,8 +15178,92 @@ def _clear_extra_platform_categories(
         _clear_platform_category_root(page, root_id, category_ids)
 
 
+def _apply_named_square_category(
+    page: Page, root_id: str, control: Any, names: Sequence[str],
+    before_selection: Optional[Callable[[], Any]], *, retry_readback: bool = False,
+) -> None:
+    """在已定位的父类目菜单里按精确名称操作一次。"""
+    path = " → ".join(names)
+
+    def named_option(column: Any, name: str) -> Any:
+        options = column.locator(".aurora-cascader-menu-item:visible").filter(
+            has_text=re.compile(rf"^\s*{re.escape(name)}\s*$")
+        )
+        options.first.wait_for(state="visible", timeout=3_000)
+        if options.count() != 1:
+            raise SquareCategoryUnconfirmed(f"百应类目「{path}」的菜单选项无法唯一确认")
+        return options.first
+
+    def open_named_item() -> tuple[Any, Any]:
+        _close_category_dropdown(page, root_id, control)
+        dropdowns = page.locator(ACTIVE_CATEGORY_DROPDOWN_SELECTOR)
+        if dropdowns.count():
+            raise SquareCategoryUnconfirmed(f"百应类目「{path}」的前一个菜单未收起")
+        _click_category_control(page, control)
+        dropdowns.first.wait_for(state="visible", timeout=3_000)
+        if dropdowns.count() != 1:
+            raise SquareCategoryUnconfirmed(f"百应类目「{path}」的菜单无法唯一确认")
+        columns = dropdowns.first.locator(".aurora-cascader-menu")
+        target_column = columns.first
+        item = named_option(target_column, names[1])
+        if len(names) == 3:
+            expand = item.locator(".aurora-cascader-menu-item-expand-icon")
+            expand.wait_for(state="visible", timeout=3_000)
+            _hover_category_expand(expand)
+            item.and_(target_column.locator("[aria-expanded='true']")).wait_for(state="visible", timeout=3_000)
+            target_column = columns.nth(1)
+            item = named_option(target_column, names[2])
+        return target_column, item
+
+    def checked_state(target_column: Any, item: Any) -> bool:
+        checked = _category_item_is_checked(item)
+        if checked is None:
+            raise SquareCategoryUnconfirmed(f"百应类目「{path}」的选中状态暂不可见")
+        selected_options = target_column.locator(".aurora-cascader-menu-item[aria-checked='true']").filter(
+            has_not_text=re.compile(r"^\s*(?:不限|全部)\s*$")
+        )
+        if selected_options.count() > int(checked):
+            raise SquareCategoryUnconfirmed(f"百应类目「{path}」的菜单中仍有其他选中项")
+        return checked
+
+    try:
+        target_column, item = open_named_item()
+        checked = checked_state(target_column, item)
+        if before_selection is not None:
+            before_selection()
+        if checked:
+            return
+        # Playwright 会滚动实际点击项并确认可命中，避免强制点击视口外的子节点。
+        item.locator(".aurora-cascader-menu-item-content").click(timeout=3_000, no_wait_after=True)
+        try:
+            page.wait_for_function("""({selector, names}) => {
+          const isVisible = (node) => node.getClientRects().length && getComputedStyle(node).visibility === 'visible';
+          const controls = Array.from(document.querySelectorAll(selector)).filter(isVisible);
+          if (controls.length !== 1) return false;
+          const normalize = (text) => String(text || '').replace(/\\s+/g, '');
+          const leaf = normalize(names.at(-1));
+          const fullPath = names.map(normalize);
+          return [controls[0], ...controls[0].querySelectorAll('span,[title]')].filter(isVisible).some((node) => {
+            const text = normalize(node.innerText);
+            const parts = text.split(/[>＞›»→\\/／]/).filter(Boolean);
+            return text === leaf || (parts.length === fullPath.length && parts.every((part, i) => part === fullPath[i]));
+          });
+            }""", arg={
+                "selector": f".merch-filter-cate-cascader-item.business_id_{root_id} .combine-select-content",
+                "names": list(names),
+            }, timeout=1_200, polling=CATEGORY_PAGE_POLLING_MS)
+        except PlaywrightTimeoutError:
+            if not retry_readback or not checked_state(*open_named_item()):
+                raise
+    except PlaywrightTimeoutError as error:
+        raise SquareCategoryUnconfirmed(f"百应页面暂未确认类目「{path}」已选中") from error
+    finally:
+        _close_category_dropdown(page, root_id, control)
+
+
 def apply_category_settings(
-    page: Page, settings: Dict[str, Any], replace_existing: bool = False
+    page: Page, settings: Dict[str, Any], replace_existing: bool = False,
+    before_category_selection: Optional[Callable[[], Any]] = None,
 ) -> list[str]:
     """按保存的精确层级选择，在百应类目级联筛选器中勾选对应节点。"""
     selection = settings.get("categorySelection", {})
@@ -15176,6 +15338,20 @@ def apply_category_settings(
             for node in root_node.get("children", [])
             if isinstance(node, dict) and str(node.get("id", ""))
         }
+        if settings.get("_lightSquareCategoryConfirmation") is True and len(selected_roots) == len(targets) == 1:
+            level, node, parent_id = targets[0]
+            if level in (2, 3):
+                names = [str(root_node.get("name") or "")]
+                if level == 3:
+                    parent = second_nodes_by_id.get(str(parent_id or ""), {})
+                    names.append(str(parent.get("name") or ""))
+                names.append(str(node.get("name") or ""))
+                if all(names):
+                    _apply_named_square_category(
+                        page, root_id, control, names, before_category_selection,
+                        retry_readback=settings.get("_retrySquareCategoryConfirmation") is True,
+                    )
+                    continue
         try:
             for target_level, target_node, parent_second_id in targets:
                 target_id = str(target_node["id"])
@@ -15290,6 +15466,10 @@ def apply_filter_settings(
     applied_signature = _page_applied_filter_signature(page)
     if applied_signature == signature:
         return warnings
+    category_options = (
+        {"before_category_selection": category_context_callback}
+        if settings.get("_lightSquareCategoryConfirmation") is True else {}
+    )
 
     if preserve_other_filters:
         # 同一批次的多个末级类目查询共享完全相同的非类目筛选；百应切换类目会替换 MendelCid，
@@ -15297,9 +15477,9 @@ def apply_filter_settings(
         if category_context_callback is not None:
             category_context_callback()
         if replace_category_selection:
-            warnings.extend(apply_category_settings(page, settings, replace_existing=True))
+            warnings.extend(apply_category_settings(page, settings, replace_existing=True, **category_options))
         else:
-            warnings.extend(apply_category_settings(page, settings))
+            warnings.extend(apply_category_settings(page, settings, **category_options))
         try:
             page.evaluate("(signature) => { window.__touguangAppliedFilterSettings = signature }", signature)
         except Exception:
@@ -15392,9 +15572,9 @@ def apply_filter_settings(
     if category_context_callback is not None:
         category_context_callback()
     if replace_category_selection:
-        warnings.extend(apply_category_settings(page, settings, replace_existing=True))
+        warnings.extend(apply_category_settings(page, settings, replace_existing=True, **category_options))
     else:
-        warnings.extend(apply_category_settings(page, settings))
+        warnings.extend(apply_category_settings(page, settings, **category_options))
     # 类目级联会异步提交筛选状态。等待其稳定后再触发搜索，避免连续提交导致 11001。
     page.wait_for_timeout(1_200)
     try:
@@ -15501,6 +15681,10 @@ def _apply_one_category_and_collect_candidates(
                     "未消费中间候选，也未继续候选搜索。"
                 )
     except Exception as error:
+        if isinstance(error, SquareCategoryUnconfirmed) and collector.pending_count_since(apply_mark):
+            status = _wait_for_material_list_settled_bounded(page, collector, apply_mark)
+            if status in {"pending", "unstable"}:
+                error = RuntimeError(f"{error}；类目列表请求尚未结束或未能稳定")
         request_count = collector.request_count_since(apply_mark)
         pending_count = collector.pending_count_since(apply_mark)
         rate_limit_error = collector.rate_limit_error_since(apply_mark)
@@ -15567,7 +15751,10 @@ def _apply_one_category_and_collect_candidates(
             f"诊断编号 {diagnostic.get('diagnosticId', '未知')}；"
             f"诊断文件 {diagnostic.get('jsonPath', '未能保存')}。"
         )
-    outcome, value = collector.latest_outcome_since(apply_mark)
+    response_mark = apply_mark
+    if settings.get("_lightSquareCategoryConfirmation") is True and collector.page_category_context_mark is not None:
+        response_mark = collector.page_category_context_mark
+    outcome, value = collector.latest_outcome_since(response_mark)
     if collection_status == "settled" and outcome == "success":
         # 类目筛选存在旧卡片过渡期；仅使用请求 ID 匹配或在本轮类目筛选边界后发起、
         # 且搜索词匹配的列表响应，不把旧 DOM 卡片归到新类目下。

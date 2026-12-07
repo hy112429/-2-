@@ -11,6 +11,14 @@ import { ElectronAPI } from '@electron-toolkit/preload'
  */
 
 declare global {
+  interface QianchuanExecutionTarget {
+    accountId: number
+    accountName: string
+    qianchuanAccountId: number
+    principalAccountId: number
+    advertiserId: string
+  }
+
   interface MaterialDownloadProgress {
     id: string
     source: 'cart' | 'postPublish'
@@ -25,6 +33,13 @@ declare global {
     filePercent?: number
     retryAt?: string
     reason?: string
+    screening?: Array<{
+      kind: 'duplicate' | 'watermark'
+      item: string
+      reason: string
+      overlap?: number
+      matched?: string
+    }>
     updatedAt: number
   }
 
@@ -341,6 +356,21 @@ declare global {
           browserProfilesDir: string
         }>
       }
+      taskCleanup: {
+        preview(): Promise<{
+          canApply: boolean
+          published: number
+          protected: number
+          batches: number
+          tasks: number
+          assets: number
+          files: number
+          bytes: number
+          lastCleanup: { backup: string; files: number; batches: number; tasks: number } | null
+        }>
+        schedule(): Promise<{ scheduled: boolean }>
+        openFolder(target: 'downloads' | 'backups'): Promise<void>
+      }
       /** 限流冷却结束自动续选；deadline 由主进程计时，失焦或隐藏时仍会到点通知。 */
       selectionCooldown: {
         schedule(params: { batchId: string; deadline: number }): Promise<{ ok: boolean; error?: string }>
@@ -622,17 +652,24 @@ declare global {
         retryPostPublishRun(
           queueId: number, target?: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
         ): Promise<Record<string, unknown>>
+        executionTargets(): Promise<QianchuanExecutionTarget[]>
+        saveExecutionTargets(targets: QianchuanExecutionTarget[]): Promise<QianchuanExecutionTarget[]>
         planSettings(qcId: number): Promise<Record<string, unknown>>
-        savePlanSettings(params: { qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean }): Promise<Record<string, unknown>>
-        planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean }): Promise<Record<string, unknown>>
+        saveSupplementSettings(qcId: number, enabled: boolean): Promise<Record<string, unknown>>
+        savePlanSettings(params: {
+          qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean
+          strategyKey?: string; activateStrategy?: boolean; roiOverride?: number | string; reviewBeforePublish?: boolean
+          deliveryStartDate?: string; deliveryEndDate?: string; homeVisibility?: string
+        }): Promise<Record<string, unknown>>
+        planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean; includeSupplementProgress?: boolean }): Promise<Record<string, unknown>>
         planLogs(params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>>
-        planCandidates(params: { accountId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>
+        planCandidates(params: { accountId: number; qianchuanAccountId: number; beforePublishQueueId?: number }): Promise<Record<string, unknown>>
         createManualPlan(params: { publishQueueId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>
         planScheduleContext(params: { publishQueueId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>
         savePlanSchedule(params: { publishQueueId: number; qianchuanAccountId: number; scheduledAt: string; confirmationJson: string }): Promise<Record<string, unknown>>
         cancelPlanSchedule(jobId: number): Promise<Record<string, unknown>>
         planSupplements(): Promise<Record<string, unknown>>
-        runPlan(jobId: number, expectedDailyBudgetYuan?: number): Promise<Record<string, unknown>>
+        runPlan(jobId: number, expectedDailyBudgetYuan: number, strategyJson: string): Promise<Record<string, unknown>>
         retryBlockedPlan(jobId: number): Promise<Record<string, unknown>>
         resolvePlan(params: { id: number; present: boolean; note: string; remotePlanId?: string }): Promise<Record<string, unknown>>
         scanViolations(target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }): Promise<Record<string, unknown>>

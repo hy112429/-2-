@@ -13,6 +13,7 @@ import re
 import sys
 import time
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,8 @@ ACTIVE_ACCOUNT_CARD = ".account-info-container .account-info-box:visible"
 CURRENT_ADVERTISER_LABEL = re.compile(r"^当前\s*(?:广告主|账户|账号)\s*(?:ID)?\s*[:：]?\s*(\d{8,20})$", re.I)
 WORKBENCH_PATHS = {"", "/", "/home", "/dashboard", "/uni-prom", "/video-library"}
 PLAN_CREATE_PATH = "/uni-creation/product"
+PLAN_LIST_PATH = "/uni-prom"
+TASK_PAGE_STORAGE_KEY = "touguang:qianchuan-task-page"
 MATERIAL_PATH = re.compile(r"material|creative|asset", re.I)
 WRITE_ENDPOINT = re.compile(r"(?:material|creative|asset|video).*(?:create|save|submit|add|publish)", re.I)
 REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
@@ -380,13 +383,9 @@ def _select_page(browser: Any, advertiser_id: str = "") -> Any:
 
 
 def _check_upload_account(page: Any, advertiser_id: str) -> None:
-    from qianchuan_plan_browser import UploadStopped as PlanPageStopped, check_account
+    from qianchuan_plan_browser import check_account
 
-    try:
-        check_account(page, advertiser_id)
-    except PlanPageStopped as error:
-        # 上传器作为脚本启动时，计划执行器从模块导入的异常类型与 __main__ 不同。
-        raise UploadStopped(str(error), stage=error.stage, manual=error.manual) from error
+    check_account(page, advertiser_id)
 
 
 def _is_shared_workbench(page: Any) -> bool:
@@ -464,7 +463,7 @@ def check_qianchuan_task_page(page: Any, advertiser_id: str, workbench: Any | No
     _check_page_gate(page, "account")
     location = urlparse(page.url)
     if (page.context is not workbench.context
-            or location.path not in {PLAN_CREATE_PATH, "/uni-prom"}
+            or location.path not in {PLAN_CREATE_PATH, PLAN_LIST_PATH}
             or parse_qs(location.query).get("aavid") != [advertiser_id]
             or _confirmed_workbench_advertiser(workbench) != advertiser_id):
         raise UploadStopped("本次千川账号确认或任务页目标已变化，请重新选择目标账户",
@@ -577,7 +576,66 @@ def _browser_tab_id(page: Any) -> str:
         session.detach()
 
 
-def _workflow_page(context: Any, tab_id: str, reuse_opened_login: bool) -> Any:
+def _is_existing_plan_editor(url: str) -> bool:
+    location = urlparse(url)
+    if location.path != PLAN_CREATE_PATH:
+        return False
+    fields = {key.replace("_", "").lower() for key in parse_qs(location.query)}
+    return bool(fields & {"adid", "planid", "promotionid", "campaignid"})
+
+
+def _task_page_matches(page: Any, advertiser_id: str, paths: set[str]) -> bool:
+    location = urlparse(page.url)
+    query = parse_qs(location.query)
+    return (is_qianchuan_page(page.url) and location.path in paths
+            and query.get("aavid") == [advertiser_id] and not _is_existing_plan_editor(page.url))
+
+
+def _task_page_marker(page: Any, advertiser_id: str, path: str, *, available: bool) -> str:
+    return json.dumps([_browser_tab_id(page), advertiser_id, path, available])
+
+
+def _set_task_page_available(page: Any, advertiser_id: str, path: str, available: bool) -> None:
+    marker = _task_page_marker(page, advertiser_id, path, available=available)
+    page.evaluate("([key, value]) => sessionStorage.setItem(key, value)", [TASK_PAGE_STORAGE_KEY, marker])
+
+
+def _claim_task_page(context: Any, advertiser_id: str, path: str, *, reuse: bool) -> Any:
+    """同一主体的任务已有串行锁，只接回本工具明确释放的标签。"""
+    if reuse:
+        from playwright.sync_api import Error as PlaywrightError
+
+        for page in context.pages:
+            if page.is_closed() or not _task_page_matches(page, advertiser_id, {path, PLAN_LIST_PATH}):
+                continue
+            try:
+                marker = page.evaluate("key => sessionStorage.getItem(key)", TASK_PAGE_STORAGE_KEY)
+                if not marker or marker != _task_page_marker(page, advertiser_id, path, available=True):
+                    continue
+                _check_page_gate(page, "navigate")
+                # 正在操作的标签在脚本意外退出后也不允许自动重用。
+                _set_task_page_available(page, advertiser_id, path, False)
+                return page
+            except PlaywrightError:
+                continue
+    return context.new_page()
+
+
+def _load_task_page(page: Any, advertiser_id: str, path: str, workbench: Any | None) -> None:
+    target_url = f"https://{QIANCHUAN_HOST}{path}?" + urlencode({"aavid": advertiser_id})
+    if page.url == target_url:
+        page.reload(wait_until="domcontentloaded", timeout=30_000)
+    else:
+        page.goto(target_url, wait_until="domcontentloaded", timeout=30_000)
+    if path == PLAN_CREATE_PATH and _is_existing_plan_editor(page.url):
+        raise UploadStopped("千川进入了已有计划编辑页，请核查该标签", stage="navigate", manual=True)
+    if workbench is not None:
+        check_qianchuan_task_page(page, advertiser_id, workbench)
+        if urlparse(page.url).path == path:
+            _set_task_page_available(page, advertiser_id, path, False)
+
+
+def _workflow_page(context: Any, tab_id: str, reuse_opened_login: bool, advertiser_id: str) -> Any:
     pages = [page for page in context.pages if not page.is_closed()
              and "/openapi/" not in urlparse(page.url).path
              and (is_qianchuan_page(page.url) or is_login_page(page.url)
@@ -587,6 +645,11 @@ def _workflow_page(context: Any, tab_id: str, reuse_opened_login: bool) -> Any:
             if _browser_tab_id(page) == tab_id:
                 return page
         raise UploadStopped("本轮千川标签页已关闭或已离开千川，请重新开始本轮", stage="connect", manual=True)
+    confirmed = [page for page in pages if _confirmed_workbench_advertiser(page) == advertiser_id]
+    if len(confirmed) > 1:
+        raise UploadStopped("已确认的目标千川工作台不唯一，请在共享窗口核对账户", stage="account", manual=True)
+    if confirmed:
+        return confirmed[0]
     if reuse_opened_login:
         landing = [page for page in pages if page.url == f"https://{QIANCHUAN_HOST}/dashboard"
                    or is_login_page(page.url) or _is_account_picker(page)]
@@ -617,7 +680,7 @@ def prepare_upload_browser(profile_path: Path, cdp_port: int, qianchuan_account_
             else:
                 if not shared or len(browser.contexts) != 1:
                     raise UploadStopped("本轮千川标签页必须使用共享登录窗口", stage="connect")
-                page = _workflow_page(browser.contexts[0], workflow_tab_id, reuse_opened_login)
+                page = _workflow_page(browser.contexts[0], workflow_tab_id, reuse_opened_login, advertiser_id)
                 tab_result["workflowTabId"] = _browser_tab_id(page)
                 page.bring_to_front()
                 target_url = f"https://{QIANCHUAN_HOST}/home?" + urlencode({"aavid": advertiser_id})
@@ -655,21 +718,15 @@ def _upload_dialog(page: Any) -> Any:
     return visible[-1] if visible else page
 
 
-def _open_material_area(page: Any, options: UploadOptions) -> Any:
-    """在商品全域投放创编页选定两处商品后，进入该商品的上传视频页签。"""
-    workbench = page if is_managed_qianchuan_profile(options.profile_path) else None
+def _open_material_area(anchor: Any, plan_page: Any, options: UploadOptions) -> None:
+    """在本次任务的创编页选定两处商品，再打开上传视频页签。"""
+    workbench = anchor if is_managed_qianchuan_profile(options.profile_path) else None
     if workbench is not None:
         if _confirmed_workbench_advertiser(workbench) != options.advertiser_id:
             raise UploadStopped("本次千川账号确认已失效，请重新选择目标账户", stage="account", manual=True)
-    elif not _advertiser_matches_page(page, options.advertiser_id):
+    elif not _advertiser_matches_page(anchor, options.advertiser_id):
         raise UploadStopped("当前千川浏览器不是目标广告主", stage="navigate", manual=True)
-    # 避免覆盖用户正在查看的千川标签；登录或控件异常时保留创编页供人工核查。
-    plan_page = page.context.new_page()
-    plan_page.goto(
-        f"https://{QIANCHUAN_HOST}{PLAN_CREATE_PATH}?" +
-        urlencode({"aavid": options.advertiser_id}),
-        wait_until="domcontentloaded", timeout=30_000,
-    )
+    _load_task_page(plan_page, options.advertiser_id, PLAN_CREATE_PATH, workbench)
     _check_page_gate(plan_page, "navigate")
     if workbench is None:
         plan_page.get_by_text(options.advertiser_id, exact=False).first.wait_for(
@@ -684,7 +741,7 @@ def _open_material_area(page: Any, options: UploadOptions) -> Any:
     check_qianchuan_task_page(plan_page, options.advertiser_id, workbench)
     check_global_delivery(plan_page)
     exact(plan_page, "添加商品").wait_for(state="visible", timeout=10_000)
-    select_product(plan_page, options.product_id)
+    select_product(plan_page, options.product_id, advertiser=options.advertiser_id)
     select_radio(plan_page, "控成本投放")
     exact(plan_page, "自选投放素材").click(timeout=8_000)
     select_material_product(plan_page, options.product_id)
@@ -704,7 +761,25 @@ def _open_material_area(page: Any, options: UploadOptions) -> Any:
     if not _has_upload_action(plan_page):
         raise UploadStopped("计划页上传视频页签没有唯一可用的文件入口", stage="file_input")
     check_qianchuan_task_page(plan_page, options.advertiser_id, workbench)
-    return plan_page
+
+
+def _finish_task_page(page: Any | None, advertiser_id: str, path: str, *, reuse: bool,
+                      submitted: bool, confirmed: bool = False) -> None:
+    """释放已安全结束的自动化页，保留人工操作页及结果不明的页面。"""
+    if page is None or (submitted and not confirmed):
+        return
+    try:
+        if (page.is_closed() or is_login_page(page.url) or _is_account_picker(page)
+                or _is_existing_plan_editor(page.url)):
+            return
+        if is_qianchuan_page(page.url) and _auth_control_issue(page):
+            return
+        if reuse and _task_page_matches(page, advertiser_id, {path, PLAN_LIST_PATH}):
+            _set_task_page_available(page, advertiser_id, path, True)
+        else:
+            page.close()
+    except Exception:
+        pass  # 浏览器断连或关页失败不影响已取得的回执。
 
 
 def _file_input(page: Any) -> Any | None:
@@ -729,10 +804,12 @@ def _is_large_file_transfer_error(error: BaseException) -> bool:
 
 
 def _requires_local_cdp(paths: list[Path]) -> bool:
-    """大于 Playwright 传输上限的文件必须在本机浏览器内设置。"""
+    """总大小超过 Playwright 传输上限时，在本机浏览器内设置文件。"""
+    total_size = 0
     for path in paths:
         try:
-            if path.stat().st_size > FILE_TRANSFER_LIMIT_BYTES:
+            total_size += path.stat().st_size
+            if total_size > FILE_TRANSFER_LIMIT_BYTES:
                 return True
         except OSError:
             # 输入校验会在真正上传前报告文件不存在；这里不吞掉后续的
@@ -839,15 +916,62 @@ def _set_file_chooser_files(page: Any, chooser: Any, paths: list[Path], timeout:
         return "local_cdp"
 
 
+def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path],
+                                      mark_selection_started: Callable[[], None]) -> str | None:
+    """从实际点击触发的选择器拿到文件控件，兼容延迟创建及 Shadow DOM。"""
+    session = page.context.new_cdp_session(page)
+    events: list[dict[str, Any]] = []
+    session.on("Page.fileChooserOpened", lambda event: events.append(event))
+    try:
+        session.send("Page.enable")
+        session.send("Page.setInterceptFileChooserDialog", {"enabled": True})
+        trigger.click(timeout=5_000)
+        deadline = time.monotonic() + 5
+        while not events and time.monotonic() < deadline:
+            page.wait_for_timeout(50)
+        if not events:
+            return None
+        if len(events) != 1 or not events[0].get("backendNodeId"):
+            raise UploadStopped("上传入口未返回唯一可核对的文件控件", stage="file_input", manual=True)
+        chooser = events[0]
+        if len(paths) > 1 and chooser.get("mode") != "selectMultiple":
+            raise UploadStopped("千川文件选择器当前不允许多选", stage="file_input", manual=True)
+        node = {"backendNodeId": chooser["backendNodeId"]}
+        control = session.send("DOM.describeNode", node)["node"]
+        attributes = control.get("attributes", [])
+        fields = dict(zip(attributes[::2], attributes[1::2]))
+        accept = fields.get("accept", "").lower()
+        if (control.get("nodeName", "").lower() != "input" or fields.get("type", "").lower() != "file"
+                or (accept and "video" not in accept and "mp4" not in accept)):
+            raise UploadStopped("本次文件选择器不是千川视频上传控件", stage="file_input", manual=True)
+        mark_selection_started()
+        session.send("DOM.setFileInputFiles", {**node, "files": [str(path) for path in paths]})
+        return "local_cdp"
+    finally:
+        with suppress(Exception):
+            session.send("Page.setInterceptFileChooserDialog", {"enabled": False})
+        with suppress(Exception):
+            session.detach()
+
+
 def _choose_files(page: Any, paths: list[Path], file_timeout_ms: int,
                   mark_selection_started: Callable[[], None]) -> str:
+    upload_control = _named_control(page, "点击上传", scope=_upload_dialog(page))
+    if upload_control is not None:
+        method = _choose_files_from_upload_control(page, upload_control, paths, mark_selection_started)
+        if method is not None:
+            return method
+        file_input = _file_input(page)
+        if file_input is None:
+            raise UploadStopped("「点击上传」后没有出现可用的文件选择器或视频控件", stage="file_input")
+        return _set_file_input_files(page, file_input, paths, file_timeout_ms, mark_selection_started)
+
     file_input = _file_input(page)
     if file_input is not None:
         return _set_file_input_files(page, file_input, paths, file_timeout_ms, mark_selection_started)
     # 千川视频库先弹上传窗口，“上传视频”抽屉内的“点击上传”才打开原生文件选择器。
-    trigger = (_named_control(page, "点击上传", scope=_upload_dialog(page)) or
-               next((control for label in UPLOAD_LABELS
-                     if (control := _named_control(page, label)) is not None), None))
+    trigger = next((control for label in UPLOAD_LABELS[1:]
+                    if (control := _named_control(page, label)) is not None), None)
     if trigger is None:
         raise UploadStopped("素材页没有可唯一定位的上传入口", stage="file_input")
     from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -861,14 +985,12 @@ def _choose_files(page: Any, paths: list[Path], file_timeout_ms: int,
         if file_input is not None:
             return _set_file_input_files(page, file_input, paths, file_timeout_ms, mark_selection_started)
         inner_trigger = _named_control(page, "点击上传", scope=_upload_dialog(page))
-        if inner_trigger is None or trigger.inner_text().strip() == "点击上传":
+        if inner_trigger is None:
             raise UploadStopped(f"点击上传入口后未出现文件控件：{error}", stage="file_input") from error
-        try:
-            with page.expect_file_chooser(timeout=5_000) as chooser:
-                inner_trigger.click(timeout=5_000)
-        except PlaywrightTimeoutError as nested_error:
-            raise UploadStopped(f"上传弹窗未打开文件选择器：{nested_error}", stage="file_input") from nested_error
-        return _set_file_chooser_files(page, chooser.value, paths, file_timeout_ms, mark_selection_started)
+        method = _choose_files_from_upload_control(page, inner_trigger, paths, mark_selection_started)
+        if method is None:
+            raise UploadStopped("上传弹窗未打开文件选择器", stage="file_input") from error
+        return method
     # 已收到文件选择事件后若设置文件失败，不再尝试第二次，避免重复上传。
     return _set_file_chooser_files(page, chooser.value, paths, file_timeout_ms, mark_selection_started)
 
@@ -1039,8 +1161,9 @@ def _save_evidence(page: Any | None, options: UploadOptions, result: dict[str, A
 
 def upload_material(options: UploadOptions) -> dict[str, Any]:
     stage = "input"
-    page = None
-    submitted = False
+    page = playwright = None
+    submitted = confirmed = False
+    reuse = False
     transfer_method: str | None = None
     try:
         _validate(options)
@@ -1050,77 +1173,75 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
         # 延迟导入使输入校验/协议单测不依赖本机安装 Playwright 浏览器。
         from playwright.sync_api import sync_playwright
 
-        with sync_playwright() as playwright:
-            stage = "connect"
-            browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
-            if options.prepared_workbench:
-                page = _upload_workbench(browser, options.advertiser_id,
-                                         shared=is_managed_qianchuan_profile(options.profile_path))
-            else:
-                page = _select_page(browser, options.advertiser_id)
-                _check_page_gate(page, stage)
-            workbench = page if is_managed_qianchuan_profile(options.profile_path) else None
-            responses: list[Any] = []
-            stage = "navigate"
-            page = _open_material_area(page, options)
-            if workbench is None and options.advertiser_id and not _advertiser_matches_page(page, options.advertiser_id):
-                raise UploadStopped("素材页未显示目标千川广告主，已停止文件选择", stage="navigate")
-            page.on("response", lambda response: responses.append(response))
-            _delay(options)
-            # 计划页的同名行未必属于当前商品，不能凭文件名冒充本次上传回执。
-            responses.clear()  # 不把打开计划页时的旧响应当成本次上传回执。
-            stage = "file_input"
-            # 找不到控件时明确未提交；真正设置文件前开始保守隔离窗口。
-            def mark_selection_started() -> None:
-                nonlocal submitted
-                if submitted:
-                    return
-                if workbench is not None:
-                    check_qianchuan_task_page(page, options.advertiser_id, workbench)
-                if options.checkpoint_db is not None:
-                    from db import connect
-                    from qianchuan_upload import mark_upload_handoff
-
-                    with connect(options.checkpoint_db) as db:
-                        mark_upload_handoff(
-                            db, options.job_id, options.asset_name, options.account_id,
-                            options.qianchuan_account_id, options.product_id, options.asset_path,
-                            options.advertiser_id,
-                        )
-                submitted = True
-            transfer_method = _choose_file(page, options, mark_selection_started)
-            stage = "upload_wait"
-            _wait_upload_ready(page, options)
-            _delay(options)
-            stage = "name"
-            verification_name_applied = _fill_name(page, options.asset_name)
-            _delay(options)
-            stage = "submit"
-            # 这里只能确认“上传视频”弹窗；绝不触碰计划页的“发布计划”。
-            control = _one_visible(page.get_by_role("button", name="确定", exact=True))
-            if control is None or not control.is_enabled():
-                raise UploadStopped("上传视频弹窗没有唯一可确认的确定按钮", stage="submit", manual=True)
-            if options.checkpoint_db is not None:
-                responses.clear()
+        playwright = sync_playwright().start()
+        stage = "connect"
+        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
+        if options.prepared_workbench:
+            anchor = _upload_workbench(browser, options.advertiser_id,
+                                       shared=is_managed_qianchuan_profile(options.profile_path))
+        else:
+            anchor = _select_page(browser, options.advertiser_id)
+            _check_page_gate(anchor, stage)
+        workbench = anchor if is_managed_qianchuan_profile(options.profile_path) else None
+        reuse = workbench is not None
+        responses: list[Any] = []
+        stage = "navigate"
+        page = _claim_task_page(anchor.context, options.advertiser_id, PLAN_CREATE_PATH, reuse=reuse)
+        _open_material_area(anchor, page, options)
+        if workbench is None and options.advertiser_id and not _advertiser_matches_page(page, options.advertiser_id):
+            raise UploadStopped("素材页未显示目标千川广告主，已停止文件选择", stage="navigate")
+        page.on("response", lambda response: responses.append(response))
+        _delay(options)
+        # 计划页的同名行未必属于当前商品，不能凭文件名冒充本次上传回执。
+        responses.clear()  # 不把打开计划页时的旧响应当成本次上传回执。
+        stage = "file_input"
+        # 找不到控件时明确未提交；真正设置文件前开始保守隔离窗口。
+        def mark_selection_started() -> None:
+            nonlocal submitted
+            if submitted:
+                return
             if workbench is not None:
                 check_qianchuan_task_page(page, options.advertiser_id, workbench)
-            control.click(timeout=5_000)
-            stage = "verify"
-            remote_id, endpoint = _wait_confirmation(page, responses, options)
-            if remote_id:
-                result = _result("succeeded", "千川上传结果已确认", stage, submitted, remote_id)
-                result["fileTransferMethod"] = transfer_method
-                result["verificationNameApplied"] = verification_name_applied is True
-                result = _save_evidence(page, options, result, endpoint)
-                try:
-                    page.close()
-                except Exception:
-                    pass
-                return result
-            reason = "素材文件已交给千川，但未回读到明确的远端素材 ID；恢复连接后继续核验"
-            result = _result("needs_review", reason, stage, submitted)
+            if options.checkpoint_db is not None:
+                from db import connect
+                from qianchuan_upload import mark_upload_handoff
+
+                with connect(options.checkpoint_db) as db:
+                    mark_upload_handoff(
+                        db, options.job_id, options.asset_name, options.account_id,
+                        options.qianchuan_account_id, options.product_id, options.asset_path,
+                        options.advertiser_id,
+                    )
+            submitted = True
+        transfer_method = _choose_file(page, options, mark_selection_started)
+        stage = "upload_wait"
+        _wait_upload_ready(page, options)
+        _delay(options)
+        stage = "name"
+        verification_name_applied = _fill_name(page, options.asset_name)
+        _delay(options)
+        stage = "submit"
+        # 这里只能确认“上传视频”弹窗；绝不触碰计划页的“发布计划”。
+        control = _one_visible(page.get_by_role("button", name="确定", exact=True))
+        if control is None or not control.is_enabled():
+            raise UploadStopped("上传视频弹窗没有唯一可确认的确定按钮", stage="submit", manual=True)
+        if options.checkpoint_db is not None:
+            responses.clear()
+        if workbench is not None:
+            check_qianchuan_task_page(page, options.advertiser_id, workbench)
+        control.click(timeout=5_000)
+        stage = "verify"
+        remote_id, endpoint = _wait_confirmation(page, responses, options)
+        if remote_id:
+            result = _result("succeeded", "千川上传结果已确认", stage, submitted, remote_id)
             result["fileTransferMethod"] = transfer_method
-            return _save_evidence(page, options, result)
+            result["verificationNameApplied"] = verification_name_applied is True
+            confirmed = True
+            return _save_evidence(page, options, result, endpoint)
+        reason = "素材文件已交给千川，但未回读到明确的远端素材 ID；恢复连接后继续核验"
+        result = _result("needs_review", reason, stage, submitted)
+        result["fileTransferMethod"] = transfer_method
+        return _save_evidence(page, options, result)
     except UploadStopped as error:
         status = "needs_review" if submitted else "failed"
         result = _result(status, str(error), error.stage, submitted)
@@ -1132,8 +1253,11 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
         result = _result(status, f"千川上传在 {stage} 阶段异常：{error}", stage, submitted)
         result["fileTransferMethod"] = transfer_method
         return _save_evidence(page, options, result)
-
-
+    finally:
+        _finish_task_page(page, options.advertiser_id, PLAN_CREATE_PATH, reuse=reuse,
+                          submitted=submitted, confirmed=confirmed)
+        if playwright is not None:
+            playwright.stop()
 
 
 def _wait_batch_ready(page: Any, options: list[UploadOptions]) -> tuple[set[str], set[str]]:
@@ -1233,8 +1357,8 @@ def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
     if not 2 <= len(options_list) <= 10:
         return {"ok": False, "status": "failed", "items": []}
     first = options_list[0]
-    page = None
-    handed_off = False
+    page = playwright = None
+    handed_off = confirmed = False
     stage = "input"
     try:
         target = (first.profile_path, first.cdp_port, first.account_id, first.qianchuan_account_id, first.principal_account_id,
@@ -1255,59 +1379,55 @@ def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
         stage = "connect"
         port = read_verified_port(first.profile_path, first.cdp_port, first.qianchuan_account_id,
                                   principal_account_id=first.principal_account_id)
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
-            workbench = _upload_workbench(browser, first.advertiser_id, shared=True)
-            stage = "navigate"
-            page = _open_material_area(workbench, first)
-            stage = "file_input"
-            responses: list[Any] = []
-            page.on("response", lambda response: responses.append(response))
+        playwright = sync_playwright().start()
+        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
+        workbench = _upload_workbench(browser, first.advertiser_id, shared=True)
+        stage = "navigate"
+        page = _claim_task_page(workbench.context, first.advertiser_id, PLAN_CREATE_PATH, reuse=True)
+        _open_material_area(workbench, page, first)
+        stage = "file_input"
+        responses: list[Any] = []
+        page.on("response", lambda response: responses.append(response))
 
-            def mark_handoff() -> None:
-                nonlocal handed_off
-                if handed_off:
-                    return
-                check_qianchuan_task_page(page, first.advertiser_id, workbench)
-                with connect(first.checkpoint_db) as connection:
-                    mark_batch_upload_handoff(
-                        connection, [(item.job_id, item.asset_name, item.asset_path) for item in options_list],
-                        first.account_id, first.qianchuan_account_id, first.product_id, first.advertiser_id,
-                    )
-                responses.clear()  # 只读取本次文件交接之后的响应。
-                handed_off = True
-
-            _choose_files(page, [item.asset_path for item in options_list], first.upload_timeout_s * 1_000,
-                          mark_handoff)
-            stage = "upload_wait"
-            complete, failed = _wait_batch_ready(page, options_list)
-            stage = "submit"
+        def mark_handoff() -> None:
+            nonlocal handed_off
+            if handed_off:
+                return
             check_qianchuan_task_page(page, first.advertiser_id, workbench)
-            confirm = _one_visible(_upload_dialog(page).get_by_role("button", name="确定", exact=True))
-            if confirm is None or not confirm.is_enabled():
-                raise UploadStopped("没有唯一可用的批量上传确认按钮", stage=stage, manual=True)
-            confirm.click(timeout=5_000)
-            stage = "verify"
-            confirm.wait_for(state="hidden", timeout=15_000)
-            receipts = _batch_receipts(page, responses, complete, first.result_timeout_s)
-            items = []
-            for option in options_list:
-                name = option.asset_path.name
-                remote_id = receipts.get(name)
-                reason = ("千川上传结果已确认" if remote_id else
-                          "此文件显示上传失败，需核对平台结果" if name in failed else
-                          "本次上传未回读到与此文件唯一对应的素材 ID")
-                items.append({"jobId": option.job_id, "assetName": option.asset_name,
-                              **_result("succeeded" if remote_id else "needs_review", reason, stage, True, remote_id)})
-            status = ("succeeded" if len(receipts) == len(options_list)
-                      else "partial" if receipts else "needs_review")
-            result = _save_evidence(page, first, {"ok": bool(receipts), "status": status, "items": items})
-            if status == "succeeded":
-                try:
-                    page.close()
-                except Exception:
-                    pass  # 已回读到的确认结果不因关页失败而丢失。
-            return result
+            with connect(first.checkpoint_db) as connection:
+                mark_batch_upload_handoff(
+                    connection, [(item.job_id, item.asset_name, item.asset_path) for item in options_list],
+                    first.account_id, first.qianchuan_account_id, first.product_id, first.advertiser_id,
+                )
+            responses.clear()  # 只读取本次文件交接之后的响应。
+            handed_off = True
+
+        _choose_files(page, [item.asset_path for item in options_list], first.upload_timeout_s * 1_000,
+                      mark_handoff)
+        stage = "upload_wait"
+        complete, failed = _wait_batch_ready(page, options_list)
+        stage = "submit"
+        check_qianchuan_task_page(page, first.advertiser_id, workbench)
+        confirm = _one_visible(_upload_dialog(page).get_by_role("button", name="确定", exact=True))
+        if confirm is None or not confirm.is_enabled():
+            raise UploadStopped("没有唯一可用的批量上传确认按钮", stage=stage, manual=True)
+        confirm.click(timeout=5_000)
+        stage = "verify"
+        confirm.wait_for(state="hidden", timeout=15_000)
+        receipts = _batch_receipts(page, responses, complete, first.result_timeout_s)
+        items = []
+        for option in options_list:
+            name = option.asset_path.name
+            remote_id = receipts.get(name)
+            reason = ("千川上传结果已确认" if remote_id else
+                      "此文件显示上传失败，需核对平台结果" if name in failed else
+                      "本次上传未回读到与此文件唯一对应的素材 ID")
+            items.append({"jobId": option.job_id, "assetName": option.asset_name,
+                          **_result("succeeded" if remote_id else "needs_review", reason, stage, True, remote_id)})
+        status = ("succeeded" if len(receipts) == len(options_list)
+                  else "partial" if receipts else "needs_review")
+        confirmed = status == "succeeded"
+        return _save_evidence(page, first, {"ok": bool(receipts), "status": status, "items": items})
     except Exception as error:
         if isinstance(error, UploadStopped):
             stage = error.stage
@@ -1317,6 +1437,11 @@ def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
         items = [{"jobId": item.job_id, "assetName": item.asset_name, "manualActionRequired": manual,
                   **_result(status, reason, stage, handed_off)} for item in options_list]
         return _save_evidence(page, first, {"ok": False, "status": status, "items": items})
+    finally:
+        _finish_task_page(page, first.advertiser_id, PLAN_CREATE_PATH, reuse=True,
+                          submitted=handed_off, confirmed=confirmed)
+        if playwright is not None:
+            playwright.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1395,4 +1520,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # 计划页会按模块名导入 UploadStopped，复用脚本中的同一个异常类型。
+    sys.modules["qianchuan_browser"] = sys.modules[__name__]
     sys.exit(main())

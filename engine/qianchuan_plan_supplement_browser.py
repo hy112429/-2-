@@ -17,6 +17,7 @@ from qianchuan_browser import (
     SHARED_PROFILE, UploadStopped, check_qianchuan_task_page, is_managed_qianchuan_profile, read_verified_port,
     require_confirmed_qianchuan_workbench,
 )
+from qianchuan_plan import SUPPLEMENT_TARGET
 from qianchuan_plan_browser import CREATE_PATH, exact, one, video_drawer
 
 
@@ -29,6 +30,8 @@ def job_data(db_path: Path, supplement_id: int, dry_run: bool) -> dict:
             JOIN qianchuan_plan_jobs p ON p.id=s.plan_job_id
             JOIN qianchuan_upload_jobs u ON u.remote_material_id=s.remote_material_id
                 AND u.account_id=p.account_id AND u.qianchuan_account_id=p.qianchuan_account_id
+                AND u.principal_account_id=p.principal_account_id AND u.advertiser_id=p.advertiser_id
+                AND u.product_id=p.product_id
             WHERE s.id=? AND u.status='succeeded' ORDER BY u.id DESC LIMIT 1""",
             (supplement_id,)).fetchone()
         if not job or job["plan_status"] != "published" or job["status"] not in (
@@ -138,7 +141,11 @@ def append_material(db_path: Path, supplement_id: int, profile_path: Path, port:
                 material_id = str(job["remote_material_id"])
                 if material_id in before:
                     return {"ok": True, "status": "already_present", "submitAttempted": False,
+                            "observedMaterialIds": before,
                             "reason": "原计划编辑页已包含精确素材 ID，未重复保存"}
+                if len(before) >= SUPPLEMENT_TARGET:
+                    return {"ok": True, "status": "target_met", "submitAttempted": False,
+                            "observedMaterialIds": before, "reason": "千川原计划已达到素材数量目标"}
                 if not video_drawer(page, "uploaded", str(job["material_name"]),
                                     material_id, len(before) + 1, allow_missing=True):
                     return {"ok": True, "status": "waiting", "submitAttempted": False,
@@ -160,6 +167,7 @@ def append_material(db_path: Path, supplement_id: int, profile_path: Path, port:
                 if (material_id in after and len(after) == len(before) + 1
                         and set(before).issubset(set(after))):
                     return {"ok": True, "status": "applied", "submitAttempted": True,
+                            "observedMaterialIds": after,
                             "screenshotPath": str(screenshot),
                             "reason": "原计划编辑页回读到新增素材 ID，未新建投放计划"}
                 return {"ok": True, "status": "needs_review", "submitAttempted": True,

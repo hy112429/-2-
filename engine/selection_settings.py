@@ -475,11 +475,11 @@ def save_settings(
             if total != value["candidatePoolTarget"]:
                 raise ValueError("候选池目标必须等于所有来源/类目配额之和")
         collector_ids = value.get("candidateCollectorAccountIds")
-        if not isinstance(collector_ids, list) or len(collector_ids) > 2 or any(
+        if not isinstance(collector_ids, list) or any(
             not isinstance(account_id, int) or isinstance(account_id, bool) or account_id <= 0
             for account_id in collector_ids
         ) or len(set(collector_ids)) != len(collector_ids):
-            raise ValueError("候选采集账号须从现有账号中指定最多两个不同的账号 ID")
+            raise ValueError("候选采集账号须使用不同的有效账号 ID")
         if not isinstance(value.get("bannedWords"), list):
             raise ValueError("屏蔽词必须是列表")
         sources = value.get("sources")

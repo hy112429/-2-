@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
 
@@ -32,6 +32,61 @@ interface QueueAccount {
   status: string
 }
 
+interface WorkflowProduct {
+  id: string
+  title: string
+  cartAdded: boolean
+  cartAttempted: boolean
+  skipped: boolean
+  publishStatus: string
+  materialRunStatus: string
+  download: { status: string; count: number; target: number; reason: string } | null
+  qianchuanStatus: string
+  planIds: string[]
+  uploadSucceeded: number
+  uploadPending: number
+  uploadFailed: number
+  uploadReview: number
+  supplement: Array<{ planId: string; confirmed: number | null; target: number; applied: number; pending: number; review: number; reason: string }>
+  reasons: string[]
+}
+
+interface WorkflowAccount {
+  id: number
+  name: string
+  target: number | null
+  state: string
+  stage: string
+  reason: string
+  products: WorkflowProduct[]
+}
+
+interface OverviewBatch {
+  batch_id: string
+  state: string
+  created_at: string
+  updated_at: string
+}
+
+interface RemovalTotal {
+  accountId: number | null
+  status: string
+  count: number
+}
+
+interface WorkflowOverview {
+  batchId: string
+  batches: OverviewBatch[]
+  batch: { poolCount: number | null; poolTarget: number | null; manualPause: boolean } | null
+  accounts: Array<QueueAccount & { followers: number | null }>
+  batchAccounts: WorkflowAccount[]
+  removals: {
+    totals: RemovalTotal[]
+    recent: Array<{ id: number; accountId: number | null; advertiserId: string | null; materialId: string;
+      status: string; reason: string; updatedAt: string }>
+  }
+}
+
 const emit = defineEmits<{ (event: 'navigate', value: string): void }>()
 
 const rows = ref<QueueRow[]>([])
@@ -46,12 +101,21 @@ const dateFrom = ref('')
 const dateTo = ref('')
 const currentPage = ref(1)
 const pageSize = ref(10)
+const workflow = ref<WorkflowOverview | null>(null)
+const workflowLoading = ref(false)
+const workflowError = ref('')
+const batchFilter = ref('')
+const detailAccount = ref<number | ''>('')
+const detailTab = ref<'workflow' | 'removals' | 'operations'>('workflow')
+const overviewDialog = ref<HTMLDialogElement | null>(null)
+let workflowRequest = 0
+let overviewTimer: ReturnType<typeof setInterval> | undefined
 
 watch(loadError, (message) => {
   if (message) notifyGlobal(`看板加载失败：${message}`, 'error')
 })
 
-function runList(): Promise<Record<string, unknown>> {
+function runOverviewQuery(script: string, args: string[]): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let taskId: string | null = null
     let settled = false
@@ -81,8 +145,8 @@ function runList(): Promise<Record<string, unknown>> {
     })
     timer = window.setTimeout(() => finish(() => reject(new Error('读取看板数据超时'))), 30_000)
     void window.api.engine.run({
-      script: 'publish_queue.py',
-      args: ['--db', 'D:\\software\\投广客户端\\data\\ad_client.db', 'list', '--all-rows']
+      script,
+      args: ['--db', 'D:\\software\\投广客户端\\data\\ad_client.db', ...args]
     }).then((reply) => {
       if (!reply.taskId) {
         finish(() => reject(new Error(reply.error ?? '看板数据读取任务未启动')))
@@ -96,12 +160,12 @@ function runList(): Promise<Record<string, unknown>> {
   })
 }
 
-async function refresh(): Promise<void> {
+async function refreshQueue(): Promise<void> {
   if (loading.value) return
   loading.value = true
   loadError.value = ''
   try {
-    const result = await runList()
+    const result = await runOverviewQuery('publish_queue.py', ['list', '--all-rows'])
     if (result.ok !== true) throw new Error(String(result.error ?? '发布队列未返回有效结果'))
     rows.value = (Array.isArray(result.rows) ? result.rows : []) as QueueRow[]
     products.value = (Array.isArray(result.products) ? result.products : []) as SelectedProduct[]
@@ -115,6 +179,121 @@ async function refresh(): Promise<void> {
     loading.value = false
   }
 }
+
+async function refreshWorkflow(): Promise<void> {
+  const request = ++workflowRequest
+  const batchId = batchFilter.value
+  workflowLoading.value = true
+  workflowError.value = ''
+  try {
+    const data = await runOverviewQuery('workflow_overview.py', batchId ? ['--batch-id', batchId] : [])
+    if (request !== workflowRequest) return
+    if (data.ok !== true) throw new Error(String(data.error ?? '进度数据读取失败'))
+    workflow.value = data as unknown as WorkflowOverview
+  } catch (error) {
+    if (request === workflowRequest) workflowError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    if (request === workflowRequest) workflowLoading.value = false
+  }
+}
+
+async function refresh(): Promise<void> {
+  await Promise.all([refreshQueue(), refreshWorkflow()])
+}
+
+const currentBatch = computed(() => workflow.value?.batches.find(batch => batch.batch_id === workflow.value?.batchId))
+const workflowProducts = computed(() => workflow.value?.batchAccounts.flatMap(account => account.products) ?? [])
+const visibleBatchAccounts = computed(() => (workflow.value?.batchAccounts ?? [])
+  .filter(account => detailAccount.value === '' || account.id === detailAccount.value))
+const visibleOperationAccounts = computed(() => (workflow.value?.accounts ?? [])
+  .filter(account => detailAccount.value === '' || account.id === detailAccount.value))
+const visibleRemovalRows = computed(() => (workflow.value?.removals.recent ?? [])
+  .filter(row => detailAccount.value === '' || row.accountId === detailAccount.value))
+const batchTarget = computed(() => {
+  const accounts = workflow.value?.batchAccounts ?? []
+  return accounts.length && accounts.every(account => account.target !== null)
+    ? accounts.reduce((total, account) => total + (account.target ?? 0), 0) : null
+})
+const knownFollowers = computed(() => (workflow.value?.accounts ?? []).filter(account => account.followers !== null).length)
+
+function countLabel(count: number | null, target: number | null): string {
+  const value = count === null ? '—' : String(count)
+  return target === null ? value : `${value}/${target}`
+}
+
+function hasQianchuanProduct(product: WorkflowProduct): boolean {
+  return ['added', 'published'].includes(product.qianchuanStatus)
+}
+
+function batchState(state: string): string {
+  return ({ in_progress: '进行中', needs_retry: '待继续', completed: '已结束', failed: '失败', abandoned: '已停止',
+    queued: '排队中', running: '进行中' } as Record<string, string>)[state] ?? state
+}
+
+function workflowStatus(status: string): string {
+  return ({
+    '': '未开始或无回执', queued: '排队中', running: '进行中', completed: '已达下载目标',
+    partial: '待补下载', exhausted: '候选耗尽', failed: '失败', published: '计划已发布',
+    added: '添加商品已确认', blocked: '添加商品受阻', existing: '平台已有计划待核对', unknown: '未见添加回执',
+    awaiting_upload: '等待素材上传', needs_fill: '素材待补', candidate_exhausted: '候选耗尽',
+    failed_query: '素材查询失败', failed_download: '素材下载失败', blocked_binding: '账号绑定受阻',
+    needs_review: '待核查', deleted: '已确认删除', deleting: '删除中', pending: '待删除',
+    skipped: '已跳过'
+  } as Record<string, string>)[status] ?? status
+}
+
+const workflowCards = computed(() => {
+  const products = workflowProducts.value
+  const batch = workflow.value?.batch
+  const downloads = products.flatMap(product => product.download ? [product.download] : [])
+  const downloaded = downloads.reduce((total, item) => total + item.count, 0)
+  const downloadTarget = downloads.reduce((total, item) => total + item.target, 0)
+  const confirmedUpload = products.reduce((total, product) => total + product.uploadSucceeded, 0)
+  const pendingUpload = products.reduce((total, product) => total + product.uploadPending, 0)
+  const failedUpload = products.reduce((total, product) => total + product.uploadFailed, 0)
+  const publishCount = products.filter(product => product.publishStatus === 'published').length
+  const cartCount = products.filter(product => product.cartAdded).length
+  const added = products.filter(hasQianchuanProduct).length
+  const addedPending = products.filter(product => product.qianchuanStatus && !hasQianchuanProduct(product)).length
+  return [
+    { label: '共享候选池', count: batch?.poolCount ?? null, target: batch?.poolTarget ?? null, note: '有效候选商品' },
+    { label: '账号选品', count: cartCount, target: batchTarget.value, note: `已确认加车 · ${workflow.value?.batchAccounts.length ?? 0} 个账号` },
+    { label: '抖音发布', count: publishCount, target: batchTarget.value, note: '按商品看发布回执' },
+    { label: '素材下载', count: downloads.length ? downloaded : null, target: downloads.length ? downloadTarget : null,
+      note: `达下载目标 ${downloads.filter(item => item.status === 'completed').length} 个商品` },
+    { label: '千川添加商品', count: added, target: null, note: `${addedPending} 个待确认 · ${products.filter(product => product.planIds.length).length} 个已有计划回执` },
+    { label: '千川上传', count: confirmedUpload, target: null, note: `已回读素材 · 待处理 ${pendingUpload} 条 · 失败 ${failedUpload} 条` }
+  ]
+})
+
+const removalTotals = computed(() => (workflow.value?.removals.totals ?? [])
+  .filter(row => detailAccount.value === '' || row.accountId === detailAccount.value))
+const removalSummary = computed(() => {
+  const rows = workflow.value?.removals.totals ?? []
+  const count = (status: string) => rows.filter(row => row.status === status).reduce((sum, row) => sum + row.count, 0)
+  return { deleted: count('deleted'), review: count('needs_review'), pending: count('pending') + count('deleting') }
+})
+const supplementSummary = computed(() => workflowProducts.value.flatMap(product => product.supplement)
+  .reduce((total, plan) => ({
+    plans: total.plans + 1, applied: total.applied + plan.applied,
+    pending: total.pending + plan.pending, review: total.review + plan.review
+  }), { plans: 0, applied: 0, pending: 0, review: 0 }))
+
+function openOverview(tab: 'workflow' | 'removals' | 'operations'): void {
+  detailTab.value = tab
+  detailAccount.value = ''
+  if (overviewDialog.value && !overviewDialog.value.open) overviewDialog.value.showModal()
+  if (!workflowLoading.value) void refreshWorkflow()
+}
+
+function accountName(id: number | null): string {
+  return workflow.value?.accounts.find(account => account.id === id)?.name ?? (id === null ? '账号未登记' : `账号 ${id}`)
+}
+
+watch(batchFilter, () => {
+  if (detailTab.value === 'workflow') detailAccount.value = ''
+  void refreshWorkflow()
+})
 
 const activeRows = computed(() => rows.value.filter((row) => row.status !== 'cancelled'))
 const attentionRows = computed(() => rows.value.filter((row) =>
@@ -204,7 +383,17 @@ function fileName(value: string): string {
 }
 
 useAppRefresh(() => refresh())
-onMounted(() => void refresh())
+onMounted(() => {
+  void refresh()
+  overviewTimer = setInterval(() => {
+    const currentRun = !batchFilter.value && currentBatch.value?.state === 'in_progress' && !workflow.value?.batch?.manualPause
+    if (!workflowLoading.value && (overviewDialog.value?.open || currentRun)) void refreshWorkflow()
+  }, 15_000)
+})
+onBeforeUnmount(() => {
+  ++workflowRequest
+  if (overviewTimer) clearInterval(overviewTimer)
+})
 </script>
 
 <template>
@@ -216,8 +405,8 @@ onMounted(() => void refresh())
         <p>从选品开始，随时查看发布和千川素材进度。</p>
       </div>
       <div class="heading-actions">
-        <button type="button" class="button button-quiet" :disabled="loading" @click="refresh">
-          <span class="refresh-mark" :class="{ spinning: loading }">↻</span>{{ loading ? '正在更新' : '刷新数据' }}
+        <button type="button" class="button button-quiet" :disabled="loading || workflowLoading" @click="refresh">
+          <span class="refresh-mark" :class="{ spinning: loading || workflowLoading }">↻</span>{{ loading || workflowLoading ? '正在更新' : '刷新数据' }}
         </button>
         <button type="button" class="button button-primary" @click="emit('navigate', '选品设置')">开始选品</button>
       </div>
@@ -227,6 +416,167 @@ onMounted(() => void refresh())
       <span>{{ loadError }}</span>
       <button type="button" @click="refresh">重试</button>
     </div>
+
+    <section class="workflow-card overview-card" aria-label="执行进度">
+      <div class="section-heading">
+        <div>
+          <h2>执行进度</h2>
+          <span v-if="currentBatch">{{ workflow?.batch?.manualPause ? '已暂停' : batchState(currentBatch.state) }} · {{ formatTime(currentBatch.created_at) }}</span>
+        </div>
+        <button type="button" class="button button-quiet" @click="openOverview('workflow')">查看批次明细</button>
+      </div>
+      <p v-if="workflowError" class="overview-empty" role="alert">{{ workflowError }}</p>
+      <p v-else-if="!workflow?.batch" class="overview-empty">{{ workflowLoading ? '读取批次进度…' : '暂无选品批次记录' }}</p>
+      <div v-else class="overview-stages">
+        <article v-for="card in workflowCards" :key="card.label" class="overview-stage">
+          <h3>{{ card.label }}</h3>
+          <strong>{{ countLabel(card.count, card.target) }}</strong>
+          <progress v-if="card.count !== null && card.target" :aria-label="card.label"
+            :value="Math.min(card.count, card.target)" :max="card.target" />
+          <small>{{ card.note }}</small>
+        </article>
+      </div>
+      <div class="overview-links">
+        <button v-if="supplementSummary.plans" type="button" class="button button-quiet" @click="openOverview('workflow')">
+          原计划补料 · 已追加 {{ supplementSummary.applied }} · 待处理 {{ supplementSummary.pending }} · 待核查 {{ supplementSummary.review }}
+        </button>
+        <button type="button" class="button button-quiet" @click="openOverview('removals')">
+          删除记录 · 已确认 {{ removalSummary.deleted }} · 待处理 {{ removalSummary.pending }} · 待核查 {{ removalSummary.review }}
+        </button>
+        <button type="button" class="button button-quiet" @click="openOverview('operations')">
+          账号经营 · {{ knownFollowers }}/{{ workflow?.accounts.length ?? 0 }} 个账号有粉丝记录
+        </button>
+      </div>
+    </section>
+
+    <Teleport to="body">
+      <dialog ref="overviewDialog" class="overview-dialog" aria-labelledby="overview-title">
+        <header class="overview-dialog-header">
+          <h2 id="overview-title">运营明细</h2>
+          <form method="dialog"><button type="submit" class="button button-quiet">关闭</button></form>
+        </header>
+        <div class="overview-dialog-toolbar">
+          <div class="overview-tabs" role="group" aria-label="明细类型">
+            <button type="button" class="button" :aria-pressed="detailTab === 'workflow'" @click="detailTab = 'workflow'; detailAccount = ''">批次执行</button>
+            <button type="button" class="button" :aria-pressed="detailTab === 'removals'" @click="detailTab = 'removals'; detailAccount = ''">素材删除</button>
+            <button type="button" class="button" :aria-pressed="detailTab === 'operations'" @click="detailTab = 'operations'; detailAccount = ''">账号经营</button>
+          </div>
+          <div class="overview-filters">
+            <label v-if="detailTab === 'workflow'">批次
+              <select v-model="batchFilter">
+                <option value="">当前批次</option>
+                <option v-for="batch in workflow?.batches ?? []" :key="batch.batch_id" :value="batch.batch_id">
+                  {{ formatTime(batch.created_at) }} · {{ batchState(batch.state) }}
+                </option>
+              </select>
+            </label>
+            <label>账号
+              <select v-model="detailAccount">
+                <option value="">全部账号</option>
+                <option v-for="account in (detailTab === 'workflow' ? workflow?.batchAccounts : workflow?.accounts) ?? []"
+                  :key="account.id" :value="account.id">{{ account.name }}</option>
+              </select>
+            </label>
+            <button type="button" class="button button-quiet" :disabled="workflowLoading" @click="refreshWorkflow">
+              {{ workflowLoading ? '读取中…' : '刷新' }}
+            </button>
+          </div>
+        </div>
+        <div class="overview-dialog-body" :aria-busy="workflowLoading">
+          <p v-if="workflowError" class="overview-empty" role="alert">{{ workflowError }}</p>
+          <p v-else-if="!workflow" class="overview-empty">读取本机运营记录…</p>
+          <template v-else-if="detailTab === 'workflow'">
+            <p v-if="!visibleBatchAccounts.length" class="overview-empty">此批次没有已登记的账号任务。</p>
+            <details v-for="account in visibleBatchAccounts" :key="`${workflow.batchId}:${account.id}`" class="overview-account">
+              <summary>
+                <strong>{{ account.name }}</strong>
+                <span>{{ batchState(account.state) }}<template v-if="account.stage && account.stage !== account.state"> · {{ batchState(account.stage) }}</template></span>
+                <span>加车 {{ countLabel(account.products.filter(product => product.cartAdded).length, account.target) }}</span>
+                <span>抖音 {{ countLabel(account.products.filter(product => product.publishStatus === 'published').length, account.target) }}</span>
+                <span>千川添加 {{ account.products.filter(hasQianchuanProduct).length }}</span>
+              </summary>
+              <p v-if="account.reason" class="overview-empty">{{ account.reason }}</p>
+              <p v-if="!account.products.length" class="overview-empty">此账号还没有关联商品记录。</p>
+              <div v-else class="overview-table-wrap">
+                <table class="overview-table">
+                  <thead><tr><th>商品</th><th>选品 / 抖音</th><th>素材下载</th><th>千川商品 / 计划</th><th>千川上传</th><th>原计划补料</th></tr></thead>
+                  <tbody>
+                    <tr v-for="product in account.products" :key="product.id">
+                      <td><strong>{{ product.title || '商品' }}</strong><small>{{ product.id }}</small>
+                        <small v-for="reason in product.reasons" :key="reason" class="overview-reason">{{ reason }}</small>
+                      </td>
+                      <td>{{ product.cartAdded ? '已确认加车' : product.skipped ? '已跳过' : product.cartAttempted ? '加车待核查' : '待选品' }}
+                        <small>{{ product.publishStatus ? platformStatus(product.publishStatus) : '无发布回执' }}</small>
+                      </td>
+                      <td v-if="product.download">
+                        <strong>{{ countLabel(product.download.count, product.download.target) }} 条</strong>
+                        <small>{{ workflowStatus(product.download.status) }}</small>
+                        <small v-if="product.download.reason" class="overview-reason">{{ product.download.reason }}</small>
+                      </td>
+                      <td v-else>未登记下载
+                        <small v-if="product.materialRunStatus">
+                          {{ product.materialRunStatus === 'completed' ? '素材任务已完成' : workflowStatus(product.materialRunStatus) }}
+                        </small>
+                      </td>
+                      <td>{{ workflowStatus(product.qianchuanStatus) }}
+                        <small v-if="product.planIds.length">计划 ID {{ product.planIds.join('、') }}</small>
+                      </td>
+                      <td>
+                        <strong>回读 {{ product.uploadSucceeded }} 条</strong>
+                        <small>待处理 {{ product.uploadPending }} · 失败 {{ product.uploadFailed }}</small>
+                        <small v-if="product.materialRunStatus === 'completed'">已达登记的上传目标</small>
+                        <small v-if="product.uploadReview">其中待核查 {{ product.uploadReview }} 条</small>
+                      </td>
+                      <td>
+                        <template v-for="plan in product.supplement" :key="plan.planId">
+                          <strong>{{ countLabel(plan.confirmed, plan.target) }} 条</strong>
+                          <small v-if="plan.confirmed !== null && plan.confirmed < plan.target">缺 {{ plan.target - plan.confirmed }} 条</small>
+                          <small>已追加 {{ plan.applied }} · 等待 {{ plan.pending }} · 待核查 {{ plan.review }}</small>
+                          <small v-if="plan.reason">{{ plan.reason }}</small>
+                        </template>
+                        <span v-if="!product.supplement.length">无补料记录</span>
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </template>
+          <template v-else-if="detailTab === 'removals'">
+            <p class="overview-empty">本机删除回执。明细显示最近 50 条记录。</p>
+            <div v-if="removalTotals.length" class="overview-badges">
+              <span v-for="row in removalTotals" :key="`${row.accountId}:${row.status}`">
+                {{ accountName(row.accountId) }} · {{ workflowStatus(row.status) }} {{ row.count }}
+              </span>
+            </div>
+            <div v-if="visibleRemovalRows.length" class="overview-table-wrap">
+              <table class="overview-table">
+                <thead><tr><th>账号</th><th>广告主</th><th>素材 ID</th><th>处理结果</th><th>更新时间</th></tr></thead>
+                <tbody><tr v-for="row in visibleRemovalRows" :key="row.id">
+                  <td>{{ accountName(row.accountId) }}</td><td>{{ row.advertiserId || '—' }}</td><td>{{ row.materialId }}</td>
+                  <td>{{ workflowStatus(row.status) }}<small v-if="row.reason">{{ row.reason }}</small></td><td>{{ formatTime(row.updatedAt) }}</td>
+                </tr></tbody>
+              </table>
+            </div>
+            <p v-else class="overview-empty">当前范围内没有最近删除记录。</p>
+          </template>
+          <template v-else>
+            <p class="overview-empty">粉丝数取账号最近保存的记录。其余指标等待接入对应账号报表。</p>
+            <div v-if="visibleOperationAccounts.length" class="overview-table-wrap">
+              <table class="overview-table">
+                <thead><tr><th>账号</th><th>粉丝数</th><th>投流消耗</th><th>出单数</th><th>退单数</th><th>实际盈利</th></tr></thead>
+                <tbody><tr v-for="account in visibleOperationAccounts" :key="account.id">
+                  <td><strong>{{ account.name }}</strong></td>
+                  <td>{{ account.followers === null ? '未拉取' : account.followers.toLocaleString('zh-CN') }}</td>
+                  <td>待接入</td><td>待接入</td><td>待接入</td><td>待接入</td>
+                </tr></tbody>
+              </table>
+            </div>
+            <p v-else class="overview-empty">本机没有账号记录。</p>
+          </template>
+        </div>
+      </dialog>
+    </Teleport>
 
     <section class="metric-grid" aria-label="运营数据概览">
       <article v-for="metric in metrics" :key="metric.label" class="metric-card">
@@ -373,6 +723,39 @@ onMounted(() => void refresh())
 </template>
 
 <style scoped>
+.overview-card .section-heading h2,.overview-dialog-header h2{display:inline}
+.overview-stages{display:grid;grid-template-columns:repeat(auto-fit,minmax(142px,1fr));gap:8px;margin-top:10px}
+.overview-stage{display:grid;align-content:start;gap:3px;min-width:0;border:1px solid var(--border);border-radius:7px;padding:8px 10px}
+.overview-stage h3{margin:0;font-size:12px;color:var(--text-muted);font-weight:600}
+.overview-stage strong{font-size:21px;line-height:1.2;font-variant-numeric:tabular-nums}
+.overview-stage progress{width:100%;height:6px;accent-color:var(--brand)}
+.overview-stage small,.overview-table small{display:block;font-size:11px;color:var(--text-muted)}
+.overview-links,.overview-tabs,.overview-filters,.overview-badges{display:flex;align-items:center;flex-wrap:wrap;gap:7px}
+.overview-links{margin-top:9px}
+.overview-links button,.overview-tabs button{min-height:29px}
+.overview-tabs button[aria-pressed=true]{background:var(--brand-soft);color:var(--brand)}
+.overview-dialog{height:min(690px,90vh);width:min(1120px,calc(100vw - 34px));max-width:none;margin:auto;padding:0;border:1px solid var(--border);border-radius:var(--radius);color:var(--text);background:#fff;box-shadow:var(--shadow-card)}
+.overview-dialog[open]{display:flex;flex-direction:column}
+.overview-dialog::backdrop{background:rgba(24,35,58,.34)}
+.overview-dialog-header,.overview-dialog-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:11px 15px;border-bottom:1px solid var(--border)}
+.overview-dialog-header h2{font-size:17px}
+.overview-dialog-header form{margin:0}
+.overview-filters label{display:flex;align-items:center;gap:5px;color:var(--text-muted);font-size:12px}
+.overview-filters select{max-width:min(37vw,210px);min-height:32px;border:1px solid var(--border);border-radius:5px;background:#fff;color:var(--text)}
+.overview-dialog-body{flex:1;overflow:auto;min-height:0;padding:12px 15px}
+.overview-empty{padding:8px 0;color:var(--text-muted);font-size:12px}
+.overview-badges{padding-bottom:9px}
+.overview-badges span{border:1px solid var(--border);border-radius:5px;padding:3px 6px;font-size:12px}
+.overview-account{margin-bottom:8px;border:1px solid var(--border);border-radius:7px;background:#fff}
+.overview-account summary{padding:9px 11px;cursor:pointer;font-size:12px}
+.overview-account summary span{display:inline-block;margin:0 0 0 12px;color:var(--text-muted)}
+.overview-account .overview-empty{padding-left:11px}
+.overview-table-wrap{overflow:auto}
+.overview-table{min-width:710px;width:100%;border-collapse:collapse;text-align:left;font-size:12px}
+.overview-table th,.overview-table td{padding:8px 9px;min-width:80px;border-bottom:1px solid var(--border);vertical-align:top;overflow-wrap:anywhere}
+.overview-table th{background:#f7f9fc;color:var(--text-muted);white-space:nowrap}
+.overview-table td:first-child{max-width:245px}
+.overview-table small.overview-reason{margin-top:3px;color:#9a3d30}
 .dashboard { display:flex; flex-direction:column; gap:16px; min-width:0; min-height:0; width:100%; overflow:auto; padding:2px 2px 10px; color:var(--text); }
 .dashboard-heading { display:flex; align-items:center; justify-content:space-between; gap:20px; min-height:70px; }
 .eyebrow { color:#78839a; font-size:11px; font-weight:700; letter-spacing:.11em; text-transform:uppercase; }

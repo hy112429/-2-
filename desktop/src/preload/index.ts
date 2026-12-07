@@ -438,8 +438,19 @@ const account = {
     subscribe('account:loadFailed', cb)
 }
 
+interface QianchuanExecutionTarget {
+  accountId: number
+  accountName: string
+  qianchuanAccountId: number
+  principalAccountId: number
+  advertiserId: string
+}
+
 /** 千川账户登录态：独立分区（persist:qc-{id}），与抖音账号分区互不共用（A-12 多开隔离） */
 const qianchuan = {
+  executionTargets: (): Promise<QianchuanExecutionTarget[]> => ipcRenderer.invoke('qianchuan:execution-scope:get'),
+  saveExecutionTargets: (targets: QianchuanExecutionTarget[]): Promise<QianchuanExecutionTarget[]> =>
+    ipcRenderer.invoke('qianchuan:execution-scope:save', toPlainIpcPayload(targets)),
   apiStatus: (): Promise<{ configured: boolean; authorized: boolean; appId: string; advertiserIds: string[]; callback: string; expiresAt: number | null; authorizationRevision: number; authorizationPending: boolean }> => ipcRenderer.invoke('qianchuan:api:status'),
   apiConfigure: (params: { appId: string; secret: string }): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:api:configure', toPlainIpcPayload(params)),
   apiAuthorize: (url: string): Promise<{ ok: boolean; callback: string; profilePath: string }> => ipcRenderer.invoke('qianchuan:api:authorize', url),
@@ -505,13 +516,19 @@ const qianchuan = {
     queueId: number, target?: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }
   ): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:postPublish:retry', queueId, target),
   planSettings: (qcId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:settings', qcId),
-  savePlanSettings: (params: { qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean }): Promise<Record<string, unknown>> =>
+  saveSupplementSettings: (qcId: number, enabled: boolean): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:plan:saveSupplementSettings', qcId, enabled),
+  savePlanSettings: (params: {
+    qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean
+    strategyKey?: string; activateStrategy?: boolean; roiOverride?: number | string
+    deliveryStartDate?: string; deliveryEndDate?: string; homeVisibility?: string
+  }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:saveSettings', toPlainIpcPayload(params)),
-  planJobs: (params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean }): Promise<Record<string, unknown>> =>
+  planJobs: (params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean; includeSupplementProgress?: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:jobs', toPlainIpcPayload(params)),
   planLogs: (params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:logs', toPlainIpcPayload(params)),
-  planCandidates: (params: { accountId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>> =>
+  planCandidates: (params: { accountId: number; qianchuanAccountId: number; beforePublishQueueId?: number }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:candidates', toPlainIpcPayload(params)),
   createManualPlan: (params: { publishQueueId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:createManual', toPlainIpcPayload(params)),
@@ -521,7 +538,8 @@ const qianchuan = {
     ipcRenderer.invoke('qianchuan:plan:saveSchedule', toPlainIpcPayload(params)),
   cancelPlanSchedule: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:cancelSchedule', jobId),
   planSupplements: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:supplements'),
-  runPlan: (jobId: number, expectedDailyBudgetYuan?: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:run', jobId, expectedDailyBudgetYuan),
+  runPlan: (jobId: number, expectedDailyBudgetYuan: number, strategyJson: string): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:plan:run', jobId, expectedDailyBudgetYuan, strategyJson),
   retryBlockedPlan: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:retryBlocked', jobId),
   resolvePlan: (params: { id: number; present: boolean; note: string; remotePlanId?: string }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:resolve', toPlainIpcPayload(params)),
@@ -580,6 +598,11 @@ const api = {
     getVersion: (): Promise<string> => ipcRenderer.invoke('app:getVersion')
   },
   appPaths,
+  taskCleanup: {
+    preview: () => ipcRenderer.invoke('app:taskCleanupPreview'),
+    schedule: () => ipcRenderer.invoke('app:scheduleTaskCleanup'),
+    openFolder: (target: 'downloads' | 'backups') => ipcRenderer.invoke('app:openTaskCleanupFolder', target)
+  },
   browser,
   selectionCooldown,
   selectionSchedule,

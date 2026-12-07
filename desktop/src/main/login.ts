@@ -961,6 +961,7 @@ export function registerLoginIpc(): void {
         completionCount: completed.length,
         registryRejected: reservationResult.rejected.map((item) => ({ ...item })),
         registryReplacementCount: 0,
+        registryReplacementProductIds: [],
         registrySettlementWarnings: [],
         registryReleaseEvents: []
       }
@@ -1057,13 +1058,15 @@ export function registerLoginIpc(): void {
       }
       const commissionCacheWarnings = await cacheVerifiedCartCommissions(params.accountId, completed)
       const rejected = reservationResult.rejected.map((item) => ({ ...item }))
+      const registryReplacementProductIds = reservedRows
+        .map((candidate) => String(candidate.productId ?? '').trim())
+        .filter((productId) => !selectedProductIds.has(productId))
       return {
         ...result,
         completed: [...completed, ...skippedRegistryRows(completed)],
         registryRejected: rejected,
-        registryReplacementCount: reservedRows.filter((candidate) =>
-          !selectedProductIds.has(String(candidate.productId ?? '').trim())
-        ).length,
+        registryReplacementCount: registryReplacementProductIds.length,
+        registryReplacementProductIds,
         registrySettlementWarnings: settlementWarnings,
         commissionCacheWarnings,
         registryReleaseEvents

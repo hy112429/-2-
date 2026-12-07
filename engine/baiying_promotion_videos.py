@@ -19,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
 from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import Locator, Page
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 from playwright.sync_api import sync_playwright
 
@@ -307,7 +308,7 @@ def is_sale_response(response, product_id: str) -> bool:
         return False
 
 
-def parse_page(response, product_id: str) -> tuple[list[dict], int]:
+def parse_page(response, product_id: str) -> tuple[list[dict], int | None, int]:
     try:
         payload = response.json()
     except ValueError as error:
@@ -320,7 +321,7 @@ def parse_page(response, product_id: str) -> tuple[list[dict], int]:
     if str(data.get("product_id")) != product_id:
         raise RuntimeError("百应返回了其他商品的数据，已停止下载")
     sale = (data.get("model") or {}).get("sale_content_data") or {}
-    rows = sale.get("content_list") or []
+    rows = sale.get("content_list")
     if not isinstance(rows, list):
         raise RuntimeError("百应带货作品列表格式变化，请检查页面")
     videos: list[dict] = []
@@ -343,7 +344,11 @@ def parse_page(response, product_id: str) -> tuple[list[dict], int]:
             "publishTime": item.get("publish_time"),
             "shareUrl": str(item.get("share_url") or ""),
         })
-    return videos, int(sale.get("count") or len(videos))
+    count = str(sale.get("count", "")).strip()
+    total = int(count) if re.fullmatch(r"[0-9]{1,9}", count) else None
+    if total is not None and total < len(rows):
+        total = None
+    return videos, total, len(rows)
 
 
 def background_page(browser, context):
@@ -371,14 +376,21 @@ def background_page(browser, context):
             pass
 
 
-def _open_selection_square_by_platform_navigation(page) -> None:
+def _open_selection_square_by_platform_navigation(page: Page) -> Page:
     """从百应工作台点击平台导航，进入带当前页面上下文参数的选品广场。"""
-    response = page.goto(WORKBENCH_ROUTE, wait_until="commit", timeout=20_000)
-    status = getattr(response, "status", None) if response is not None else None
-    if status in {401, 403}:
-        raise RuntimeError(f"百应工作台返回 HTTP {status}，请先确认该账号已登录且有选品权限")
+    target = urlparse(SELECTION_SQUARE_ROUTE)
+    required_params = ("btm_ppre", "btm_pre", "btm_show_id", "universal_page_params_id")
+    popups: list[Page] = []
+    selected_page = None
+    missing_params: list[str] = []
 
-    def visible_exact_text(text: str) -> list:
+    def is_selection_square(url: str) -> bool:
+        current = urlparse(url)
+        return current.scheme == target.scheme and current.hostname == target.hostname and current.path.rstrip("/") == target.path
+
+    def visible_exact_text(text: str) -> list[Locator]:
+        if page.is_closed():
+            return []
         locator = page.get_by_text(text, exact=True)
         matches = []
         for index in range(min(locator.count(), 20)):
@@ -390,15 +402,34 @@ def _open_selection_square_by_platform_navigation(page) -> None:
                 continue
         return matches
 
-    def wait_for_visible(text: str, wait_ms: int = 12_000) -> list:
+    def wait_for_navigation(wait_ms: int, menu: str = "") -> tuple[Page | None, list[Locator]]:
+        nonlocal missing_params
         deadline = time.monotonic() + wait_ms / 1000
         while True:
-            matches = visible_exact_text(text)
-            if matches or time.monotonic() >= deadline:
-                return matches
-            page.wait_for_timeout(250)
+            live_pages = [candidate for candidate in (page, *popups) if not candidate.is_closed()]
+            landing_in_progress = False
+            for candidate in live_pages:
+                if not is_selection_square(candidate.url):
+                    continue
+                landing_in_progress = True
+                params = parse_qs(urlparse(candidate.url).query)
+                missing_params = [key for key in required_params if not params.get(key)]
+                if not missing_params:
+                    return candidate, []
+            if menu and not landing_in_progress and not any(not popup.is_closed() for popup in popups):
+                matches = visible_exact_text(menu)
+                if matches:
+                    return None, matches
+            remaining_ms = int((deadline - time.monotonic()) * 1000)
+            if not live_pages or remaining_ms <= 0:
+                return None, []
+            try:
+                live_pages[0].wait_for_timeout(min(150, remaining_ms))
+            except PlaywrightError:
+                if not live_pages[0].is_closed():
+                    raise
 
-    def click_unique_navigation_item(text: str) -> None:
+    def navigation_items(text: str, *, unique: bool = False) -> list[Locator]:
         for role in ("link", "button", "menuitem", "tab"):
             locator = page.get_by_role(role, name=text, exact=True)
             matches = []
@@ -409,67 +440,95 @@ def _open_selection_square_by_platform_navigation(page) -> None:
                         matches.append(item)
                 except PlaywrightError:
                     continue
-            if len(matches) == 1:
-                matches[0].click(timeout=10_000, no_wait_after=True)
-                return
-        matches = visible_exact_text(text)
-        if len(matches) != 1:
-            raise RuntimeError(f"百应工作台导航项「{text}」不唯一，未继续商品搜索")
-        matches[0].click(timeout=10_000, no_wait_after=True)
+            if matches and (not unique or len(matches) == 1):
+                return matches
+        return visible_exact_text(text)
 
-    if not wait_for_visible("选品"):
-        raise RuntimeError("百应工作台未显示「选品」导航，未执行商品搜索")
-    click_unique_navigation_item("选品")
-    square_items = wait_for_visible("选品广场")
-    if not square_items:
-        center_items = wait_for_visible("选品中心", wait_ms=2_000)
-        if len(center_items) == 1:
-            center_items[0].click(timeout=10_000, no_wait_after=True)
-            square_items = wait_for_visible("选品广场")
-    if not square_items:
-        raise RuntimeError("百应工作台导航未显示「选品广场」，未执行裸地址跳转")
+    def on_popup(popup: Page) -> None:
+        popups.append(popup)
 
-    target = urlparse(SELECTION_SQUARE_ROUTE)
+    page.on("popup", on_popup)
+    try:
+        response = page.goto(WORKBENCH_ROUTE, wait_until="commit", timeout=20_000)
+        status = getattr(response, "status", None) if response is not None else None
+        if status in {401, 403}:
+            raise RuntimeError(f"百应工作台返回 HTTP {status}，请先确认该账号已登录且有选品权限")
 
-    def is_selection_square(value: str) -> bool:
-        current = urlparse(value)
-        return current.hostname == target.hostname and current.path.rstrip("/") == target.path
-
-    navigation_items = []
-    for role in ("link", "button", "menuitem", "tab"):
-        locator = page.get_by_role(role, name="选品广场", exact=True)
-        for index in range(min(locator.count(), 20)):
-            item = locator.nth(index)
-            try:
-                if item.is_visible():
-                    navigation_items.append(item)
-            except PlaywrightError:
-                continue
-        if navigation_items:
-            break
-    for item in navigation_items or square_items:
+        selected_page, selection_items = wait_for_navigation(12_000, "选品")
+        if selected_page is not None:
+            return selected_page
+        if not selection_items:
+            raise RuntimeError("百应工作台未显示「选品」导航，未执行商品搜索")
+        selection_items = navigation_items("选品", unique=True)
+        if len(selection_items) != 1:
+            raise RuntimeError("百应工作台导航项「选品」不唯一，未继续商品搜索")
         try:
-            item.click(timeout=10_000, no_wait_after=True)
-            page.wait_for_url(is_selection_square, timeout=15_000)
-            params = parse_qs(urlparse(page.url).query)
-            missing = [
-                key for key in ("btm_ppre", "btm_pre", "btm_show_id", "universal_page_params_id")
-                if not params.get(key)
-            ]
-            if missing:
-                raise RuntimeError("百应导航已进入选品广场，但页面上下文参数缺失：" + ", ".join(missing))
-            return
+            selection_items[0].click(timeout=10_000, no_wait_after=True)
         except PlaywrightError:
-            continue
-    raise RuntimeError("点击百应「选品广场」后未进入带页面上下文参数的选品页，未继续商品搜索")
+            selected_page, _ = wait_for_navigation(1_500)
+            if selected_page is None:
+                raise
+            return selected_page
+
+        # 顶部「选品」本身可能已打开广场，先确认落地再考虑子菜单。
+        selected_page, _ = wait_for_navigation(1_500)
+        if selected_page is not None:
+            return selected_page
+        selected_page, square_items = wait_for_navigation(12_000, "选品广场")
+        if selected_page is not None:
+            return selected_page
+        if not square_items and not missing_params and not popups:
+            selected_page, center_items = wait_for_navigation(2_000, "选品中心")
+            if selected_page is not None:
+                return selected_page
+            if len(center_items) == 1:
+                center_items[0].click(timeout=10_000, no_wait_after=True)
+                selected_page, square_items = wait_for_navigation(12_000, "选品广场")
+                if selected_page is not None:
+                    return selected_page
+
+        if square_items:
+            for item in navigation_items("选品广场") or square_items:
+                selected_page, _ = wait_for_navigation(0)
+                if selected_page is not None:
+                    return selected_page
+                if missing_params or any(not popup.is_closed() for popup in popups):
+                    selected_page, _ = wait_for_navigation(15_000)
+                    if selected_page is not None:
+                        return selected_page
+                    break
+                try:
+                    item.click(timeout=10_000, no_wait_after=True)
+                except PlaywrightError:
+                    selected_page, _ = wait_for_navigation(1_500)
+                else:
+                    selected_page, _ = wait_for_navigation(15_000)
+                if selected_page is not None:
+                    return selected_page
+                if missing_params or any(not popup.is_closed() for popup in popups):
+                    break
+        if missing_params:
+            raise RuntimeError("百应导航已进入选品广场，但页面上下文参数缺失：" + ", ".join(missing_params))
+        raise RuntimeError("百应导航未确认进入带页面上下文参数的选品广场，未继续商品搜索")
+    finally:
+        try:
+            page.remove_listener("popup", on_popup)
+        except PlaywrightError:
+            pass
+        for popup in popups:
+            try:
+                if popup is not selected_page and not popup.is_closed():
+                    popup.close()
+            except PlaywrightError:
+                pass
 
 
-def find_commodity_by_product_search(browser, context, product_id: str) -> str:
+def find_commodity_by_product_search(workbench_page: Page, product_id: str) -> str:
     """用账号自己的选品广场搜索；推广 ID 必须来自精确商品 ID 的平台行。"""
-    page = background_page(browser, context)
+    page = workbench_page
     observations: list[str] = []
     try:
-        _open_selection_square_by_platform_navigation(page)
+        page = _open_selection_square_by_platform_navigation(workbench_page)
         current = urlparse(page.url)
         target = urlparse(SELECTION_SQUARE_ROUTE)
         if current.hostname != target.hostname or current.path.rstrip("/") != target.path.rstrip("/"):
@@ -611,7 +670,7 @@ def find_commodity_by_product_search(browser, context, product_id: str) -> str:
         raise RuntimeError("该账号未找到可核验的百应推广 ID；" + "；".join(observations))
     finally:
         try:
-            if not page.is_closed():
+            if page is not workbench_page and not page.is_closed():
                 page.close()
         except PlaywrightError:
             pass
@@ -744,14 +803,14 @@ def discover(
                 page_commodity = (page_params.get("commodity_id") or page_params.get("id") or [""])[0]
                 if re.fullmatch(r"\d{8,20}", page_commodity):
                     commodity_id = page_commodity
+            page = background_page(browser, context)
+            temporary_page = page
             if not commodity_id:
                 if diagnostics:
                     diagnostics.step("find_promotion_id")
-                commodity_id = find_commodity_by_product_search(browser, context, product_id)
+                commodity_id = find_commodity_by_product_search(page, product_id)
             if diagnostics:
                 diagnostics.step("open_detail", commodityId=commodity_id)
-            page = background_page(browser, context)
-            temporary_page = page
             if diagnostics:
                 diagnostics.watch(page)
             target_url = detail_url(product_id, commodity_id)
@@ -797,9 +856,9 @@ def discover(
                 raise RuntimeError("百应未返回与目标商品 ID 精确匹配的带货内容响应") from error
             if diagnostics:
                 diagnostics.step("parse_sale_list")
-            first_page, available = parse_page(pending.value, product_id)
+            first_page, total, rows_read = parse_page(pending.value, product_id)
             if diagnostics:
-                diagnostics.event("sale_list_confirmed", videoCount=len(first_page), available=available, page=1)
+                diagnostics.event("sale_list_confirmed", videoCount=len(first_page), available=total, page=1)
             videos: list[dict] = []
             seen_ids: set[str] = set()
             seen_sources: set[str] = set()
@@ -817,28 +876,52 @@ def discover(
 
             add_unique(first_page)
             page_number = 1
-            while len(videos) < limit and page_number * 12 < available:
-                page_number += 1
-                button = page.locator(f"li.aurora-pagination-item-{page_number}")
-                if button.count() == 0:
+            pagination_issue = ""
+            while len(videos) < limit and (total is None or rows_read < total):
+                next_page = page_number + 1
+                try:
+                    button = page.locator(f"li.aurora-pagination-item-{next_page}")
+                    if button.count() == 0:
+                        pagination_issue = (f"百应第 {next_page} 页入口未找到，候选尚未查完" if total is not None
+                                            else "百应未返回可靠的候选总数，无法确认已查完")
+                        break
+                    if diagnostics:
+                        diagnostics.step("read_sale_list_page", page=next_page)
+                    with page.expect_response(lambda response: is_sale_response(response, product_id), timeout=20_000) as pending:
+                        button.click(timeout=10_000)
+                    page_videos, page_total, row_count = parse_page(pending.value, product_id)
+                except (PlaywrightError, RuntimeError):
+                    pagination_issue = f"百应第 {next_page} 页未返回可核验的候选，已保留前面页的结果"
                     break
                 if diagnostics:
-                    diagnostics.step("read_sale_list_page", page=page_number)
-                with page.expect_response(lambda response: is_sale_response(response, product_id), timeout=20_000) as pending:
-                    button.click(timeout=10_000)
-                page_videos, _ = parse_page(pending.value, product_id)
-                if diagnostics:
-                    diagnostics.event("sale_list_confirmed", videoCount=len(page_videos), page=page_number)
-                if not page_videos:
+                    diagnostics.event("sale_list_confirmed", videoCount=len(page_videos), page=next_page)
+                if row_count == 0:
+                    pagination_issue = f"百应第 {next_page} 页返回空列表，候选尚未查完"
                     break
                 add_unique(page_videos)
+                rows_read += row_count
+                page_number = next_page
+                if total is None:
+                    total = page_total
+                elif page_total is not None and page_total != total:
+                    pagination_issue = "百应翻页前后返回的候选总数不同，无法确认已查完"
+                    break
+            if not pagination_issue:
+                if total is None or rows_read > total:
+                    pagination_issue = "百应候选总数无法核实，无法确认已查完"
+                elif rows_read < total or len(videos) > limit:
+                    pagination_issue = f"已达到本轮 {limit} 条候选读取上限，仍有候选未处理"
+            if diagnostics and pagination_issue:
+                diagnostics.event("sale_pagination_incomplete", reason=pagination_issue, page=page_number)
             return {
                 "ok": True,
                 "productId": product_id,
                 "commodityId": commodity_id,
-                "available": available,
+                "available": max(total or 0, len(videos)),
                 "limit": limit,
                 "videos": videos[:limit],
+                "sourceExhausted": not pagination_issue,
+                "paginationIssue": pagination_issue,
             }
         finally:
             try:

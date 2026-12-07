@@ -435,6 +435,43 @@ def product_quota_remaining(
     }
 
 
+def material_review_progress(connection: sqlite3.Connection, account_id: int, qc_id: int,
+                             product_id: str, principal_id: int, advertiser_id: str) -> Dict[str, Any]:
+    rows = connection.execute("""SELECT status, remote_material_id, review_status, material_evaluation
+        FROM qianchuan_upload_jobs WHERE account_id=? AND qianchuan_account_id=? AND product_id=?
+        AND principal_account_id=? AND advertiser_id=? ORDER BY id""",
+        (account_id, qc_id, product_id, principal_id, advertiser_id)).fetchall()
+    uploaded: set[str] = set()
+    pending: set[str] = set()
+    decided: set[str] = set()
+    approved: dict[str, int] = {}
+    for row in rows:
+        material_id = str(row["remote_material_id"] or "")
+        if row["status"] != "succeeded" or not re.fullmatch(r"\d{8,20}", material_id):
+            continue
+        uploaded.add(material_id)
+        review = str(row["review_status"] or "").strip()
+        evaluation = str(row["material_evaluation"] or "").strip()
+        rejected = re.search("搬运|低质|劣质|违规|不通过|未通过|审核失败|拒绝|驳回", review + " " + evaluation)
+        if rejected:
+            decided.add(material_id)
+            approved[material_id] = -1
+        elif review in {"审核通过", "已通过", "通过"}:
+            decided.add(material_id)
+            tags = set(re.split(r"[\s、,，|/；;]+", evaluation))
+            priority = int(bool(tags & {"优质", "优质素材", "首发", "首发素材"}))
+            if approved.get(material_id, 0) >= 0:
+                approved[material_id] = max(approved.get(material_id, 0), priority)
+        else:
+            pending.add(material_id)
+    ranked = sorted((material_id for material_id, priority in approved.items() if priority >= 0),
+                    key=approved.__getitem__, reverse=True)
+    return {"uploadedCount": len(uploaded), "pendingReviewCount": len(pending - decided),
+            "approvedIds": ranked,
+            "pendingUploadCount": sum(row["status"] in {"queued", "uploading", "needs_review"} for row in rows),
+            "activeUploadCount": sum(row["status"] in {"queued", "uploading"} for row in rows)}
+
+
 def product_progress(connection: sqlite3.Connection, account_id: int,
                      product_id: str, qianchuan_account_id: int | None = None) -> Dict[str, Any]:
     """仅将已确认素材和实际上传中的新任务计入补料进度。"""
@@ -461,7 +498,19 @@ def product_progress(connection: sqlite3.Connection, account_id: int,
                if row["status"] in ("queued", "uploading", "needs_review")]
     review = [int(row["id"]) for row in rows if row["status"] == "needs_review"]
     active = sum(row["status"] in ("queued", "uploading") for row in rows)
-    return {"ok": True, "accountId": account_id, "productId": product_id,
+    received: dict[str, Any] = {}
+    settings_columns = {row["name"] for row in connection.execute("PRAGMA table_info(qianchuan_plan_settings)")}
+    review_mode = (connection.execute("SELECT review_before_publish FROM qianchuan_plan_settings WHERE qianchuan_account_id=?",
+                                      (qianchuan_account_id,)).fetchone()
+                   if qianchuan_account_id is not None and "review_before_publish" in settings_columns else None)
+    if review_mode and review_mode["review_before_publish"]:
+        target = connection.execute(
+            "SELECT qianchuan_principal_id,qianchuan_id FROM accounts WHERE id=?", (account_id,)).fetchone()
+        audit = material_review_progress(connection, account_id, qianchuan_account_id, product_id,
+                                         int(target["qianchuan_principal_id"]), str(target["qianchuan_id"]).strip())
+        received = {"reviewBeforePublish": True, "receivedUniqueCount": audit["uploadedCount"],
+                    "scopedActiveUploadCount": audit["activeUploadCount"]}
+    return {"ok": True, "accountId": account_id, "productId": product_id, **received,
             "uploadedUniqueCount": len(remote_ids), "pendingCount": len(pending),
             "activePendingCount": active, "pendingJobIds": pending, "needsReviewJobIds": review,
             "successfulJobCount": sum(row["status"] == "succeeded" for row in rows)}
@@ -557,6 +606,7 @@ def eligible_assets(connection: sqlite3.Connection, account_id: int, limit: int 
             item["reason"] = "本地素材缺少可上传的 MP4 文件"
         elif item["qualityVerdict"] == "poor_quality":
             item["reason"] = f"劣质：{quality['reason']}"
+            item["reasonCode"] = "moving_watermark"
         result.append(item)
     return {"ok": True, "accountId": account_id, "rows": result}
 
@@ -725,6 +775,48 @@ def _reserve_date(
     raise ValueError("未来一年千川配额均已占用，请调整额度或人工核查")
 
 
+EXISTING_PRODUCT_PLAN_SKIP = "已跳过 · 已有投放计划"
+
+
+def existing_product_plan_skip_condition(connection: sqlite3.Connection, target: str) -> str:
+    """只复用同一主体、广告主、百应账号和商品的明确平台提示。"""
+    scope = (f"prior.account_id={target}.account_id AND prior.principal_account_id={target}.principal_account_id "
+             f"AND prior.advertiser_id={target}.advertiser_id AND prior.product_id={target}.product_id")
+    evidence = f"""EXISTS (SELECT 1 FROM qianchuan_upload_jobs prior WHERE {scope}
+        AND prior.status='failed' AND prior.failure_stage='product_existing_plan'
+        AND prior.error_code='MANUAL_ACTION_REQUIRED' AND prior.submit_attempted=0
+        AND prior.remote_material_id='')"""
+    plan_columns = {row[1] for row in connection.execute("PRAGMA table_info(qianchuan_plan_jobs)")}
+    if "principal_account_id" in plan_columns:
+        # 计划页也会保存同一个明确提示；已核实原计划 ID 的商品仍可走补料流程。
+        evidence = f"""({evidence} OR EXISTS (SELECT 1 FROM qianchuan_plan_jobs prior WHERE {scope}
+            AND prior.status='blocked' AND prior.submit_attempted=0 AND prior.remote_plan_id=''
+            AND prior.reason='product 阶段：商品 ' || {target}.product_id || ' 在当前抖音号已有千川全域计划，请核对原计划归属和计划 ID'))
+            AND NOT EXISTS (SELECT 1 FROM qianchuan_plan_jobs prior WHERE {scope}
+            AND prior.status='published' AND length(prior.remote_plan_id) BETWEEN 8 AND 20
+            AND prior.remote_plan_id NOT GLOB '*[^0-9]*'
+            AND (SELECT COUNT(*) FROM qianchuan_plan_jobs other
+                 WHERE other.status='published' AND other.remote_plan_id=prior.remote_plan_id)=1)"""
+    return (f"({target}.principal_account_id>0 AND length({target}.advertiser_id) BETWEEN 8 AND 20 "
+            f"AND {target}.advertiser_id NOT GLOB '*[^0-9]*' AND {evidence})")
+
+
+def skips_existing_product_plan(connection: sqlite3.Connection, account_id: int,
+                                principal_id: int, advertiser_id: str, product_id: str) -> bool:
+    condition = existing_product_plan_skip_condition(connection, "target")
+    return bool(connection.execute(
+        f"SELECT 1 FROM (SELECT ? account_id, ? principal_account_id, ? advertiser_id, ? product_id) target "
+        f"WHERE {condition}", (account_id, principal_id, advertiser_id, product_id),
+    ).fetchone())
+
+
+def _check_upload_existing_plan(connection: sqlite3.Connection, row: sqlite3.Row) -> None:
+    if row["status"] == "queued" and not row["submit_attempted"] and not row["remote_material_id"]:
+        if skips_existing_product_plan(connection, int(row["account_id"]), int(row["principal_account_id"] or 0),
+                                       str(row["advertiser_id"]), str(row["product_id"])):
+            raise ValueError(EXISTING_PRODUCT_PLAN_SKIP)
+
+
 def enqueue(
     connection: sqlite3.Connection, account_id: int, asset_ids: Iterable[int],
     qianchuan_account_id: Optional[int] = None, today: Optional[date] = None,
@@ -792,10 +884,13 @@ def enqueue(
                 continue
             try:
                 asset = _validated_asset(connection, asset_id, account_id)
+                product_id = str(asset["product_id"]).strip()
+                if skips_existing_product_plan(connection, account_id, principal_id, advertiser_snapshot, product_id):
+                    raise ValueError(EXISTING_PRODUCT_PLAN_SKIP)
                 poor_reason = _quality_reason(connection, asset_id, Path(str(asset["file_path"])))
                 if poor_reason:
-                    raise ValueError(poor_reason)
-                product_id = str(asset["product_id"]).strip()
+                    rejected.append({"assetId": asset_id, "code": "moving_watermark", "reason": poor_reason})
+                    continue
                 scheduled = _reserve_date(connection, account_id, group_id, product_id, today)
             except ValueError as error:
                 rejected.append({"assetId": asset_id, "reason": str(error)})
@@ -868,6 +963,7 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
     today = today or now.date()
     connection.commit()
     candidate = _job(connection, job_id)
+    _check_upload_existing_plan(connection, candidate)
     if candidate["status"] == "queued":
         path = Path(str(candidate["file_path"]))
         if path.is_file():
@@ -877,6 +973,7 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
         row = _job(connection, job_id)
         if row["status"] != "queued":
             raise ValueError(f"任务状态为 {row['status']}，不可再次领取")
+        _check_upload_existing_plan(connection, row)
         if row["scheduled_date"] > today.isoformat():
             raise ValueError(f"该素材配额已顺延至 {row['scheduled_date']}")
         if row["next_retry_at"] and row["next_retry_at"] > now.isoformat(timespec="seconds"):
@@ -962,6 +1059,7 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
         row = _job(connection, job_id)
         if row["status"] != "queued":
             raise ValueError(f"任务 {job_id} 状态已变化，不能批量领取")
+        _check_upload_existing_plan(connection, row)
         path = Path(str(row["file_path"]))
         if path.is_file():
             _check_quality(connection, int(row["asset_id"]), path)
@@ -989,6 +1087,8 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
                (row["next_retry_at"] and row["next_retry_at"] > now.isoformat(timespec="seconds"))
                for row in rows):
             raise ValueError("批量任务存在未到期或状态已变化的素材")
+        for row in rows:
+            _check_upload_existing_plan(connection, row)
         # 重启后可能同时积压多条跨日任务。先在当前事务中把旧日期临时
         # 重排到今天，再按整批检查配额；不足时回滚，交给安全的单条路径
         # 逐条重排，避免一半任务被批量锁住。
@@ -1481,6 +1581,8 @@ def list_jobs(
     if due_only:
         where.extend(("status = 'queued'", "scheduled_date <= ?",
                       "(next_retry_at IS NULL OR next_retry_at <= ?)"))
+        skip_condition = existing_product_plan_skip_condition(connection, "target")
+        where.append(f"NOT (submit_attempted=0 AND remote_material_id='' AND {skip_condition})")
         params.extend((date.today().isoformat(), now_text()))
     if evaluation_due:
         now = datetime.now()
@@ -1501,7 +1603,7 @@ def list_jobs(
             raise ValueError("商品 ID 无效")
         where.append("product_id = ?")
         params.append(product_id)
-    sql = "SELECT * FROM qianchuan_upload_jobs"
+    sql = "SELECT * FROM qianchuan_upload_jobs AS target"
     if where:
         sql += " WHERE " + " AND ".join(where)
     sql += " ORDER BY id ASC LIMIT ?" if due_only or evaluation_due or after_id else " ORDER BY id DESC LIMIT ?"
@@ -1646,7 +1748,9 @@ def main(argv: Optional[List[str]] = None) -> int:
                 result = claim_batch(connection, [int(part.strip()) for part in args.ids.split(",")],
                                      track_handoff=args.track_handoff)
             elif args.command == "job":
-                result = {"ok": True, "job": _job_payload(_job(connection, args.id))}
+                row = _job(connection, args.id)
+                _check_upload_existing_plan(connection, row)
+                result = {"ok": True, "job": _job_payload(row)}
             elif args.command == "complete":
                 result = complete(connection, args.id, args.remote_material_id, args.verification_name,
                                   verification_name_applied=not args.keep_material_name)

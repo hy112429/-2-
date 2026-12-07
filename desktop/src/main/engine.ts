@@ -45,6 +45,7 @@ const ALLOWED_SCRIPTS = new Set([
   'selection_recovery.py',
   'selection_registry_local.py',
   'publish_queue.py',
+  'workflow_overview.py',
   'image_to_video.py',
   'auto_video_editor.py',
   'remove_watermark.py'

@@ -32,10 +32,9 @@ const MAIN_ITEMS: NavItem[] = [
   ] },
   { value: '素材下载进度', label: '素材下载进度', icon: '↓', sections: [] },
   { value: '千川计划', label: '千川投放', icon: '▣', sections: [
-    { value: 'qc-scope', label: '本轮执行范围' },
+    { value: 'qc-execution', label: '执行工作区' },
     { value: 'qc-publish-settings', label: '发布设置' },
-    { value: 'qc-new-plan', label: '新建计划' },
-    { value: 'qc-plan-list', label: '计划列表' },
+    { value: 'qc-plan-list', label: '商品与计划' },
     { value: 'qc-upload-records', label: '上传记录' },
     { value: 'qc-manual-assets', label: '手动添加素材' }
   ] }

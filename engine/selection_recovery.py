@@ -317,6 +317,12 @@ def create_batch(connection: sqlite3.Connection, batch_id: str, payload: Any) ->
     timestamp = now_text()
     try:
         connection.execute("BEGIN IMMEDIATE")
+        previous = connection.execute(
+            "SELECT json_extract(payload_json, '$.categoryStartIndex') FROM selection_run_batches "
+            "WHERE CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.categoryStartIndex') END = 'integer' "
+            "ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        payload = {**payload, "categoryStartIndex": int(previous[0]) + 1 if previous else 0}
         connection.execute(
             "INSERT INTO selection_run_batches(batch_id, state, payload_json, created_at, updated_at) "
             "VALUES (?, 'in_progress', ?, ?, ?)",
@@ -435,7 +441,7 @@ def save_candidate_pool(
     settings = payload.get("settingsSnapshot") if isinstance(payload.get("settingsSnapshot"), dict) else {}
     collector_ids = settings.get("candidateCollectorAccountIds")
     target = settings.get("candidatePoolTarget")
-    if not isinstance(collector_ids, list) or not 1 <= len(collector_ids) <= 2 or not isinstance(target, int) or not 1 <= target <= 2000:
+    if not isinstance(collector_ids, list) or not collector_ids or not isinstance(target, int) or not 1 <= target <= 2000:
         raise ValueError("批次缺少有效的候选采集账号或池目标数")
     if value.get("target") != target or value.get("collectorAccountIds") != collector_ids:
         raise ValueError("候选池配置与批次启动快照不一致")
@@ -693,6 +699,9 @@ def save_candidate_pool(
                 if rule_id in rule_targets and isinstance(rule_state, dict)
             } if isinstance(collector.get("ruleStates"), dict) else {},
         }
+        next_rule_index = collector.get("nextQuotaRuleIndex")
+        if type(next_rule_index) is int and 0 <= next_rule_index < len(rule_targets):
+            clean_collectors[str(account_id)]["nextQuotaRuleIndex"] = next_rule_index
     transfer_in = {rule_id: 0 for rule_id in rule_targets}
     transfer_out = {rule_id: 0 for rule_id in rule_targets}
     for transfer in quota_transfers:
@@ -1001,7 +1010,7 @@ def reuse_candidate_pool(
     if not isinstance(settings, dict):
         raise ValueError("候选池复用的目标批次缺少设置快照")
     collector_ids = settings.get("candidateCollectorAccountIds")
-    if not isinstance(collector_ids, list) or not 1 <= len(collector_ids) <= 2 or any(
+    if not isinstance(collector_ids, list) or not collector_ids or any(
         not isinstance(item, int) or isinstance(item, bool) for item in collector_ids
     ):
         raise ValueError("候选池复用的采集账号快照无效")

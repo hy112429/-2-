@@ -15,6 +15,7 @@ const CHROME_CANDIDATES = [
 ].filter((value): value is string => Boolean(value))
 
 const CDP_START_TIMEOUT_MS = 30_000
+const MANAGED_START_PAGE = 'about:blank#touguang-managed-start'
 const bridgeSessions = new Map<string, BridgeSession>()
 const creatingSessions = new Map<string, Promise<BridgeSession>>()
 // 只跟踪当前客户端进程亲自启动的 Chrome；不会关闭用户手动打开的专属浏览器。
@@ -235,7 +236,7 @@ async function launchChrome(profilePath: string): Promise<number> {
     '--remote-allow-origins=*',
     '--no-first-run',
     '--no-default-browser-check',
-    'about:blank'
+    MANAGED_START_PAGE
   ], { detached: true, stdio: 'ignore', windowsHide: false })
   child.on('error', () => undefined)
   child.unref()
@@ -773,6 +774,38 @@ export async function closeAutomationLaunchedBrowser(options: OpenManagedBrowser
   return closeManagedBrowserProfile(options, false)
 }
 
+/** 后台采集只借用 Chrome 连接；仅回收本次启动且只剩启动占位页的窗口。 */
+export async function withManagedCollectorBrowser<T>(
+  options: OpenManagedBrowserOptions, work: () => Promise<T>
+): Promise<T> {
+  const profilePath = resolveProfilePath(options, false)
+  if (await readActivePort(profilePath) !== null) return work()
+
+  const key = canonicalProfilePath(profilePath)
+  if (!existsSync(join(profilePath, 'Default')) && !existsSync(join(profilePath, 'Local State'))) {
+    throw new Error('还没有该账号的百应浏览器资料，请先从账号管理登录')
+  }
+  const launchedForCollector = !creatingSessions.has(key) && !userOpenedProfiles.has(key)
+  const session = await getSession(profilePath)
+  try {
+    return await work()
+  } finally {
+    if (launchedForCollector && automationLaunchedProfiles.has(key) && !userOpenedProfiles.has(key) &&
+        bridgeSessions.get(key) === session && !session.pending.size) {
+      try {
+        const result = await sendBridgeCommand(session, 'close-browser', { onlyLaunchPage: true })
+        if (result['browserClosed'] === true) {
+          if (!await waitForBrowserClosed(profilePath)) throw new Error('Chrome 收到关闭命令后仍保持连接')
+          automationLaunchedProfiles.delete(key)
+          retireSession(profilePath, session)
+        }
+      } catch (error) {
+        console.warn(`[百应素材] 采集浏览器回收失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  }
+}
+
 export async function checkManagedWebLogin(
   platform: 'baiying' | 'qianchuan',
   options: OpenManagedBrowserOptions
@@ -818,8 +851,8 @@ export async function openManagedBrowser(
   try {
     const profilePath = resolveProfilePath(options)
     registerBaiyingAccount(options, profilePath)
-    const { session, result } = await sendManagedCommand(profilePath, 'open', { url })
     userOpenedProfiles.add(canonicalProfilePath(profilePath))
+    const { session, result } = await sendManagedCommand(profilePath, 'open', { url })
     return {
       ok: true,
       external: true,

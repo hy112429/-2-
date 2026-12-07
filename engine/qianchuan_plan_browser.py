@@ -7,17 +7,23 @@ import json
 import re
 import sys
 from pathlib import Path
-from urllib.parse import urlencode, urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import expect, sync_playwright, TimeoutError as PlaywrightTimeoutError
 
 from db import connect
+from qianchuan_plan import (
+    COST_MODE, SCALE_MODE, SMART_SOURCE, UPLOAD_SOURCES, _job_parameters,
+    duplicate_material_ids, plan_materials,
+)
 from qianchuan_browser import (
-    SHARED_PROFILE, UploadStopped, check_qianchuan_task_page, has_active_advertiser,
+    PLAN_CREATE_PATH, PLAN_LIST_PATH, UploadStopped,
+    _claim_task_page, _finish_task_page, _load_task_page, _one_visible, _visible_count,
+    check_qianchuan_task_page, has_active_advertiser,
     is_managed_qianchuan_profile, is_qianchuan_page, read_verified_port, require_confirmed_qianchuan_workbench,
 )
 
-CREATE_PATH = "/uni-creation/product"
+CREATE_PATH = PLAN_CREATE_PATH
 
 
 def plan_id_in_list_text(body: str, plan_name: str, budget: int,
@@ -39,27 +45,22 @@ def plan_id_in_list_text(body: str, plan_name: str, budget: int,
     return found.group(1)
 
 
-def verify_created_plan(context, job: dict, budget: int, workbench=None) -> str:
+def verify_created_plan(context, job: dict, budget: int, workbench=None, *, delivery_mode: str = COST_MODE) -> str:
     """创建回执不带 ID 时，只读回查千川计划列表，不重新提交。"""
-    list_page = next((item for item in reversed(context.pages)
-                      if not item.is_closed() and urlparse(item.url).path == "/uni-prom"), None)
-    created_page = list_page is None
-    if list_page is None:
-        list_page = context.new_page()
+    advertiser = str(job["advertiser_id"])
+    reuse = workbench is not None
+    list_page = _claim_task_page(context, advertiser, PLAN_LIST_PATH, reuse=reuse)
     try:
-        advertiser = str(job["advertiser_id"])
-        list_page.goto("https://qianchuan.jinritemai.com/uni-prom?" +
-                       urlencode({"aavid": advertiser}), wait_until="domcontentloaded", timeout=30_000)
+        _load_task_page(list_page, advertiser, PLAN_LIST_PATH, workbench)
         list_page.get_by_text(str(job["plan_name"]), exact=True).first.wait_for(
             state="visible", timeout=20_000)
         check_qianchuan_task_page(list_page, advertiser, workbench)
-        if urlparse(list_page.url).path != "/uni-prom":
+        if urlparse(list_page.url).path != PLAN_LIST_PATH:
             return ""
         return plan_id_in_list_text(list_page.locator("body").inner_text(),
-                                    str(job["plan_name"]), budget)
+                                    str(job["plan_name"]), budget, delivery_mode)
     finally:
-        if created_page:
-            list_page.close()
+        _finish_task_page(list_page, advertiser, PLAN_LIST_PATH, reuse=reuse, submitted=False)
 
 
 def one(locator, label: str):
@@ -94,12 +95,27 @@ def form_job(db_path: Path, job_id: int):
             FROM qianchuan_upload_jobs WHERE account_id=? AND qianchuan_account_id=?
             AND product_id=? AND status='succeeded' AND remote_material_id<>''""",
             (job["account_id"], job["qianchuan_account_id"], job["product_id"])).fetchall()
-        requested = set(json.loads(job["material_ids_json"]))
-        materials = [(str(row["remote_material_id"]), str(row["material_name"]))
-                     for row in rows if str(row["remote_material_id"]) in requested]
-        settings = dict(settings)
-        # 预算在原子 claim 时写入任务快照，表单与结果回查都使用同一数值。
-        settings["daily_budget_yuan"] = int(job["daily_budget_yuan"])
+        requested = json.loads(job["material_ids_json"])
+        settings = _job_parameters(job, dict(settings))
+        if (settings["daily_budget_yuan"] != int(job["daily_budget_yuan"])
+                or settings["roi_target"] != float(job["roi_target"])):
+            raise UploadStopped("千川计划任务快照与已锁定参数不一致", stage="input")
+        if settings.get("review_before_publish"):
+            account_id, qc_id, product_id = int(job["account_id"]), int(job["qianchuan_account_id"]), str(job["product_id"])
+            if duplicate_material_ids(db, account_id, qc_id, product_id):
+                raise UploadStopped("目标广告主存在重复远端素材 ID，请先核对归属", stage="material_review")
+            approved, reason, _ = plan_materials(
+                db, account_id, qc_id, product_id, settings)
+            if settings["video_source"] != "uploaded" or not requested or not set(requested).issubset(approved):
+                raise UploadStopped(reason or "部分素材的审核或商品归属已变化，请重新核对", stage="material_review")
+            names = {str(row["remote_material_id"]): str(row["material_name"]) for row in rows}
+            if not set(requested).issubset(names):
+                raise UploadStopped("已确认素材在任务锁定后发生变化", stage="material_review")
+            materials = [(material_id, names[material_id]) for material_id in requested]
+        else:
+            requested_ids = set(requested)
+            materials = [(str(row["remote_material_id"]), str(row["material_name"]))
+                         for row in rows if str(row["remote_material_id"]) in requested_ids]
         return dict(job), settings, materials
 
 
@@ -129,14 +145,165 @@ def check_global_delivery(page):
         raise UploadStopped("当前页面不是商品全域投放创建页", stage="navigate")
 
 
-def select_product(page, product_id: str):
+def _skip_product_drawer_guide(page, *, already_skipped: bool = False) -> bool:
+    guide = _one_visible(page.get_by_text(re.compile(r"联盟合作.*商品\s*抽屉.*双佣金", re.DOTALL)))
+    if guide is None:
+        return False
+    if already_skipped:
+        raise UploadStopped("千川联盟合作引导跳过后再次出现，请核查页面", stage="product", manual=True)
+    panel = guide.locator(
+        "xpath=ancestor-or-self::*[not(self::body or self::html)"
+        " and .//*[normalize-space(.)='跳过'] and .//*[normalize-space(.)='下一步']][1]"
+    )
+    one(panel.get_by_text("下一步", exact=True), "联盟合作引导的下一步按钮")
+    skip = one(panel.get_by_text("跳过", exact=True), "联盟合作引导的跳过按钮")
+    try:
+        skip.click(timeout=3_000)
+        guide.wait_for(state="hidden", timeout=4_000)
+    except PlaywrightTimeoutError as error:
+        raise UploadStopped("未能确认千川联盟合作引导已关闭，请核查页面", stage="product", manual=True) from error
+    return True
+
+
+def _clear_undelivered_product_filter(page) -> bool:
+    label_text = "只看未投放商品"
+    checkbox = _one_visible(page.get_by_role("checkbox", name=label_text, exact=True))
+    label = _one_visible(page.get_by_text(label_text, exact=True))
+    if checkbox is None:
+        if label is None:
+            return False
+        container = label.locator(
+            "xpath=ancestor-or-self::*[self::label or "
+            "contains(concat(' ',normalize-space(@class),' '),' ovui-checkbox ')][1]"
+        )
+        checkbox = container.locator('input[type="checkbox"], [role="checkbox"]')
+        if checkbox.count() != 1:
+            return False
+    if not checkbox.is_checked(timeout=3_000):
+        return False
+    try:
+        (label if label is not None else checkbox).click(timeout=4_000)
+        expect(checkbox).not_to_be_checked(timeout=4_000)
+    except (PlaywrightTimeoutError, AssertionError) as error:
+        raise UploadStopped("未能确认「只看未投放商品」已取消", stage="product", manual=True) from error
+    return True
+
+
+def _check_existing_product_plan(item, product_id: str) -> None:
+    message_prefix = "当前商品在该抖音号下已存在"
+    area = item.locator(
+        "xpath=ancestor::*[not(self::body or self::html) and "
+        f".//*[contains(normalize-space(.),'{message_prefix}')]][1]"
+    )
+    product_ids = area.get_by_text(re.compile(r"^ID[:：]\s*\d{8,20}\s*$"))
+    if _visible_count(product_ids) != 1:
+        return
+    notice = area.get_by_text(re.compile(rf"{message_prefix}\s*全域推商品[^。\n]{{0,30}}?计划"))
+    if _visible_count(notice):
+        raise UploadStopped(
+            f"商品 {product_id} 在当前抖音号已有千川全域计划，请核对原计划归属和计划 ID",
+            stage="product_existing_plan", manual=True,
+        )
+
+
+PRODUCT_AUTHORIZATION_CONFLICT = "所选抖音号已授权给其他账户"
+
+
+def _product_authorization_area(item):
+    area = item.locator(
+        "xpath=ancestor::*[not(self::body or self::html) and "
+        f".//*[contains(normalize-space(.),'{PRODUCT_AUTHORIZATION_CONFLICT}')]][1]"
+    )
+    product_ids = area.get_by_text(re.compile(r"^ID[:：]\s*\d{8,20}\s*$"))
+    return area if _visible_count(product_ids) == 1 else None
+
+
+def _release_product_authorization(page, item, product_id: str, advertiser: str) -> bool:
+    area = _product_authorization_area(item)
+    if area is None:
+        return False
+    notice = _one_visible(area.get_by_text(PRODUCT_AUTHORIZATION_CONFLICT, exact=False))
+    if notice is None:
+        return False
+    if not advertiser:
+        raise UploadStopped(f"商品 {product_id} 存在投放授权冲突，无法核对授权调整目标", stage="product_authorization", manual=True)
+
+    title = page.get_by_text(re.compile(r"^确定解除授权吗[？?]?$"), exact=False)
+    if _visible_count(title):
+        raise UploadStopped("已有解除授权弹窗，无法确认对应当前商品", stage="product_authorization", manual=True)
+    reason = notice.inner_text()
+    shop = re.search(r"商品所属店铺\s*[:：]\s*([^）)\n]+)", reason)
+    one(area.get_by_text("点此解除", exact=True), "目标商品的解除授权入口").click(timeout=4_000)
+    title.first.wait_for(state="visible", timeout=5_000)
+    title = one(title, "解除授权弹窗")
+    dialog = title.locator(
+        "xpath=ancestor::*[not(self::body or self::html) and "
+        ".//*[normalize-space(.)='确定解除'] and .//*[normalize-space(.)='取消']][1]"
+    )
+    recipient = one(dialog.get_by_text("授权将回归以下账户", exact=True), "授权接收方栏目")
+    revoked = one(dialog.get_by_text("以下账户权限将被解除", exact=True), "原授权账户栏目")
+    account = one(dialog.get_by_text(re.compile(rf"^ID\s*[:：]\s*{re.escape(advertiser)}\s*$")), "当前广告主 ID")
+    recipient_box, revoked_box, account_box = (element.bounding_box() for element in (recipient, revoked, account))
+    if (not recipient_box or not revoked_box or not account_box
+            or recipient_box["x"] <= revoked_box["x"]
+            or account_box["x"] + account_box["width"] / 2 <= (recipient_box["x"] + revoked_box["x"]) / 2
+            or account_box["y"] <= recipient_box["y"]
+            or (shop and not _visible_count(dialog.get_by_text(shop.group(1).strip(), exact=False)))):
+        raise UploadStopped("解除授权弹窗的接收账户或商品店铺无法核对", stage="product_authorization", manual=True)
+
+    confirm = one(dialog.get_by_text("确定解除", exact=True), "解除授权确认按钮")
+    try:
+        confirm.click(timeout=4_000)
+        title.wait_for(state="hidden", timeout=8_000)
+    except PlaywrightTimeoutError as error:
+        raise UploadStopped(f"商品 {product_id} 的解除授权结果待核查，请在千川确认后重试", stage="product_authorization", manual=True) from error
+    return True
+
+
+def select_product(page, product_id: str, *, advertiser: str = ""):
     exact(page, "添加商品").click(timeout=8_000)
-    search = one(page.locator('input[placeholder*="商品名称/ID"]'), "商品搜索框")
-    search.fill(product_id)
-    search.press("Enter")
+    guide_skipped = _skip_product_drawer_guide(page)
+    filter_cleared = False
+    search_fields = page.locator('input[placeholder*="商品名称/ID"]')
     marker = page.get_by_text(re.compile(rf"ID[:：]\s*{re.escape(product_id)}(?!\d)"))
-    marker.first.wait_for(state="visible", timeout=15_000)
+    for _ in range(3):
+        searched = False
+        try:
+            search_fields.first.wait_for(state="visible", timeout=8_000)
+            search = one(search_fields, "商品搜索框")
+            search.fill(product_id)
+            search.press("Enter")
+            searched = True
+            marker.first.wait_for(state="visible", timeout=15_000)
+        except PlaywrightTimeoutError:
+            if _skip_product_drawer_guide(page, already_skipped=guide_skipped):
+                guide_skipped = True
+                continue
+            if searched and not filter_cleared and _clear_undelivered_product_filter(page):
+                filter_cleared = True
+                continue
+            raise
+        else:
+            if not _skip_product_drawer_guide(page, already_skipped=guide_skipped):
+                break
+            guide_skipped = True
     item = one(marker, "商品 ID")
+    _check_existing_product_plan(item, product_id)
+    if _release_product_authorization(page, item, product_id, advertiser):
+        try:
+            search = one(search_fields, "解除授权后的商品搜索框")
+            search.fill("")
+            search.fill(product_id)
+            search.press("Enter")
+            marker.first.wait_for(state="visible", timeout=15_000)
+            item = one(marker, "解除授权后的商品 ID")
+            _check_existing_product_plan(item, product_id)
+            expect(nearest_checkbox(item, "解除授权后的商品选择框")).to_be_enabled(timeout=8_000)
+            area = _product_authorization_area(item)
+            if area is not None:
+                expect(area.get_by_text(PRODUCT_AUTHORIZATION_CONFLICT, exact=False)).to_be_hidden(timeout=3_000)
+        except (PlaywrightTimeoutError, AssertionError) as error:
+            raise UploadStopped(f"商品 {product_id} 解除授权后仍未回读到可选状态，请在千川核查", stage="product_authorization", manual=True) from error
     checkbox = nearest_checkbox(item, "商品选择框")
     select_checkbox(checkbox, "商品选择框")
     if not page.get_by_text(re.compile(r"已选\s*1/30")).count():
@@ -150,8 +317,9 @@ def fill_budget(page, budget: int):
     label = one(page.get_by_text("投放日预算", exact=True), "日预算标签")
     section = label.locator("xpath=ancestor::*[.//input][1]")
     field = one(section.locator("input"), "日预算输入框")
-    field.fill(str(budget))
-    field.press("Tab")
+    if field.input_value() != str(budget):
+        field.fill(str(budget))
+        field.press("Tab")
     if field.input_value() != str(budget):
         raise UploadStopped("平台日预算回显与账户配置不一致", stage="budget")
 
@@ -171,12 +339,12 @@ def fill_roi_target(page, roi_target: float):
         raise UploadStopped("平台净成交 ROI 目标回显与本机计算值不一致", stage="roi")
 
 
-def select_radio(page, label: str):
+def select_radio(page, label: str | re.Pattern):
     option = one(page.locator(".ovui-radio-item").filter(has_text=label), label)
     if "ovui-radio-item--checked" not in (option.get_attribute("class") or "").split():
         option.click(timeout=8_000)
     if "ovui-radio-item--checked" not in (option.get_attribute("class") or "").split():
-        raise UploadStopped(label + "没有被平台选中", stage="settings")
+        raise UploadStopped(f"{label} 没有被平台选中", stage="settings")
 
 
 def set_switch(page, label: str, desired: bool):
@@ -190,6 +358,46 @@ def set_switch(page, label: str, desired: bool):
         switch.click()
     if ("ovui-switch--checked" in (switch.get_attribute("class") or "").split()) != desired:
         raise UploadStopped(label + "状态无法确认", stage="settings")
+
+
+def set_delivery_dates(page, start_date: str, end_date: str):
+    select_radio(page, "设置开始和结束日期")
+    heading = one(page.get_by_text("投放时间", exact=True), "投放时间")
+    group = heading.locator("xpath=ancestor::*[.//*[normalize-space(text())='设置开始和结束日期']][1]")
+    fields = group.locator("input:not([type=hidden]):visible")
+    try:
+        expect(fields).to_have_count(2, timeout=4_000)
+        for index, day in enumerate((start_date, end_date)):
+            field = fields.nth(index)
+            filled_value = day.replace("-", "/") if "/" in (field.get_attribute("placeholder") or "") else day
+            if field.input_value() != filled_value:
+                field.fill(filled_value, timeout=5_000)
+                field.press("Tab")
+        for index, day in enumerate((start_date, end_date)):
+            year, month, number = day.split("-")
+            value_pattern = re.compile(rf"^{year}[-/]{month}[-/]{number}$")
+            expect(fields.nth(index)).to_have_value(value_pattern, timeout=4_000)
+    except (PlaywrightTimeoutError, AssertionError) as error:
+        raise UploadStopped("未能确认千川投放起止日期，已停在提交前", stage="delivery_dates", manual=True) from error
+
+
+def set_custom_materials(page, enabled: bool):
+    smart_heading = page.get_by_text("智能优选素材", exact=True)
+    smart_heading.first.wait_for(state="visible", timeout=10_000)
+    one(smart_heading, "智能优选素材")
+    custom_heading = page.get_by_text("自选投放素材", exact=True)
+    custom_heading.first.wait_for(state="visible", timeout=10_000)
+    heading = one(custom_heading, "自选投放素材")
+    scope = heading.locator("xpath=ancestor::*[.//input[@type='checkbox'] or .//*[@role='checkbox']][1]")
+    checkbox = scope.locator('input[type="checkbox"], [role="checkbox"]')
+    product_picker = page.get_by_text("选择要添加素材的商品", exact=True)
+    if checkbox.count() == 1:
+        if checkbox.is_checked() != enabled:
+            heading.click(timeout=8_000)
+        expect(checkbox).to_be_checked(checked=enabled, timeout=4_000)
+    elif product_picker.first.is_visible() != enabled:
+        heading.click(timeout=8_000)
+    product_picker.first.wait_for(state="visible" if enabled else "hidden", timeout=6_000)
 
 
 def nearest_checkbox(item, label: str):
@@ -393,7 +601,10 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                        douyin_account_id, principal_id)
     diagnostics_dir.mkdir(parents=True, exist_ok=True)
     screenshot = diagnostics_dir / f"plan-{job_id}.png"
-    stage, submitted, page, created_page = "connect", False, None, False
+    stage = "connect"
+    page = None
+    submitted = confirmed = False
+    reuse = False
     responses: list[str] = []
     submission_errors: list[str] = []
     api_events: list[dict[str, str | int]] = []
@@ -405,14 +616,10 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
             raise UploadStopped("千川浏览器上下文不唯一", stage=stage)
         workbench = (require_confirmed_qianchuan_workbench(browser.contexts[0], advertiser)
                      if is_managed_qianchuan_profile(profile_path) else None)
-        # 在已连接的账号浏览器中使用一个临时标签，执行完立即关闭；不覆盖用户正在看的页面。
-        existing_page = next((item for item in reversed(browser.contexts[0].pages)
-                              if not item.is_closed() and urlparse(item.url).path == CREATE_PATH), None)
-        created_page = existing_page is None
-        page = existing_page or browser.contexts[0].new_page()
+        reuse = workbench is not None
         stage = "navigate"
-        page.goto("https://qianchuan.jinritemai.com" + CREATE_PATH + "?" +
-                  urlencode({"aavid": advertiser}), wait_until="domcontentloaded", timeout=30_000)
+        page = _claim_task_page(browser.contexts[0], advertiser, CREATE_PATH, reuse=reuse)
+        _load_task_page(page, advertiser, CREATE_PATH, workbench)
         if workbench is None:
             page.get_by_text(advertiser, exact=False).first.wait_for(state="visible", timeout=15_000)
         check_qianchuan_task_page(page, advertiser, workbench)
@@ -422,54 +629,69 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         exact(page, "添加商品").wait_for(state="visible", timeout=10_000)
         page.get_by_text("投放日预算", exact=True).first.wait_for(state="visible", timeout=10_000)
         stage = "product"
-        select_product(page, str(job["product_id"]))
+        select_product(page, str(job["product_id"]), advertiser=advertiser)
         stage = "budget"
-        select_radio(page, "控成本投放")
+        delivery_mode = settings["delivery_mode"]
+        if delivery_mode not in {COST_MODE, SCALE_MODE}:
+            raise UploadStopped("千川投放方式无效", stage="settings")
+        select_radio(page, delivery_mode)
+        if delivery_mode == COST_MODE:
+            stage = "roi"
+            fill_roi_target(page, float(settings["roi_target"]))
+        stage = "budget"
         fill_budget(page, int(settings["daily_budget_yuan"]))
-        stage = "roi"
-        fill_roi_target(page, float(job["roi_target"]))
+        stage = "delivery_dates"
         if settings["long_running"]:
             select_radio(page, "从今天起长期投放")
+        else:
+            set_delivery_dates(page, settings["delivery_start_date"], settings["delivery_end_date"])
         stage = "settings"
-        set_switch(page, "智能优惠券", bool(settings["smart_coupon"]))
-        set_switch(page, "AIGC 动态创意", bool(settings["aigc_enabled"]))
+        if delivery_mode == COST_MODE:
+            set_switch(page, "智能优惠券", bool(settings["smart_coupon"]))
+        if settings["aigc_enabled"] or page.get_by_text("AIGC 动态创意", exact=True).first.is_visible():
+            set_switch(page, "AIGC 动态创意", bool(settings["aigc_enabled"]))
         stage = "video"
-        exact(page, "自选投放素材").click(timeout=8_000)
-        select_material_product(page, str(job["product_id"]))
         source = str(settings["video_source"])
+        custom = source != SMART_SOURCE
+        set_custom_materials(page, custom)
         selected_count = 0
         uploaded_count = 0
         selected_material_ids: list[str] = []
         skipped_material_ids: list[str] = []
-        if source in ("my_video", "both"):
-            try:
-                video_drawer(page, "my_video", str(job["published_video_title"]), "", selected_count + 1)
-                selected_count += 1
-            except Exception:
-                if source == "my_video":
-                    raise
-                # “两种来源”允许主页作品尚未进入千川列表；此时仍使用已上传素材。
-                cancel = page.get_by_role("button", name="取消", exact=True)
-                if cancel.count() and cancel.last.is_visible():
-                    cancel.last.click(timeout=8_000)
-        if source in ("uploaded", "both"):
-            if not materials:
-                raise UploadStopped("可用千川上传视频为空", stage=stage)
-            # 千川投放选材可能尚未收录全部上传成功的素材；在一个多选窗口内
-            # 逐条核对同名卡片，减少重复打开窗口、切换来源和等待列表的耗时。
-            remaining = materials[:max(0, 10 - selected_count)]
-            selected, skipped = video_drawer_batch(
-                page, remaining, selected_count, allow_missing=True)
-            selected_count += len(selected)
-            uploaded_count += len(selected)
-            selected_material_ids.extend(selected)
-            skipped_material_ids.extend(skipped)
-        if source in ("uploaded", "both") and uploaded_count == 0:
-            raise UploadStopped("千川计划页尚无可选的已上传视频；已停止发布，稍后重试", stage=stage)
-        if selected_count == 0:
-            raise UploadStopped("千川计划页没有可确认的视频素材", stage=stage)
-        stage = "title"
-        add_title(page, str(job["published_video_title"] or job["product_name"]))
+        if custom:
+            select_material_product(page, str(job["product_id"]))
+            if source in ("my_video", "both"):
+                try:
+                    video_drawer(page, "my_video", str(job["published_video_title"]), "", selected_count + 1)
+                    selected_count += 1
+                except Exception:
+                    if source == "my_video":
+                        raise
+                    # “两种来源”允许主页作品尚未进入千川列表；此时仍使用已上传素材。
+                    cancel = page.get_by_role("button", name="取消", exact=True)
+                    if cancel.count() and cancel.last.is_visible():
+                        cancel.last.click(timeout=8_000)
+            if source in UPLOAD_SOURCES:
+                if not materials:
+                    raise UploadStopped("可用千川上传视频为空", stage=stage)
+                remaining = materials[:max(0, 10 - selected_count)]
+                selected, skipped = video_drawer_batch(
+                    page, remaining, selected_count, allow_missing=True)
+                selected_count += len(selected)
+                uploaded_count += len(selected)
+                selected_material_ids.extend(selected)
+                skipped_material_ids.extend(skipped)
+                if uploaded_count == 0:
+                    raise UploadStopped("千川计划页尚无可选的已上传视频；已停止发布，稍后重试", stage=stage)
+            if selected_count == 0:
+                raise UploadStopped("千川计划页没有可确认的视频素材", stage=stage)
+            stage = "title"
+            add_title(page, str(job["published_video_title"] or job["product_name"]))
+            visibility = settings["home_visibility"]
+            if visibility == "first":
+                select_radio(page, re.compile(r"仅(?:单次|首次)展示可见"))
+            elif visibility == "always":
+                select_radio(page, "主页始终可见")
         stage = "plan_name"
         title = one(page.get_by_text("计划名称", exact=True), "计划名称标签")
         name_input = one(title.locator("xpath=ancestor::*[.//input][1]").locator("input"), "计划名称输入框")
@@ -490,6 +712,8 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
             acknowledgement.first.click(timeout=8_000)
         publish = exact(page, "发布计划")
         check_qianchuan_task_page(page, advertiser, workbench)
+        if settings.get("review_before_publish"):
+            form_job(db_path, job_id)
         if not publish.is_enabled():
             raise UploadStopped("千川发布计划按钮不可用，请检查素材、标题和预算", stage="submit")
         if dry_run:
@@ -553,7 +777,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         if not unique:
             try:
                 verified = verify_created_plan(browser.contexts[0], job,
-                                               int(settings["daily_budget_yuan"]), workbench)
+                                               int(settings["daily_budget_yuan"]), workbench, delivery_mode=delivery_mode)
                 if verified:
                     unique.add(verified)
             except Exception:
@@ -563,7 +787,10 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                          f"{len(skipped_material_ids)} 条平台暂不可选：{','.join(skipped_material_ids)}"
                          if skipped_material_ids else
                          f"；本次选中 {selected_count} 条视频，其中已上传素材 {uploaded_count} 条")
+        if not custom:
+            material_note = "；本次使用仅智能优选素材"
         if len(unique) == 1:
+            confirmed = True
             return {"ok": True, "status": "published", "remotePlanId": unique.pop(),
                     "submitAttempted": True, "screenshotPath": str(screenshot),
                     "selectedMaterialIds": selected_material_ids,
@@ -577,7 +804,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                 "selectedMaterialIds": selected_material_ids,
                 "screenshotPath": str(screenshot), "reason": "已点击发布计划，但未取得唯一计划 ID；请在千川核查，禁止自动重发" + material_note + feedback}
     except Exception as error:
-        if created_page and page is not None:
+        if page is not None:
             try:
                 page.screenshot(path=str(screenshot), full_page=True, timeout=8_000)
             except Exception:
@@ -587,11 +814,8 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                 "screenshotPath": str(screenshot) if screenshot.exists() else "",
                 "reason": f"{stage} 阶段：{error}"}
     finally:
-        if page is not None:
-            try:
-                page.close()
-            except Exception:
-                pass
+        _finish_task_page(page, advertiser, CREATE_PATH, reuse=reuse,
+                          submitted=submitted, confirmed=confirmed)
         if playwright is not None:
             playwright.stop()
 
