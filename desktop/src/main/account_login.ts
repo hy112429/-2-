@@ -1,5 +1,5 @@
 import { BrowserWindow, WebContentsView, ipcMain, safeStorage, session, shell } from 'electron'
-import { checkManagedWebLogin, openManagedBrowser, type ManagedWebLoginResult } from './external_browser'
+import { checkManagedWebLogin, openAccountUrl, openManagedBrowser, type ManagedWebLoginResult } from './external_browser'
 import { runEngineCommand } from './engine'
 import { reserveQianchuanAccount, releaseQianchuanAccount } from './qianchuan_account_lock'
 import {
@@ -550,6 +550,27 @@ export function registerAccountLoginIpc(): void {
     const baiying = LOGIN_TARGETS.find((t) => t.id === 'baiying')
     const url = baiying ? baiying.url : 'https://buyin.jinritemai.com/'
     return openExternalLogin(url, `account-${params.accountId}`, params.profilePath, params.accountId)
+  })
+
+  ipcMain.handle('account:openUrl', async (_e, params: { accountId: number; profilePath?: string; url: string }) => {
+    if (!Number.isSafeInteger(params?.accountId) || params.accountId < 1) {
+      return { ok: false, error: '请选择有效的账号' }
+    }
+    let url: URL
+    try {
+      url = new URL(typeof params.url === 'string' ? params.url.trim() : '')
+    } catch {
+      return { ok: false, error: '请输入以 https:// 或 http:// 开头的完整网址' }
+    }
+    if ((url.protocol !== 'https:' && url.protocol !== 'http:') || url.username || url.password) {
+      return { ok: false, error: '请输入普通的 HTTP 或 HTTPS 网页网址' }
+    }
+    try {
+      await openAccountUrl(url.href, { profileKey: `account-${params.accountId}`, profilePath: params.profilePath })
+      return { ok: true }
+    } catch {
+      return { ok: false, error: '未能在该账号的 Chrome 打开网址，请检查浏览器和网址后重试' }
+    }
   })
 
   ipcMain.handle('qianchuan:openLogin', async (_e, accountId: number, workflow?: { advertiserId: string; principalAccountId: number; tabId?: string }) => {

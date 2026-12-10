@@ -121,6 +121,10 @@ const accountPageSize = ref(10)
 const accountGroupId = ref(0)
 const accountStatsDate = ref('')
 const expandedAccountId = ref<number | null>(null)
+const linkAccount = ref<Pick<AccountRow, 'id' | 'name'> | null>(null)
+const accountUrl = ref('')
+const openingAccountUrl = ref(false)
+const accountUrlError = ref('')
 const compactLayout = ref(window.innerWidth <= 2400)
 function updateCompactLayout(): void { compactLayout.value = window.innerWidth <= 2400 }
 const busy = ref(false)
@@ -958,6 +962,38 @@ async function openJingxuan(row: AccountRow): Promise<void> {
   })
 }
 
+function showAccountUrl(row: AccountRow): void {
+  accountUrl.value = ''
+  accountUrlError.value = ''
+  linkAccount.value = { id: row.id, name: row.name }
+}
+
+function closeAccountUrl(): void {
+  if (!openingAccountUrl.value) linkAccount.value = null
+}
+
+async function submitAccountUrl(): Promise<void> {
+  const account = linkAccount.value
+  if (!account || openingAccountUrl.value) return
+  openingAccountUrl.value = true
+  accountUrlError.value = ''
+  try {
+    const profilePath = await getAccountBrowserProfilePath(account.id)
+    const result = await window.api.account.openUrl(account.id, accountUrl.value, profilePath)
+    if (!result.ok) {
+      accountUrlError.value = result.error ?? '打开网页失败'
+      return
+    }
+    linkAccount.value = null
+    accountUrl.value = ''
+    setNotice(`已在「${account.name}」的专属 Chrome 打开新标签`)
+  } catch (error) {
+    accountUrlError.value = error instanceof Error ? error.message : '打开网页失败'
+  } finally {
+    openingAccountUrl.value = false
+  }
+}
+
 async function openCreatorCenter(row: AccountRow): Promise<void> {
   await withBusy(async () => {
     const profilePath = await getAccountBrowserProfilePath(row.id)
@@ -1275,6 +1311,9 @@ function toggleSelectBind(id: number): void {
                   <td>
                     <div class="account-row-actions">
                       <button type="button" class="btn mini" :disabled="busy" @click="openJingxuan(row)">百应</button>
+                      <button type="button" class="btn mini" :disabled="busy"
+                        aria-label="打开链接" title="在该账号的专属 Chrome 打开自填网址"
+                        @click="showAccountUrl(row)">链接</button>
                       <button type="button" class="btn mini" :disabled="busy" title="打开创作者中心" @click="openCreatorCenter(row)">创作</button>
                       <button type="button" class="btn mini" :class="{ primary: row.qianchuan_binding_state !== 'ready' }" :disabled="busy" title="为该百应账号选择千川广告主 ID 和主体登录账号" @click="openQianchuanBinding(row)">{{ row.qianchuan_binding_state === 'ready' ? '改绑定' : '绑定千川' }}</button>
                       <button type="button" class="btn mini" :aria-expanded="expandedAccountId === row.id" :aria-controls="'account-details-' + row.id" @click="expandedAccountId = expandedAccountId === row.id ? null : row.id">{{ expandedAccountId === row.id ? '收起' : '详情' }}</button>
@@ -1498,6 +1537,26 @@ function toggleSelectBind(id: number): void {
         <p v-if="qcs.length === 0" class="empty">暂无千川账户，点「新增千川账户」开始</p>
       </div>
     </template>
+
+    <div v-if="linkAccount" class="modal-mask" @click.self="closeAccountUrl" @keydown.esc.stop="closeAccountUrl">
+      <form class="modal" role="dialog" aria-modal="true" aria-labelledby="account-url-title" @submit.prevent="submitAccountUrl">
+        <h3 id="account-url-title">打开链接 · {{ linkAccount.name }}</h3>
+        <div class="form-grid">
+          <label class="full" for="account-url">
+            网页网址
+            <input id="account-url" v-model.trim="accountUrl" type="url" required autofocus
+              :disabled="openingAccountUrl" placeholder="https://..." autocomplete="off" spellcheck="false" />
+          </label>
+        </div>
+        <p v-if="accountUrlError" role="alert">{{ accountUrlError }}</p>
+        <div class="modal-ops">
+          <button type="button" class="btn" :disabled="openingAccountUrl" @click="closeAccountUrl">取消</button>
+          <button type="submit" class="btn primary" :disabled="openingAccountUrl || !accountUrl">
+            {{ openingAccountUrl ? '正在打开…' : '打开' }}
+          </button>
+        </div>
+      </form>
+    </div>
 
     <div v-if="webLoginDetails" class="modal-mask" @click.self="webLoginDetails = null" @keydown.esc.window.stop="webLoginDetails = null">
       <section class="modal web-login-dialog" role="dialog" aria-modal="true" aria-labelledby="web-login-dialog-title">

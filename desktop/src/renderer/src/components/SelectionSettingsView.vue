@@ -246,6 +246,8 @@ interface PrioritySourceReadResult {
   detail?: string
   readError?: string
   failedCategoryPath?: string[]
+  deferredCategories?: Array<{ categoryIds: string[]; reason: string }>
+  categoryTabReads?: Array<{ categoryIds: string[]; refreshedAfterTimeout?: boolean }>
   dataCapturedAt?: string
   visibilityFingerprint?: string
   productIdFingerprint?: string
@@ -1891,11 +1893,14 @@ async function useSavedLocalPool(pool: SavedLocalCandidatePool): Promise<void> {
     for (const key of poolSettingKeys) {
       if (key in savedSettings) editable[key] = JSON.parse(JSON.stringify(savedSettings[key]))
     }
-    global.candidateCollectorAccountIds = [enabled[0].id]
+    const enabledIds = new Set(enabled.map((account) => account.id))
+    const selectedCollectors = global.candidateCollectorAccountIds.filter((id) => enabledIds.has(id))
+    global.candidateCollectorAccountIds = selectedCollectors.length ? selectedCollectors : [enabled[0].id]
     bannedWordsText.value = global.bannedWords.join('\n')
     commissionRuleMigrationRequired.value = false
     if (!(await saveGlobal())) return
-    if (batchCandidatePoolFingerprint(global as unknown as Record<string, unknown>) !== result.filterFingerprint) {
+    const fingerprint = batchCandidatePoolFingerprint(global as unknown as Record<string, unknown>)
+    if (result.filterFingerprint !== fingerprint && result.filterFingerprint !== fingerprint.slice(POOL_FILTER_VERSION.length)) {
       throw new Error('保存后的筛选条件与历史候选池不一致，已停止启动；请检查设置后重新选择候选池。')
     }
     selectedLocalPoolBatchId.value = pool.batchId
@@ -2657,6 +2662,8 @@ interface ProductPublishLock {
   legacyPlatformQuota: boolean[]
   autoPublish: boolean[]
   deferredSubmissions: boolean[]
+  cartRowRetryPending: boolean[]
+  cartRowRetryFailed: boolean[]
 }
 
 async function loadProductPublishLocks(accountId: number, productIds: readonly string[]): Promise<Map<string, ProductPublishLock>> {
@@ -2705,9 +2712,15 @@ async function refreshBatchPublishCheckpoints(account: SelectionRecoveryAccount)
       Number.isFinite(Date.parse(scheduleAt)) && Date.parse(scheduleAt) <= Date.now() &&
       typeof item.video9x16 === 'string' && Boolean(item.video9x16.trim())
     const status = platformStatus === 'not_uploaded' ? queueStatus : platformStatus
+    const cartRowRetryPending = lock.cartRowRetryPending?.[index] === true
+    const cartRowRetryFailed = lock.cartRowRetryFailed?.[index] === true
     if (item.publishQueueStatus !== status || item.publishScheduleAt !== scheduleAt ||
-        item.publishPermanentFailure !== permanentFailure || item.batchVideoReady !== ready) {
-      Object.assign(item, { publishQueueStatus: status, publishScheduleAt: scheduleAt, publishPermanentFailure: permanentFailure, batchVideoReady: ready })
+        item.publishPermanentFailure !== permanentFailure || item.batchVideoReady !== ready ||
+        (item.publishCartRowRetryPending === true) !== cartRowRetryPending ||
+        (item.publishCartRowRetryFailed === true) !== cartRowRetryFailed) {
+      Object.assign(item, { publishQueueStatus: status, publishScheduleAt: scheduleAt,
+        publishPermanentFailure: permanentFailure, batchVideoReady: ready,
+        publishCartRowRetryPending: cartRowRetryPending, publishCartRowRetryFailed: cartRowRetryFailed })
       changed = true
     }
     if ((platformStatus === 'published' || platformStatus === 'not_uploaded') && (item.publishQueueError || item.publishQueueUnknown)) {
@@ -4100,40 +4113,45 @@ function savedCategoryStartIndex(batch: SelectionRecoveryBatch): number | undefi
   return typeof index === 'number' && Number.isSafeInteger(index) && index >= 0 ? index : undefined
 }
 
+const POOL_FILTER_VERSION = 'v2:'
+
 function batchCandidatePoolFingerprint(snapshot: Record<string, unknown>): string {
+  const keyword = typeof snapshot.searchKeyword === 'string' && snapshot.searchKeyword.trim()
+    ? { searchKeyword: snapshot.searchKeyword.trim() } : {}
   if (snapshot.candidatePoolMode === 'quota') {
-    return stableJson({
+    return POOL_FILTER_VERSION + stableJson({
       mode: 'quota', rules: snapshot.candidatePoolQuotas, sources: snapshot.sources,
       thresholds: snapshot.thresholds, filters: snapshot.filters, bannedWords: snapshot.bannedWords,
+      ...keyword,
       excludedCategorySelection: snapshot.excludedCategorySelection
     })
   }
-  return stableJson({
+  return POOL_FILTER_VERSION + stableJson({
     sources: snapshot.sources, thresholds: snapshot.thresholds, filters: snapshot.filters,
-    bannedWords: snapshot.bannedWords, selectionMode: snapshot.selectionMode,
+    bannedWords: snapshot.bannedWords, ...keyword, selectionMode: snapshot.selectionMode,
     categoryMode: snapshot.categoryMode, categorySelection: snapshot.categorySelection,
     excludedCategorySelection: snapshot.excludedCategorySelection,
     candidatePoolMode: snapshot.candidatePoolMode, candidatePoolQuotas: snapshot.candidatePoolQuotas
   })
 }
 
-function staleSavedPoolIds(batch: SelectionRecoveryBatch, pool?: BatchCandidatePool): string[] {
+function staleSavedPoolIds(pool?: BatchCandidatePool): string[] {
   if (!pool) return []
-  const manualSourceId = String(batch.payload.candidatePoolReuseBatchId ?? '')
   const now = Date.now()
   return pool.rows.filter((row) => {
-    if (manualSourceId && row.reusedFromBatchId === manualSourceId) return false
     const captured = Date.parse(row.capturedAt ?? '')
     return !Number.isFinite(captured) || captured > now || now - captured > 24 * 60 * 60 * 1000
   }).map((row) => row.productId)
 }
 
-function preferredSavedPoolIds(batch: SelectionRecoveryBatch, pool?: BatchCandidatePool): string[] {
-  const hints = !batch.payload.candidatePoolReuseBatchId && Array.isArray(batch.payload.candidatePoolReuseHints)
+function preferredSavedPoolIds(batch: SelectionRecoveryBatch, pool?: BatchCandidatePool, legacyPool?: BatchCandidatePool): string[] {
+  const hints = Array.isArray(batch.payload.candidatePoolReuseHints)
     ? batch.payload.candidatePoolReuseHints : []
   return [...new Set([
-    ...hints.map(String), ...(pool?.revalidationRows ?? []).map((row) => row.productId),
-    ...staleSavedPoolIds(batch, pool)
+    ...hints.map(String), ...(legacyPool?.rows ?? []).map((row) => row.productId),
+    ...(legacyPool?.revalidationRows ?? []).map((row) => row.productId),
+    ...(pool?.revalidationRows ?? []).map((row) => row.productId),
+    ...staleSavedPoolIds(pool)
   ].filter((id) => /^\d+$/.test(id)))].slice(0, 2000)
 }
 
@@ -4146,10 +4164,20 @@ function restorePoolCollectorCheckpoint(target: object, checkpoint: object): voi
 const COLLECTOR_PAGE_BLOCKED_LOG = 'WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED'
 const COLLECTOR_PAGE_RECOVERED_LOG = 'INFO_CANDIDATE_COLLECTOR_PAGE_RECOVERED'
 const COLLECTOR_WAIT_NOTICE = '等待采集账号恢复'
+const COLLECTOR_MANUAL_REVIEW_PATTERN =
+  /验证码|安全验证|环境危险|环境异常|环境存在风险|风控|DETAIL_ENVIRONMENT_RISK_REQUIRED/i
 
 function collectorPageBlockReason(rawError: string): string {
   const reason = rawError.match(/\bBAIYING_COLLECTOR_PAGE_BLOCKED[：:]\s*([^\r\n]+)/)?.[1]
-  return reason ? safeCandidateCollectorErrorDetail(reason) : ''
+  if (reason) return safeCandidateCollectorErrorDetail(reason)
+  if (COLLECTOR_MANUAL_REVIEW_PATTERN.test(rawError)) return ''
+  const { classification } = toUserSelectionError(rawError)
+  if (classification === 'ACCOUNT_SWITCH_LOGIN' || classification === 'ACCOUNT_PERMISSION' ||
+      classification === 'BAIYING_NAVIGATION_BLOCKED' || classification === 'ACCOUNT_SWITCH_DISCONNECT' ||
+      (!classification && /热点类目.*页面关闭/i.test(rawError))) {
+    return safeCandidateCollectorErrorDetail(rawError)
+  }
+  return ''
 }
 
 async function loadCandidatePoolCollectorAccess(
@@ -4216,9 +4244,10 @@ async function collectBatchCandidatePoolByQuota(
   const matches = oldPool?.mode === 'quota' && oldPool.target === target &&
     oldPool.collectorAccountIds?.join(',') === collectorIds.join(',') &&
     oldPool.filterFingerprint === filterFingerprint
-  const staleIds = matches ? staleSavedPoolIds(batch, oldPool) : []
+  const staleIds = matches ? staleSavedPoolIds(oldPool) : []
   const staleIdSet = new Set(staleIds)
-  const preferredIds = preferredSavedPoolIds(batch, matches ? oldPool : undefined)
+  const preferredIds = preferredSavedPoolIds(batch, matches ? oldPool : undefined,
+    oldPool?.filterFingerprint === filterFingerprint.slice(POOL_FILTER_VERSION.length) ? oldPool : undefined)
   const quotaTransfers = matches && Array.isArray(oldPool?.quotaTransfers) ? toPlainSelectionPayload(oldPool.quotaTransfers) : []
   const effectiveTargets = new Map(rules.map((rule) => [rule.id, rule.target]))
   for (const transfer of quotaTransfers) {
@@ -4352,6 +4381,7 @@ async function collectBatchCandidatePoolByQuota(
                   selectionSquareEnabled: rule.sourceKey === 'selectionSquare', rankBoard: rule.rankBoard
                 },
                 thresholds: snapshot.thresholds, filters: snapshot.filters, bannedWords: snapshot.bannedWords,
+                searchKeyword: snapshot.searchKeyword,
                 excludedCategorySelection: snapshot.excludedCategorySelection,
                 selectionMode: rule.sourceKey === 'selectionSquare' && rule.categoryPath.length ? 'category' : 'general',
                 categoryMode: rule.sourceKey === 'selectionSquare' && rule.categoryPath.length ? 'manual' : 'auto',
@@ -4449,6 +4479,8 @@ async function collectBatchCandidatePoolByQuota(
             }
             const sourceReadLimitReached = sourceResult?.sourceReadLimitReached === true ||
               sourceResult?.categoryTabReadLimitReached === true
+            const deferredCategories = sourceResult?.deferredCategories ?? []
+            const deferredAtEnd = deferredCategories.length > 0 && !sourceReadLimitReached
             if (Number.isInteger(sourceResult?.categoryTabNextOffset)) {
               state.categoryTabOffset = Number(sourceResult?.categoryTabNextOffset)
               collectorState.tabOffsets[rule.sourceKey] = state.categoryTabOffset
@@ -4462,18 +4494,19 @@ async function collectBatchCandidatePoolByQuota(
               ))
             }
             state.samePoolCount = newlyAssignedCount || reassignedCount ? 0 : state.samePoolCount + 1
-            if (newlyAssignedCount || reassignedCount || offsetAdvanced) {
+            if (!deferredAtEnd && (newlyAssignedCount || reassignedCount || offsetAdvanced)) {
               state.exhausted = false
               state.nextRetryAt = undefined
             } else {
               const backoffWasElapsed = Boolean(state.nextRetryAt && Date.parse(state.nextRetryAt) <= Date.now())
               const readComplete = sourceResult !== undefined &&
                 (sourceResult.status === 'read' || sourceResult.status === 'empty') &&
+                deferredCategories.length === 0 &&
                 !sourceReadLimitReached &&
                 Number(sourceResult.categoryTabNextOffset ?? 0) >= Number(sourceResult.categoryTabTotal ?? 0)
               state.exhausted = backoffWasElapsed && readComplete
               state.nextRetryAt = state.exhausted ? undefined :
-                new Date(Date.now() + Math.min(30, 5 * 2 ** (state.samePoolCount - 1)) * 60_000).toISOString()
+                new Date(Date.now() + Math.min(30, 5 * 2 ** Math.max(0, state.samePoolCount - 1)) * 60_000).toISOString()
             }
             collectorState.nextRetryAt = undefined
             if (categoryStartIndex !== undefined) {
@@ -4482,6 +4515,19 @@ async function collectBatchCandidatePoolByQuota(
             await savePool(newRows, collectorId)
             persisted = true
             if (newRows.length) currentAccountReady = await canUseSavedPool()
+            if (deferredCategories.length) {
+              const deferred = deferredCategories.map(({ categoryIds, reason }) => `${categoryIds.join(' / ')}：${reason}`)
+              const refreshedCategories = (sourceResult?.categoryTabReads ?? [])
+                .filter((item) => item.refreshedAfterTimeout)
+                .map((item) => item.categoryIds.join(' / '))
+              await runRecovery(['log', 'append', '--batch-id', batch.batchId, '--account-id', '0'], {
+                stage: '候选池采集', code: 'WARNING_HOTSPOT_CATEGORY_DEFERRED',
+                message: `${formatQuotaRule(rule)} 暂缓读取 ${deferredCategories.length} 个列表超时类目。`,
+                detail: [...deferred, ...(refreshedCategories.length ? [`刷新后已读取 ${refreshedCategories.join('、')}`] : []),
+                  `类目游标 ${priorTabOffset}→${state.categoryTabOffset ?? priorTabOffset}`,
+                  `本轮已确认入池 ${newlyAssignedCount} 件`].join('；')
+              })
+            }
             if (sourceResult?.status === 'skipped' || sourceResult?.readError) {
               const failedPath = sourceResult.failedCategoryPath?.join(' / ')
               await runRecovery(['log', 'append', '--batch-id', batch.batchId, '--account-id', '0'], {
@@ -4518,7 +4564,8 @@ async function collectBatchCandidatePoolByQuota(
             const classification = hotSpotPageClosed
               ? 'HOTSPOT_SOURCE_PAGE_CLOSED' : toUserSelectionError(cause).classification
             const shouldBackoff = isBaiyingCooldownClassification(classification)
-            const requiresAttention = /验证码|安全验证|需要登录|未登录|环境危险|环境异常|DETAIL_ENVIRONMENT_RISK_REQUIRED/i.test(rawError)
+            const requiresAttention = classification === 'ACCOUNT_SWITCH_CAPTCHA' ||
+              COLLECTOR_MANUAL_REVIEW_PATTERN.test(rawError)
             collectorState.ruleStates ??= {}
             const retryState: NonNullable<BatchCandidatePool['sourceState']['collectors'][string]['ruleStates']>[string] =
               collectorState.ruleStates[rule.id] ?? { samePoolCount: 0 }
@@ -4633,7 +4680,7 @@ async function collectBatchCandidatePool(
     const directCount = Number(summary?.count) || 0
     const recheckCount = Number(summary?.recheckCount) || 0
     const sourceIds = summary?.sourceBatchIds ?? []
-    if (selectedSourceBatchId && directCount < 1) {
+    if (selectedSourceBatchId && directCount < 1 && recheckCount < 1) {
       throw new Error('所选历史池没有符合当前批次设置、来源及商品 ID 要求的候选，已保留批次检查点。')
     }
     if (directCount > 0 || recheckCount > 0) {
@@ -4647,7 +4694,7 @@ async function collectBatchCandidatePool(
       await runRecovery(['log', 'append', '--batch-id', batch.batchId, '--account-id', '0'], {
         stage: '候选池采集', code: directCount ? 'INFO_LOCAL_CANDIDATE_POOL_REUSED' : 'INFO_LOCAL_CANDIDATE_POOL_RECHECK_QUEUED',
         message: selectedSourceBatchId
-          ? `从所选历史池直接导入 ${directCount} 件。消费账号逐件核对当前商品详情。`
+          ? `从所选历史池复用 ${directCount} 件，另有 ${recheckCount} 个商品 ID 等待重新核验。`
           : `本机历史池直接复用 ${directCount} 件，另有 ${recheckCount} 个旧商品 ID 等待当前来源重新核验；消费账号仍须按 ID 核验。`,
         detail: `来源批次 ${sourceIds.slice(0, 5).join('、') || selectedSourceBatchId || '未知'}${sourceIds.length > 5 ? ` 等共 ${sourceIds.length} 批` : ''}；历史采集游标及账号加车结果未复用。`
       })
@@ -4666,9 +4713,10 @@ async function collectBatchCandidatePool(
   const oldPool = batch.payload.candidatePool as BatchCandidatePool | undefined
   const poolConfigMatches = oldPool?.target === target && oldPool.collectorAccountIds?.join(',') === collectorIds.join(',') &&
     oldPool.filterFingerprint === filterFingerprint
-  const staleIds = poolConfigMatches ? staleSavedPoolIds(batch, oldPool) : []
+  const staleIds = poolConfigMatches ? staleSavedPoolIds(oldPool) : []
   const staleIdSet = new Set(staleIds)
-  const preferredIds = preferredSavedPoolIds(batch, poolConfigMatches ? oldPool : undefined)
+  const preferredIds = preferredSavedPoolIds(batch, poolConfigMatches ? oldPool : undefined,
+    oldPool?.filterFingerprint === filterFingerprint.slice(POOL_FILTER_VERSION.length) ? oldPool : undefined)
   if (!Number.isInteger(target) || target < 1 || target > 2000 || !collectorIds.length ||
       new Set(collectorIds).size !== collectorIds.length) {
     throw new Error('批次候选池缺少有效的目标数量或至少一个已启用采集账号；未开始消费账号选品。')
@@ -4774,6 +4822,7 @@ async function collectBatchCandidatePool(
               ...context.settings,
               sources: snapshot?.sources, thresholds: snapshot?.thresholds,
               filters: snapshot?.filters, bannedWords: snapshot?.bannedWords,
+              searchKeyword: snapshot?.searchKeyword,
               selectionMode: snapshot?.selectionMode, categoryMode: snapshot?.categoryMode,
               categorySelection: snapshot?.categorySelection,
               excludedCategorySelection: snapshot?.excludedCategorySelection,
@@ -4907,15 +4956,14 @@ async function collectBatchCandidatePool(
           }
           const hotSpotPageClosed = sourceKey === 'hotSpot' &&
             /热点类目.*页面关闭|target page.*closed|page has been closed|context has been closed|browser has been closed/i.test(rawError)
-          lastError = hotSpotPageClosed
-            ? 'HOTSPOT_SOURCE_PAGE_CLOSED'
-            : String(toUserSelectionError(cause).classification || 'COLLECTOR_READ_FAILED')
+          const classification = toUserSelectionError(cause).classification
+          lastError = hotSpotPageClosed ? 'HOTSPOT_SOURCE_PAGE_CLOSED' : classification || 'COLLECTOR_READ_FAILED'
           await runRecovery(['log', 'append', '--batch-id', batch.batchId, '--account-id', '0'], {
             stage: '候选池采集', code: 'WARNING_CANDIDATE_COLLECTOR_SKIPPED',
             message: `采集账号 ${collectorId} 本轮未完成读取。`,
             detail: `${lastError}；${safeCandidateCollectorErrorDetail(rawError)}`
           })
-          if (/验证码|安全验证|需要登录|未登录|环境危险|环境异常|DETAIL_ENVIRONMENT_RISK_REQUIRED/i.test(rawError)) {
+          if (classification === 'ACCOUNT_SWITCH_CAPTCHA' || COLLECTOR_MANUAL_REVIEW_PATTERN.test(rawError)) {
             autoResumeAllowed = false
             sourceState.autoResumeAllowed = false
             await savePool([], collectorId)
@@ -4927,7 +4975,7 @@ async function collectBatchCandidatePool(
             await savePool([], collectorId)
             break
           }
-          if (isBaiyingCooldownClassification(toUserSelectionError(cause).classification)) {
+          if (isBaiyingCooldownClassification(classification)) {
             scheduleCandidatePoolBackoff(sourceState, collectorIds)
             backoffScheduled = true
             await savePool([], collectorId)
@@ -5241,6 +5289,26 @@ async function prepareBatchCandidatePlans(
       rows = rows.filter((candidate) => reviewedProducts.has(candidate.productId))
     }
     const excluded = [...registry.excluded]
+    if (collectorPool && rows.length) {
+      const result = await runRecovery(['batch', 'pool-match'], { settings, rows })
+      if (!result.rejected || typeof result.rejected !== 'object' || Array.isArray(result.rejected)) {
+        throw new Error(String(result.error || '未能核对当前账号的候选筛选条件。'))
+      }
+      const rejected = result.rejected as Record<string, string[]>
+      rows = rows.filter((candidate) => {
+        const reasons = rejected[candidate.productId]
+        if (!reasons?.length) return true
+        excluded.push({ candidate, reason: reasons.join('；') })
+        return false
+      })
+      if (Object.keys(rejected).length && batchSeed) {
+        await runRecovery(['log', 'append', '--batch-id', batchSeed, '--account-id', String(account.id)], {
+          stage: '候选筛选', code: 'INFO_ACCOUNT_POOL_FILTERED',
+          message: `分配前已排除 ${Object.keys(rejected).length} 件不符合账号设置的商品。`,
+          detail: Object.entries(rejected).slice(0, 12).map(([id, reasons]) => `${id} ${reasons.join('；')}`).join('；')
+        })
+      }
+    }
     const savedTask = recoveryBatch.value?.batchId === batchSeed
       ? recoveryBatch.value.accounts.find((item) => item.accountId === account.id) : undefined
     const remainingCapacity = remainingBatchPublishSlots(savedTask?.completed ?? [], targetCount)
@@ -5600,7 +5668,7 @@ async function prepareAccountRunContexts(
   return { contexts, errors }
 }
 
-type SelectionExecutionPhase = 'select' | 'publish' | 'resume_publication'
+type SelectionExecutionPhase = 'select' | 'publish' | 'resume_publication' | 'retry_cart_rows'
 
 async function executeAccountSelection(
   targetAccountId: number,
@@ -5613,7 +5681,6 @@ async function executeAccountSelection(
   candidatePlan?: AccountCandidatePlan,
   poolConsumerOnly = false,
   blockedOtherProductIds: ReadonlySet<string> = new Set(),
-  manualSourceBatchId = '',
   batchPhase: SelectionExecutionPhase = 'select'
 ): Promise<SelectionAccountResult> {
   const publishPreparedOnly = batchPhase === 'publish'
@@ -5744,7 +5811,7 @@ async function executeAccountSelection(
       : context.settings
     settings = {
       ...settings, _visibleSourcesOnly: true, _poolConsumerOnly: poolConsumerOnly,
-      _manualSavedPoolBatchId: manualSourceBatchId
+      _poolSharedSettings: poolConsumerOnly ? globalSnapshot : undefined
     }
     if (!previewOnly) {
       const blockedCardIndexes = new Set<number>()
@@ -6939,6 +7006,14 @@ async function executeAccountSelection(
                   if (platformStatus && platformStatus !== 'not_uploaded') publishQueueStatus = platformStatus
                   item.publishScheduleAt = lock?.scheduleTimes?.[index] ?? ''
                 }
+              } else if (sameTask && code === 'BAIYING_PUBLISH_ROW_RETRY_PENDING') {
+                publishQueueStatus = 'needs_review'
+                item.publishCartRowRetryPending = true
+                queueMessage = '商品行变化，保留原任务，等待本批其他发布任务处理完后重试一次。'
+                queueError = ''
+                await recovery?.logEvent?.({
+                  stage: '自动发布', code, message: queueMessage, productId, productTitle: String(item.title ?? '')
+                })
               } else if (publishProgress.state === 'failed' && sameTask && code === 'CREATOR_PRODUCT_UNAVAILABLE') {
                 publishQueueStatus = 'isolated'
                 item.publishPermanentFailure = true
@@ -8761,7 +8836,7 @@ async function runSelectionBatch(): Promise<void> {
           pool.target !== Number(settings.candidatePoolTarget) ||
           !Array.isArray(collectors) || pool.collectorAccountIds.join(',') !== collectors.map(Number).join(',') ||
           pool.filterFingerprint !== batchCandidatePoolFingerprint(settings)) return undefined
-      const excluded = new Set([...(pool.excludedProductIds ?? []), ...staleSavedPoolIds(checkpoint, pool)])
+      const excluded = new Set([...(pool.excludedProductIds ?? []), ...staleSavedPoolIds(pool)])
       const rows = pool.rows.filter((row) => /^\d+$/.test(row.productId) && !excluded.has(row.productId) &&
         row.analysisRejected !== true && row.titleFilterExcluded !== true)
       return { pool, rows }
@@ -9045,7 +9120,7 @@ async function runSelectionBatch(): Promise<void> {
             accountName: account.name,
             profilePath: context.profilePath,
             resolvedProfilePath: context.resolvedProfilePath,
-            publishOnly: batchPhase === 'publish'
+            publishOnly: batchPhase === 'publish' || batchPhase === 'retry_cart_rows'
           }
           const recordLoginAttempt = (phase: string): NonNullable<Parameters<typeof checkLoginTargets>[2]> =>
             async (result, attempt, elapsedMs) => {
@@ -9139,6 +9214,46 @@ async function runSelectionBatch(): Promise<void> {
                 : `开始处理账号「${account.name}」；此前未启动其他账号浏览器。`
             })
             await persist({ state: 'in_progress', error: '' })
+            if (batchPhase === 'retry_cart_rows') {
+              const pendingIds = (task.completed ?? []).filter((item) => item.publishCartRowRetryPending === true)
+                .map((item) => Number(item.publishQueueTaskId))
+              for (const queueId of new Set(pendingIds)) {
+                if (manualPausePending()) break
+                if (!Number.isSafeInteger(queueId) || queueId < 1 || [38, 39, 42].includes(queueId)) continue
+                const item = task.completed?.find((row) => row.publishQueueTaskId === queueId)
+                if (item?.publishCartRowRetryPending !== true ||
+                    !(Date.parse(String(item.publishScheduleAt)) <= Date.now())) continue
+                const productId = String(item.productId ?? '')
+                const productTitle = String(item.title ?? '')
+                await appendAccountLog({ stage: '批次末尾发布重试', code: 'INFO_CART_ROW_RETRY_STARTED',
+                  message: `其他发布任务本轮已处理，重试原队列 #${queueId}。`, productId, productTitle })
+                activeAutoPublishQueueId = queueId
+                try {
+                  const result = await window.api.publish.runNow(queueId)
+                  const published = result.state === 'succeeded' && result.stage === '发布成功' &&
+                    result.queueId === queueId && result.accountId === account.id
+                  const message = String(result.error || result.message || result.stage || '重试结果待核查')
+                  if (result.state === 'failed') item.publishQueueError = message
+                  item.status = String(item.status ?? '已加车').replace(/；发布队列(?:失败)?[:：].*$/, '') + '；发布队列：' + message
+                  await appendAccountLog({ stage: '批次末尾发布重试',
+                    code: published ? 'SUCCESS_CART_ROW_RETRY_PUBLISHED'
+                      : result.state === 'failed' ? 'WARNING_CART_ROW_RETRY_FAILED' : 'INFO_CART_ROW_RETRY_RESULT',
+                    message, productId, productTitle })
+                } finally {
+                  if (activeAutoPublishQueueId === queueId) activeAutoPublishQueueId = null
+                  await refreshBatchPublishCheckpoints(task)
+                  await persist({ completed: task.completed })
+                }
+              }
+              const progress = batchPublicationProgress(task.completed ?? [])
+              const done = progress.published >= publishTarget && progress.pending === 0
+              const held = (task.completed ?? []).find((item) => item.publishCartRowRetryFailed === true)
+              const reason = `本批确认发布 ${progress.published}/${publishTarget}。` +
+                (held ? `队列 #${String(held.publishQueueTaskId)} 重试后待核查。` : '')
+              await persist({ state: done ? 'completed' : 'needs_retry', stage: done ? 'completed' : 'video_pending',
+                error: done ? '' : reason })
+              accountOutcome = { status: done ? '完成' : '部分完成', message: reason, continueBatch: !manualPausePending() }
+            }
             const refillRound = Number(task.sourcePoolState?.refillRound ?? 0)
             const automaticRefill = requestedRefillBatchId === batchId && requestedRefillAccountId === account.id
             const exhaustedManualRefill = userInitiated && resumingPartialAccount &&
@@ -9224,7 +9339,6 @@ async function runSelectionBatch(): Promise<void> {
                 candidatePlan,
                 poolMode,
                 blockedOtherProductIds,
-                selectedSourceBatchId,
                 batchPhase
               )
               if (batchPhase === 'select' && poolMode && !manualPausePending() && executed.continueBatch &&
@@ -9381,7 +9495,7 @@ async function runSelectionBatch(): Promise<void> {
         })
         if (typeof checked.error === 'string' && checked.error) throw new Error(checked.error)
         const summary = checked.pool as {
-          sourceBatchIds?: string[]; importedCount?: number
+          sourceBatchIds?: string[]; importedCount?: number; recheckCount?: number
           discardedHistoryHints?: number; discardedHistoryRows?: number
         } | undefined
         if (summary?.sourceBatchIds?.length !== 1 || summary.sourceBatchIds[0] !== selectedSourceBatchId) {
@@ -9390,7 +9504,7 @@ async function runSelectionBatch(): Promise<void> {
         const imported = summary.importedCount ?? 0
         const discardedHints = summary.discardedHistoryHints ?? 0
         const discardedRows = summary.discardedHistoryRows ?? 0
-        if (imported || discardedHints || discardedRows) {
+        if (imported || discardedHints || discardedRows || summary.recheckCount) {
           const updated = requireRecoveryBatchResult(await runRecovery(['batch', 'latest']), batchId)
           recoveryBatch.value = updated
           showSavedPoolCheckpoint(updated)
@@ -9462,7 +9576,34 @@ async function runSelectionBatch(): Promise<void> {
           message: '本批全部启用账号已完成首轮选品或保存缺额，正在发布已准备的视频。'
         })
         const publication = await runSequentialSelectionBatch(publishingAccounts, runAccount, onBatchAccountStatus, null, true)
+        selectionRoundInterrupted = publication.some((item) => item.status === '失败' || item.status === '未执行' ||
+          String(item.message ?? '').includes('账号浏览器关闭失败')) || manualPausePending()
         for (const result of publication) {
+          const index = outcomes.findIndex((item) => item.accountId === result.accountId)
+          if (index < 0) outcomes.push(result)
+          else outcomes[index] = result
+        }
+      }
+    }
+    if (!selectionRoundInterrupted && allFirstSelectionPassesFinished() && !manualPausePending() &&
+        !activeBatchAccounts.some(hasPendingPreparedVideo) &&
+        !outcomes.some((item) => item.status === '失败' || item.status === '未执行' ||
+          String(item.message ?? '').includes('账号浏览器关闭失败'))) {
+      const retryAccounts = activeTaskAccounts.filter((account) => !navigationDeferredAccounts.has(account.id) &&
+        persistedAccounts.find((task) => task.accountId === account.id && task.state === 'needs_retry')
+          ?.completed?.some((item) => item.publishCartRowRetryPending === true &&
+            Date.parse(String(item.publishScheduleAt ?? '')) <= Date.now()))
+      if (retryAccounts.length) {
+        batchPhase = 'retry_cart_rows'
+        livePublicationBatchId.value = batchId
+        phaseAccounts = retryAccounts
+        handledAccountIds.clear()
+        await appendBatchLog({ stage: '批次末尾发布重试', code: 'INFO_BATCH_CART_ROW_RETRY_STARTED',
+          message: '本批其他发布任务已处理，开始重试商品行变化的原队列任务。' })
+        const retries = await runSequentialSelectionBatch(retryAccounts, runAccount, onBatchAccountStatus, null, true)
+        selectionRoundInterrupted = retries.some((item) => item.status === '失败' || item.status === '未执行' ||
+          String(item.message ?? '').includes('账号浏览器关闭失败')) || manualPausePending()
+        for (const result of retries) {
           const index = outcomes.findIndex((item) => item.accountId === result.accountId)
           if (index < 0) outcomes.push(result)
           else outcomes[index] = result
@@ -9496,9 +9637,19 @@ async function runSelectionBatch(): Promise<void> {
         const waitingOnPublication = !navigationBlocked && remainingBatchPublishSlots(items, target) === 0 &&
           !items.some(hasBatchVideoToPrepare) && !items.some(hasPreparedBatchVideo)
         const now = Date.now()
-        const futureSchedules = items.filter((item) => item.publishQueueStatus === 'scheduled' || item.publishQueueStatus === 'uploaded_waiting_publish')
+        const futureSchedules = items.filter((item) => item.publishQueueStatus === 'scheduled' ||
+          item.publishQueueStatus === 'uploaded_waiting_publish' || item.publishCartRowRetryPending === true)
           .map((item) => Date.parse(String(item.publishScheduleAt ?? '')))
           .filter((time) => Number.isFinite(time) && time > now)
+        if (waitingOnPublication && !futureSchedules.length &&
+            items.some((item) => item.publishCartRowRetryFailed === true) &&
+            !items.some((item) => item.publishCartRowRetryPending === true)) {
+          await persistAccount(task, {
+            sourcePoolState: { ...(task.sourcePoolState ?? { sources: {}, samePoolCount: 0 }),
+              refillRetryAt: undefined, refillStartFailures: undefined }
+          })
+          continue
+        }
         const nextTime = waitingOnPublication && futureSchedules.length
           ? Math.min(...futureSchedules) : now + (waitingOnPublication ? Math.max(60, minutes) : minutes) * 60_000
         const retryAt = new Date(nextTime).toISOString()

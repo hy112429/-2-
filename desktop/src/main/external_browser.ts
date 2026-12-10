@@ -18,6 +18,7 @@ const CDP_START_TIMEOUT_MS = 30_000
 const MANAGED_START_PAGE = 'about:blank#touguang-managed-start'
 const bridgeSessions = new Map<string, BridgeSession>()
 const creatingSessions = new Map<string, Promise<BridgeSession>>()
+const closingBrowserProfiles = new Map<string, Promise<boolean>>()
 // 只跟踪当前客户端进程亲自启动的 Chrome；不会关闭用户手动打开的专属浏览器。
 const automationLaunchedProfiles = new Set<string>()
 const userOpenedProfiles = new Set<string>()
@@ -48,6 +49,11 @@ type ManagedBrowserCommandError = Error & {
 interface OpenManagedBrowserOptions {
   profileKey: string
   profilePath?: string
+}
+
+interface BrowserCloseTarget {
+  port: number
+  browserPath: string
 }
 
 export interface ManagedBrowserProgress {
@@ -500,10 +506,12 @@ function stopTimedOutSelectionBridge(session: BridgeSession): Promise<boolean> {
 
 async function getSession(profilePath: string): Promise<BridgeSession> {
   const key = canonicalProfilePath(profilePath)
+  if (closingBrowserProfiles.has(key)) throw new Error('该账号的专属浏览器正在关闭，请稍后再使用。')
   const existing = bridgeSessions.get(key)
   if (existing?.stoppingSelection) throw new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。')
   if (existing && existing.ready && existing.child.exitCode === null) {
     const activePort = await readActivePort(profilePath)
+    if (closingBrowserProfiles.has(key)) throw new Error('该账号的专属浏览器正在关闭，请稍后再使用。')
     if (existing.stoppingSelection) throw new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。')
     if (activePort === existing.port) return existing
     // Chrome 被人工关闭后，桥接进程可能仍存活，但其中的 BrowserContext 已失效。
@@ -583,6 +591,9 @@ function sendBridgeCommand(
   onProgress?: (progress: ManagedBrowserProgress) => void
 ): Promise<Record<string, unknown>> {
   if (session.stoppingSelection) return Promise.reject(new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。'))
+  if (closingBrowserProfiles.has(canonicalProfilePath(session.profilePath))) {
+    return Promise.reject(new Error('该账号的专属浏览器正在关闭，请稍后再使用。'))
+  }
   const id = `cdp-${++bridgeSequence}`
   const settings = data['settings'] as Record<string, unknown> | undefined
   const poolSelection = action === 'run-selection' && data['previewOnly'] !== true &&
@@ -723,10 +734,102 @@ export async function commandManagedBrowser(
   }
 }
 
-/**
- * 只关闭本客户端进程为自动化启动的 Chrome。手动打开或其他进程已有的 Chrome 保持原样，
- * profile 目录和平台 Cookie 不删除，下一次仍可复用登录态。
- */
+function readBrowserCloseTarget(profilePath: string): BrowserCloseTarget | null {
+  let content: string
+  try {
+    content = readFileSync(join(profilePath, 'DevToolsActivePort'), 'utf-8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  const [rawPort, browserPath] = content.trim().split(/\r?\n/)
+  const port = Number(rawPort)
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !/^\/devtools\/browser\/[\da-f-]+$/i.test(browserPath ?? '')) {
+    throw new Error('无法核对账号浏览器的调试记录，已保留当前窗口。')
+  }
+  return { port, browserPath }
+}
+
+async function probeBrowserCloseTarget(profilePath: string, target: BrowserCloseTarget): Promise<string | null> {
+  const response = await fetch(`http://127.0.0.1:${target.port}/json/version`, {
+    signal: AbortSignal.timeout(1200)
+  }).catch((error: unknown) => {
+    // 端口明确停止监听表示旧会话已退出。超时或异常响应时仍需核查。
+    if (error instanceof Error && (error.cause as NodeJS.ErrnoException | undefined)?.code === 'ECONNREFUSED') return null
+    throw error
+  })
+  const current = readBrowserCloseTarget(profilePath)
+  if (current && (target.port !== current.port || target.browserPath !== current.browserPath)) {
+    throw new Error('账号浏览器会话已变化，无法确认原窗口已关闭。')
+  }
+  if (response === null) return null
+  if (!response.ok) throw new Error(`账号浏览器调试端口返回 HTTP ${response.status}，无法确认关闭结果。`)
+  const payload = await response.json() as { webSocketDebuggerUrl?: unknown }
+  const socketUrl = `ws://127.0.0.1:${target.port}${target.browserPath}`
+  if (!current || payload.webSocketDebuggerUrl !== socketUrl) {
+    throw new Error('账号浏览器会话已变化，无法确认原窗口已关闭。')
+  }
+  return socketUrl
+}
+
+function requestBrowserClose(socketUrl: string): Promise<void> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const socket = new WebSocket(socketUrl)
+    let sent = false
+    let settled = false
+    const timeout = setTimeout(() => finish(new Error('等待 Chrome 关闭命令回执超时。')), 2500)
+    function finish(error?: Error): void {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      if (socket.readyState < WebSocket.CLOSING) socket.close()
+      if (error) rejectPromise(error)
+      else resolvePromise()
+    }
+    socket.addEventListener('open', () => {
+      try {
+        socket.send(JSON.stringify({ id: 1, method: 'Browser.close' }))
+        sent = true
+      } catch (error) {
+        finish(error instanceof Error ? error : new Error(String(error)))
+      }
+    }, { once: true })
+    socket.addEventListener('message', (event) => {
+      if (typeof event.data !== 'string') return
+      try {
+        const reply = JSON.parse(event.data) as { id?: number; error?: unknown }
+        if (reply?.id === 1) finish(reply.error ? new Error('Chrome 拒绝了关闭命令。') : undefined)
+      } catch {
+        // 继续等待本次关闭命令的回执。
+      }
+    })
+    socket.addEventListener('close', () => finish(sent ? undefined : new Error('Chrome 调试连接在关闭命令发送前断开。')), { once: true })
+    socket.addEventListener('error', () => finish(new Error('Chrome 调试连接失败。')), { once: true })
+  })
+}
+
+async function closeBrowserWithRetry(profilePath: string, target: BrowserCloseTarget): Promise<void> {
+  let lastError: unknown
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const socketUrl = await probeBrowserCloseTarget(profilePath, target)
+      if (socketUrl === null) return
+      await requestBrowserClose(socketUrl)
+      const deadline = Date.now() + 6_000
+      while (Date.now() < deadline) {
+        if (await probeBrowserCloseTarget(profilePath, target) === null) return
+        await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
+      }
+      lastError = new Error('Chrome 收到关闭命令后仍保持运行。')
+    } catch (error) {
+      lastError = error
+    }
+  }
+  if (await probeBrowserCloseTarget(profilePath, target).catch(() => undefined) === null) return
+  throw new Error(`重试后仍未确认账号浏览器关闭：${lastError instanceof Error ? lastError.message : String(lastError)}`)
+}
+
+/** 在已核对的浏览器会话上请求正常关闭，无需创建新的 Playwright 桥接。 */
 async function closeManagedBrowserProfile(
   options: OpenManagedBrowserOptions,
   allowClientOpenedProfile: boolean
@@ -734,33 +837,26 @@ async function closeManagedBrowserProfile(
   const profilePath = resolveProfilePath(options, false)
   const key = canonicalProfilePath(profilePath)
   if (!allowClientOpenedProfile && (!automationLaunchedProfiles.has(key) || userOpenedProfiles.has(key))) return false
-  if (await readActivePort(profilePath) === null) {
-    automationLaunchedProfiles.delete(key)
-    userOpenedProfiles.delete(key)
-    const staleSession = bridgeSessions.get(key)
-    if (staleSession) retireSession(profilePath, staleSession)
-    return true
-  }
+  const closing = closingBrowserProfiles.get(key)
+  if (closing) return closing
   const existing = bridgeSessions.get(key)
-  if (existing?.pending.size) throw new Error('账号浏览器仍有执行中的操作，暂不关闭。')
+  if (creatingSessions.has(key) || existing?.pending.size || existing?.stoppingSelection) {
+    throw new Error('账号浏览器仍有执行中的操作，暂不关闭。')
+  }
 
-  try {
-    const { session, result } = await sendManagedCommand(profilePath, 'close-browser')
-    if (result['ok'] !== true) throw new Error(String(result['error'] ?? 'Chrome 未确认关闭'))
-    if (!await waitForBrowserClosed(profilePath)) throw new Error('Chrome 收到关闭命令后仍保持运行。')
+  const target = readBrowserCloseTarget(profilePath)
+  const operation = (async () => {
+    if (target) await closeBrowserWithRetry(profilePath, target)
     automationLaunchedProfiles.delete(key)
     userOpenedProfiles.delete(key)
-    retireSession(profilePath, session)
+    if (existing) retireSession(profilePath, existing)
     return true
-  } catch (error) {
-    if (await readActivePort(profilePath) === null) {
-      automationLaunchedProfiles.delete(key)
-      userOpenedProfiles.delete(key)
-      const session = bridgeSessions.get(key)
-      if (session) retireSession(profilePath, session)
-      return true
-    }
-    throw error
+  })()
+  closingBrowserProfiles.set(key, operation)
+  try {
+    return await operation
+  } finally {
+    closingBrowserProfiles.delete(key)
   }
 }
 
@@ -864,6 +960,14 @@ export async function openManagedBrowser(
   } catch (error) {
     return { ok: false, external: true, url, error: error instanceof Error ? error.message : String(error) }
   }
+}
+
+export async function openAccountUrl(url: string, options: OpenManagedBrowserOptions): Promise<void> {
+  const profilePath = resolveProfilePath(options)
+  registerBaiyingAccount(options, profilePath)
+  userOpenedProfiles.add(canonicalProfilePath(profilePath))
+  const session = await getSession(profilePath)
+  await sendBridgeCommand(session, 'open-account-url', { url })
 }
 
 /** 在客户端专属、持久的 Chrome 用户资料中新开 OAuth 窗口。 */

@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import ntpath
 import re
 import sqlite3
@@ -353,7 +354,136 @@ POOL_CANDIDATE_FIELDS = frozenset({
     "sourceCategoryId", "sourceCategoryName", "sources", "sourceRecords",
     "quotaRuleId", "sourceCategorySelection",
     "analysisScore", "unifiedScore", "reusedFromBatchId",
+    "verifiedPlatformFilters", "selectionTags",
 })
+
+
+POOL_FILTER_VERSION = "v2:"
+POOL_FILTER_METRICS = {
+    "月销": "monthlySales", "浏览量": "views", "带货达人数": "creatorCount",
+    "商家体验分": "experienceScore", "好评率": "positiveReviewRate",
+}
+
+
+def configured_pool_platform_filters(settings: Dict[str, Any]) -> dict[str, list[str]]:
+    groups = settings.get("filters")
+    if not isinstance(groups, dict):
+        return {}
+    result: dict[str, list[str]] = {}
+    for group in ("delivery", "product"):
+        fields = groups.get(group)
+        if not isinstance(fields, dict):
+            continue
+        for label, value in fields.items():
+            options = value if isinstance(value, list) else [value]
+            options = [str(item).strip() for item in options if item is not None and str(item).strip() not in {"", "不限"}]
+            if options and label != "佣金区间":
+                result[label] = options
+    features = groups.get("features")
+    if isinstance(features, dict):
+        features = [label for label, enabled in features.items() if enabled]
+    if isinstance(features, list):
+        for label in features:
+            if isinstance(label, str) and label.strip():
+                result[f"特色货品·{label.strip()}"] = [label.strip()]
+    keyword = settings.get("searchKeyword")
+    if isinstance(keyword, str) and keyword.strip():
+        result["搜索关键词"] = [keyword.strip()]
+    return result
+
+
+def _pool_number(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([千万元亿%％]?)\s*", str(value).replace(",", ""))
+    if not match:
+        return None
+    number = float(match[1]) * {"千": 1000, "万": 10000, "亿": 100000000}.get(match[2], 1)
+    return number if math.isfinite(number) else None
+
+
+def _pool_metric_range(option: str) -> Optional[tuple[float, float]]:
+    option = re.sub(r"\s+", "", option)
+    comparison = re.fullmatch(r"(≥|>=|>|≤|<=|<)?([\d,.]+[千万元亿%％分]?)(以上|以下)?", option)
+    if comparison:
+        prefix, value, suffix = comparison.groups()
+        boundary = _pool_number(value.removesuffix("分"))
+        if boundary is not None:
+            if prefix in {"≥", ">="} or suffix == "以上":
+                return boundary, math.inf
+            if prefix in {"≤", "<="} or suffix == "以下":
+                return 0, boundary
+            if prefix == ">":
+                return math.nextafter(boundary, math.inf), math.inf
+            if prefix == "<":
+                return 0, math.nextafter(boundary, -math.inf)
+    parts = re.split(r"[-—~～至]", option)
+    if len(parts) == 2:
+        low, high = (_pool_number(part.removesuffix("分")) for part in parts)
+        if low is not None and high is not None and low <= high:
+            return low, high
+    return None
+
+
+def match_candidate_pool_filters(
+    candidate: Dict[str, Any], settings: Dict[str, Any], *, use_commission: bool = True,
+) -> tuple[list[str], list[str]]:
+    """核对已启用条件，区分明确不符与需要补证据。"""
+    data = candidate.get("dataMetrics")
+    data = data if isinstance(data, dict) else {}
+    verified = candidate.get("verifiedPlatformFilters")
+    verified = verified if isinstance(verified, dict) else {}
+    tags = candidate.get("selectionTags")
+    tags = set(item for item in tags if isinstance(item, str)) if isinstance(tags, list) else set()
+    failed: list[str] = []
+    missing: list[str] = []
+    for label, options in configured_pool_platform_filters(settings).items():
+        display = " / ".join(options)
+        actual = _pool_number(data.get(POOL_FILTER_METRICS.get(label, "")))
+        ranges = [_pool_metric_range(option) for option in options] if label in POOL_FILTER_METRICS else []
+        # 5 分制体验分不用于比较百应的百分制筛选档位。
+        if label == "商家体验分" and actual is not None and actual <= 5 and any(bounds and bounds[0] > 5 for bounds in ranges):
+            actual = None
+        if ranges and all(bounds is not None for bounds in ranges) and actual is not None:
+            if not any(bounds is not None and bounds[0] <= actual <= bounds[1] for bounds in ranges):
+                failed.append(f"{label} {actual:g} 不符合设定 {display}")
+            continue
+        applied = verified.get(label)
+        if isinstance(applied, list) and (
+            sorted(applied) == sorted(options) or
+            (label == "流量助推" and applied and all(option in options for option in applied))
+        ):
+            continue
+        if (label == "流量助推" or label.startswith("特色货品·")) and tags.intersection(options):
+            continue
+        missing.append(f"缺少「{label}」核验依据（要求 {display}）")
+
+    thresholds = settings.get("thresholds")
+    thresholds = thresholds if isinstance(thresholds, dict) else {}
+    labels = {"salesAmount": "销售额", "salesCount": "销量", "conversionRate": "转化率",
+              "views": "浏览量", "experienceScore": "体验分"}
+    for key, threshold in thresholds.items():
+        if key in {"commissionRate", "commissionRateMax"} or threshold is None or threshold == "":
+            continue
+        actual = _pool_number(data.get(key))
+        bound = _pool_number(threshold)
+        label = labels.get(key, key)
+        if bound is None or actual is None:
+            missing.append(f"缺少{label}实测数据或有效阈值（要求 {threshold}）")
+        elif actual < bound:
+            failed.append(f"{label} {actual:g} 低于设定阈值 {bound:g}")
+    if use_commission:
+        lower = _pool_number(thresholds.get("commissionRate"))
+        upper = _pool_number(thresholds.get("commissionRateMax"))
+        if lower is not None or upper is not None:
+            actual = _pool_number(data.get("commissionRate"))
+            if actual is None or actual > 100:
+                missing.append("缺少有效佣金率实测数据，无法核验设定区间")
+            elif lower is not None and actual < lower:
+                failed.append(f"佣金率 {actual:g} 低于设定下限 {lower:g}")
+            elif upper is not None and actual > upper:
+                failed.append(f"佣金率 {actual:g} 超过设定上限 {upper:g}")
+    return failed, missing
 
 
 def _bounded_checkpoint_int(value: Any, maximum: int) -> int:
@@ -518,6 +648,10 @@ def save_candidate_pool(
         safe = {key: candidate[key] for key in POOL_CANDIDATE_FIELDS if key in candidate}
         safe["productId"] = product_id
         safe["title"] = title[:512]
+        if fingerprint.startswith(POOL_FILTER_VERSION):
+            failed, missing = match_candidate_pool_filters(safe, settings)
+            if failed or missing:
+                raise ValueError(f"候选 {product_id} 未通过入池筛选：{'；'.join([*failed, *missing])}")
         if mode == "quota" and safe.get("quotaRuleId") not in rule_targets:
             raise ValueError("候选商品没有有效的品类配额归属")
         if mode == "quota":
@@ -901,14 +1035,19 @@ def _reuse_manual_candidate_pool(
     settings = current["settingsSnapshot"]
     mode = settings.get("candidatePoolMode", "total")
     target = settings.get("candidatePoolTarget")
-    if selected_pool.get("filterFingerprint") != fingerprint or selected_pool.get("mode", "total") != mode:
+    source_fingerprint = selected_pool.get("filterFingerprint")
+    old_rules_match = fingerprint.startswith(POOL_FILTER_VERSION) and source_fingerprint == fingerprint[len(POOL_FILTER_VERSION):]
+    if (source_fingerprint != fingerprint and not old_rules_match) or selected_pool.get("mode", "total") != mode:
         return {"count": 0, "reason": "selected_pool_settings_changed"}
     if not isinstance(target, int) or not 1 <= target <= 2000:
         raise ValueError("批次缺少有效的候选池目标数")
     existing = current.get("candidatePool")
     existing = existing if isinstance(existing, dict) else {}
     if existing and existing.get("filterFingerprint") != fingerprint:
-        raise ValueError("现有候选池设置已变化，请沿用原批次快照恢复")
+        if fingerprint.startswith(POOL_FILTER_VERSION) and existing.get("filterFingerprint") == fingerprint[len(POOL_FILTER_VERSION):]:
+            existing = {}
+        else:
+            raise ValueError("现有候选池设置已变化，请沿用原批次快照恢复")
     saved_rows = existing.get("rows") or []
     retained = [
         row for row in saved_rows
@@ -928,7 +1067,10 @@ def _reuse_manual_candidate_pool(
 
     current_time = datetime.now(timezone.utc)
     incoming: list[Dict[str, Any]] = []
-    for candidate in [*selected_pool["rows"], *(selected_pool.get("revalidationRows") or [])]:
+    hints: list[str] = []
+    selected_rows = [(row, False) for row in selected_pool["rows"]]
+    selected_rows.extend((row, True) for row in selected_pool.get("revalidationRows") or [])
+    for candidate, pending in selected_rows:
         if len(known_ids) >= target:
             break
         if not isinstance(candidate, dict):
@@ -942,6 +1084,12 @@ def _reuse_manual_candidate_pool(
                 captured is None or captured > current_time or
                 candidate.get("analysisRejected") is True or candidate.get("titleFilterExcluded") is True):
             continue
+        if fingerprint.startswith(POOL_FILTER_VERSION):
+            failed, missing = match_candidate_pool_filters(candidate, settings)
+            if old_rules_match or pending or captured < current_time - timedelta(hours=24) or failed or missing:
+                if product_id not in hints and len(hints) < 2000:
+                    hints.append(product_id)
+                continue
         source_path = candidate.get("sourceCategoryIds")
         if (not isinstance(source_path, list) or not 1 <= len(source_path) <= 3 or
                 any(_pool_category_id(part) in {"", "0"} for part in source_path) or
@@ -981,6 +1129,17 @@ def _reuse_manual_candidate_pool(
             history_scope=(source_batch_id, previous_json),
         )
         result.update(saved)
+    if hints:
+        latest = connection.execute("SELECT payload_json FROM selection_run_batches WHERE batch_id=?", (batch_id,)).fetchone()
+        payload = decode_json(latest["payload_json"], {})
+        payload["candidatePoolReuseBatchId"] = source_batch_id
+        payload["candidatePoolReuseHints"] = hints
+        with connection:
+            connection.execute(
+                "UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=?",
+                (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id),
+            )
+        result["recheckCount"] = len(hints)
     return result
 
 
@@ -1096,6 +1255,9 @@ def reuse_candidate_pool(
         ) and candidate.get("categoryStatus") in {"source_level", "known"}
         direct = (not is_pending and same_rules and captured is not None and
                   earliest <= captured <= current_time and path_confirmed and len(direct_rows) < target)
+        if direct and fingerprint.startswith(POOL_FILTER_VERSION):
+            failed, missing = match_candidate_pool_filters(candidate, settings)
+            direct = not failed and not missing
         if direct and mode == "quota":
             rule_id = str(candidate.get("quotaRuleId") or "")
             rule_target = rule_targets.get(rule_id)
@@ -2493,6 +2655,7 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument("--batch-id", required=True)
     save_pool = batch_sub.add_parser("pool-save")
     save_pool.add_argument("--batch-id", required=True)
+    batch_sub.add_parser("pool-match")
     reuse_pool = batch_sub.add_parser("pool-reuse")
     reuse_pool.add_argument("--batch-id", required=True)
     update_paths = batch_sub.add_parser("update-download-paths")
@@ -2562,6 +2725,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     args = build_parser().parse_args()
     try:
+        if args.command == "batch" and args.action == "pool-match":
+            payload = json.load(sys.stdin)
+            settings = payload["settings"]
+            rejected: dict[str, list[str]] = {}
+            for candidate in payload["rows"]:
+                failed, _ = match_candidate_pool_filters(candidate, settings, use_commission=False)
+                if failed:
+                    rejected[str(candidate["productId"])] = failed
+            return emit({"rejected": rejected})
         # 所有批次读取先走 mode=ro；不能调用会建表、切换 WAL 的写连接。
         if args.command == "batch" and args.action in {"latest", "recent", "list", "logs", "pool-list", "pool-items", "pool-settings"}:
             if args.action == "pool-list" and not args.db.expanduser().is_file():

@@ -28,6 +28,16 @@ DEFAULT_QUOTA = {
 }
 PRODUCT_UNAVAILABLE_PREFIX = "CREATOR_PRODUCT_UNAVAILABLE："
 LEGACY_PLATFORM_QUOTA_ERROR = "抖音提示购物车视频额度已满；未点击发布"
+CART_ROW_RETRY_PENDING = "cart_row_retry_pending"
+CART_ROW_RETRY_STARTED = "cart_row_retry_started"
+CART_ROW_RETRY_FAILED = "cart_row_retry_failed"
+CART_ROW_RETRY_SQL = (
+    "{queue}.platform_status = 'needs_review' AND {queue}.batch_generated = 1 "
+    "AND {queue}.status = 'scheduled' AND {queue}.auto_publish = 1 AND {queue}.id NOT IN (38, 39, 42) "
+    "AND (SELECT outcome FROM publish_queue_events WHERE task_id = {queue}.id ORDER BY id DESC LIMIT 1) "
+    f"= '{CART_ROW_RETRY_PENDING}'"
+)
+
 PRODUCT_PUBLISH_LOCK_SQL = "(status <> 'cancelled' OR platform_status NOT IN ('not_uploaded', 'isolated'))"
 PERMANENT_PRODUCT_FAILURE_SQL = (
     "(platform_status = 'isolated' AND EXISTS (SELECT 1 FROM publish_queue_events e "
@@ -254,6 +264,10 @@ def product_publish_locks(
     fields = (
         "product_id, product_name, id, status, platform_status, updated_at, schedule_at, platform_error, auto_publish, "
         f"{PERMANENT_PRODUCT_FAILURE_SQL} AS permanent_failure, "
+        f"({CART_ROW_RETRY_SQL.format(queue='publish_queue')}) AS cart_row_retry_pending, "
+        "(platform_status = 'needs_review' AND "
+        "(SELECT outcome FROM publish_queue_events WHERE task_id = publish_queue.id ORDER BY id DESC LIMIT 1) "
+        f"= '{CART_ROW_RETRY_FAILED}') AS cart_row_retry_failed, "
         "(platform_status = 'uploaded_waiting_publish' "
         "AND (SELECT manual_review_enabled FROM publish_settings WHERE setting_id = 1) = 0 "
         "AND (SELECT outcome FROM publish_queue_events WHERE task_id = publish_queue.id ORDER BY id DESC LIMIT 1) "
@@ -300,6 +314,8 @@ def product_publish_locks(
             "legacyPlatformQuota": [],
             "autoPublish": [],
             "deferredSubmissions": [],
+            "cartRowRetryPending": [],
+            "cartRowRetryFailed": [],
             "updatedAt": str(row["updated_at"] or ""),
         })
         lock["taskIds"].append(int(row["id"]))
@@ -312,6 +328,8 @@ def product_publish_locks(
         )
         lock["autoPublish"].append(bool(row["auto_publish"]))
         lock["deferredSubmissions"].append(bool(row["deferred_submission"]))
+        lock["cartRowRetryPending"].append(bool(row["cart_row_retry_pending"]))
+        lock["cartRowRetryFailed"].append(bool(row["cart_row_retry_failed"]))
     return {"ok": True, "accountId": account_id, "locks": list(locks.values())}
 
 
@@ -987,6 +1005,8 @@ def next_auto_publish_task(
                     "reason": reason,
                 })
     task_filter = " AND q.id = ?" if task_id is not None else ""
+    # The timer must never claim a batch-tail retry. The batch calls auto-next with the original task ID.
+    batch_tail_retry = f" OR ({CART_ROW_RETRY_SQL.format(queue='q')})" if task_id is not None else ""
     parameters: List[Any] = [due_at, queue_start_id, *session_parameters]
     if task_id is not None:
         parameters.append(task_id)
@@ -998,7 +1018,8 @@ def next_auto_publish_task(
         "AND a.status = 'active' "
         "AND (q.platform_status = 'not_uploaded' OR (q.platform_status = 'uploaded_waiting_publish' "
         "AND (SELECT manual_review_enabled FROM publish_settings WHERE setting_id = 1) = 0 "
-        "AND (SELECT outcome FROM publish_queue_events WHERE task_id = q.id ORDER BY id DESC LIMIT 1) = 'local_quota_deferred')) "
+        "AND (SELECT outcome FROM publish_queue_events WHERE task_id = q.id ORDER BY id DESC LIMIT 1) = 'local_quota_deferred')"
+        + batch_tail_retry + ") "
         "AND q.schedule_at <= ? "
         "AND q.id > ?" + session_filter + task_filter + " "
         "ORDER BY q.schedule_at, q.id LIMIT 1",
@@ -1201,7 +1222,7 @@ def add_downloaded_product_video(
     }
 
 
-def start_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
+def start_upload(connection: sqlite3.Connection, task_id: int, *, cart_row_retry: bool = False) -> Dict[str, Any]:
     """原子占用一次上传尝试，防止重复点击或重放导致重复创建草稿。"""
     outer_transaction = connection.in_transaction
     if outer_transaction:
@@ -1220,7 +1241,14 @@ def start_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]
         require_active_account(connection, int(row["account_id"]))
         if row["status"] != "scheduled":
             raise ValueError("请先确认本地排期，再准备上传到创作者中心")
-        if row["platform_status"] != "not_uploaded":
+        if cart_row_retry:
+            pending = connection.execute(
+                f"SELECT 1 FROM publish_queue WHERE id=? AND {CART_ROW_RETRY_SQL.format(queue='publish_queue')}",
+                (task_id,),
+            ).fetchone()
+            if not pending or not get_auto_publish_enabled(connection):
+                raise ValueError("原任务没有可领取的批次末尾重试")
+        elif row["platform_status"] != "not_uploaded":
             raise ValueError("该任务已尝试上传或已进入后续状态；请先检查创作者中心，避免重复上传")
         ensure_task_product_is_unique(connection, task_id)
         selected_product = next(
@@ -1249,7 +1277,8 @@ def start_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]
             "platform_updated_at = ?, updated_at = ? WHERE id = ?",
             (product_name, product_url, description, timestamp, timestamp, timestamp, task_id),
         )
-        record_publish_event(connection, task_id, "抖音上传", "started")
+        record_publish_event(connection, task_id, "抖音上传",
+                             CART_ROW_RETRY_STARTED if cart_row_retry else "started")
         if outer_transaction:
             connection.execute("RELEASE SAVEPOINT publish_queue_upload")
         else:
@@ -1281,11 +1310,13 @@ def finish_upload(
     error: str = "",
     product_url: str = "",
     screenshot_path: str = "",
+    *,
+    defer_cart_row_retry: bool = False,
 ) -> Dict[str, Any]:
     if status not in {"uploaded_waiting_publish", "submitted_review", "published", "needs_review", "submission_uncertain"}:
         raise ValueError("创作者中心上传状态无效")
     row = connection.execute(
-        "SELECT id, product_id, platform_status FROM publish_queue WHERE id = ?",
+        "SELECT id, product_id, status, platform_status, batch_generated, auto_publish FROM publish_queue WHERE id = ?",
         (task_id,),
     ).fetchone()
     if not row:
@@ -1295,15 +1326,37 @@ def finish_upload(
     product_url = str(product_url or "").strip()
     if product_url and normalize_product_url(str(row["product_id"]), product_url) != product_url:
         raise ValueError("平台返回的商品链接域名或商品 ID 与发布任务不匹配")
+    retry_pending = (
+        defer_cart_row_retry and status == "needs_review" and row["status"] == "scheduled"
+        and row["batch_generated"] == 1 and row["auto_publish"] == 1 and task_id not in {38, 39, 42}
+        and not connection.execute(
+            "SELECT 1 FROM publish_queue_events WHERE task_id=? AND outcome=?", (task_id, CART_ROW_RETRY_STARTED),
+        ).fetchone()
+    )
     timestamp = now_text()
-    connection.execute(
+    cursor = connection.execute(
         "UPDATE publish_queue SET platform_status = ?, product_url = COALESCE(?, product_url), "
         "platform_error = ?, screenshot_path = COALESCE(NULLIF(?, ''), screenshot_path), platform_updated_at = ?, "
-        "published_at = COALESCE(?, published_at), updated_at = ? WHERE id = ?",
+        "published_at = COALESCE(?, published_at), updated_at = ? WHERE id = ? AND platform_status = 'uploading'",
         (status, product_url or None, error[:1000], screenshot_path, timestamp, timestamp if status == "published" else None, timestamp, task_id),
     )
-    record_publish_event(connection, task_id, "抖音上传", status, error, screenshot_path)
+    if cursor.rowcount != 1:
+        raise ValueError("上传锁定状态已变化，结果未保存")
+    outcome = status
+    if retry_pending:
+        outcome = CART_ROW_RETRY_PENDING
+    elif status == "needs_review":
+        attempt = connection.execute(
+            "SELECT outcome FROM publish_queue_events WHERE task_id=? AND stage='抖音上传' "
+            "AND outcome IN ('started', ?) ORDER BY id DESC LIMIT 1",
+            (task_id, CART_ROW_RETRY_STARTED),
+        ).fetchone()
+        if attempt and attempt["outcome"] == CART_ROW_RETRY_STARTED:
+            outcome = CART_ROW_RETRY_FAILED
+    record_publish_event(connection, task_id, "抖音上传", outcome, error, screenshot_path)
     result = {"ok": True, "id": task_id, "platformStatus": status}
+    if retry_pending:
+        result["cartRowRetryPending"] = True
     if product_url:
         result["productUrl"] = product_url
     return result
@@ -1917,12 +1970,14 @@ def build_parser() -> argparse.ArgumentParser:
     confirm.add_argument("--id", type=int, required=True)
     upload_start = commands.add_parser("upload-start", help="开始单次创作者中心上传准备")
     upload_start.add_argument("--id", type=int, required=True)
+    upload_start.add_argument("--cart-row-retry", action="store_true")
     upload_finish = commands.add_parser("upload-finish", help="保存上传结果检查点")
     upload_finish.add_argument("--id", type=int, required=True)
     upload_finish.add_argument("--status", choices=("uploaded_waiting_publish", "submitted_review", "published", "needs_review", "submission_uncertain"), required=True)
     upload_finish.add_argument("--error", default="")
     upload_finish.add_argument("--product-url", default="")
     upload_finish.add_argument("--screenshot-path", default="")
+    upload_finish.add_argument("--defer-cart-row-retry", action="store_true")
     publish_start = commands.add_parser("submit-start", help="锁定已上传投稿并开始最终发布提交")
     publish_start.add_argument("--id", type=int, required=True)
     publish_start.add_argument("--defer", action="store_true")
@@ -2026,11 +2081,14 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "confirm":
                 result = confirm_task(connection, args.id)
             elif args.command == "upload-start":
-                result = start_upload(connection, args.id)
+                result = start_upload(connection, args.id, cart_row_retry=args.cart_row_retry)
             elif args.command == "upload-isolate":
                 result = isolate_upload_task(connection, args.id, args.error, args.screenshot_path)
             elif args.command == "upload-finish":
-                result = finish_upload(connection, args.id, args.status, args.error, args.product_url, args.screenshot_path)
+                result = finish_upload(
+                    connection, args.id, args.status, args.error, args.product_url, args.screenshot_path,
+                    defer_cart_row_retry=args.defer_cart_row_retry,
+                )
             elif args.command == "submit-start":
                 result = start_publish(connection, args.id, defer=args.defer)
             elif args.command == "submit-finish":

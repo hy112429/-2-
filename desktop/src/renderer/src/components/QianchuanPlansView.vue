@@ -53,7 +53,9 @@ interface SupplementProgress {
   confirmed: number
   remaining: number
   latestUploadAt: string
+  eligibleAt: string
   nextAt: string
+  baselinePending: boolean
   state: string
   reason: string
   uploadedCount: number
@@ -697,14 +699,15 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
                   <details v-if="planProductStatus(plan) === 'published'" class="plan-row-detail" @toggle="loadSupplementOnToggle($event, plan)">
                     <summary v-if="plan.supplement_progress" class="supplement-summary">
                       <span>原计划补料 · {{ supplementStatusText(plan.supplement_progress.state) }}</span>
-                      <template v-if="plan.supplement_progress.state !== 'not_applicable'">
+                      <template v-if="plan.supplement_progress.baselinePending"> · 待核对原计划实际挂载数</template>
+                      <template v-else-if="plan.supplement_progress.state !== 'not_applicable'">
                         <progress :value="Math.min(plan.supplement_progress.confirmed, plan.supplement_progress.target)"
                           :max="plan.supplement_progress.target" aria-label="原计划素材进度" />
                         <span>{{ plan.supplement_progress.confirmed }}/{{ plan.supplement_progress.target }} 条</span>
                         <span v-if="plan.supplement_progress.remaining"> · 缺 {{ plan.supplement_progress.remaining }} 条</span>
                       </template>
                       <span v-if="plan.supplement_progress.state === 'scheduled' && plan.supplement_progress.nextAt">
-                        · 下次检查 {{ plan.supplement_progress.nextAt.replace('T', ' ') }}
+                        · 预计执行 {{ plan.supplement_progress.nextAt.replace('T', ' ') }}
                       </span>
                     </summary>
                     <summary v-else>原计划补料</summary>
@@ -712,6 +715,9 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
                       <small>{{ plan.supplement_progress.reason }}</small>
                       <small v-if="plan.supplement_progress.latestUploadAt">
                       最近一次成功上传 {{ plan.supplement_progress.latestUploadAt.replace('T', ' ') }}
+                      <template v-if="plan.supplement_progress.eligibleAt">
+                        · 满 24 小时 {{ plan.supplement_progress.eligibleAt.replace('T', ' ') }}
+                      </template>
                       · 已确认上传 {{ plan.supplement_progress.uploadedCount }} 条
                       · 上传环节待完成 {{ plan.supplement_progress.pendingUploadCount }} 条
                       · 可追加 {{ plan.supplement_progress.eligibleCount }} 条
@@ -720,7 +726,7 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
                       :class="{ reason: ['blocked', 'needs_review'].includes(extra.status) }">
                       {{ supplementStatusText(extra.status) }} · 素材 {{ extra.remote_material_id }}
                       <template v-if="extra.status === 'scheduled'"> · {{ extra.scheduled_at.replace('T', ' ') }}</template>
-                      <template v-if="extra.reason"> · {{ extra.reason }}</template>
+                      <template v-if="extra.reason"> · {{ extra.status === 'scheduled' ? '上次检查 ' : '' }}{{ extra.reason }}</template>
                       <button v-if="extra.screenshot_path" class="btn" type="button"
                         @click="openScreenshot(extra.screenshot_path)">查看回执截图</button>
                       </small>

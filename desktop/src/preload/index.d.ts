@@ -52,6 +52,16 @@ declare global {
     removedIds: string[]
   }
 
+  interface CartDownloadRetryTarget {
+    accountId: number
+    productId: string
+  }
+
+  interface CartDownloadRetryResult extends CartDownloadRetryTarget {
+    status: 'queued' | 'waiting' | 'skipped'
+    reason?: string
+  }
+
   type WebLoginPlatform = 'baiying' | 'qianchuan'
   interface WebLoginCheckResult {
     state: 'logged_in' | 'login_required' | 'verification_required' | 'unknown'
@@ -550,6 +560,7 @@ declare global {
         /** 打开所在文件夹并选中文件 */
         openFolder(filePath: string): Promise<{ ok: boolean; error?: string }>
         downloadSnapshot(): Promise<MaterialDownloadSnapshot>
+        retryCartDownloads(targets: CartDownloadRetryTarget[]): Promise<{ ok: boolean; items: CartDownloadRetryResult[]; error?: string }>
         onDownloadProgress(cb: (update: MaterialDownloadUpdate) => void): () => void
       }
       /** 百应批量抓取（T-15） */
@@ -596,6 +607,7 @@ declare global {
         openBrowser(accountId: number, profilePath?: string): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }>
         closeBrowser(): Promise<{ ok: boolean }>
         openJingxuan(accountId: number, profilePath?: string): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }>
+        openUrl(accountId: number, url: string, profilePath?: string): Promise<{ ok: boolean; error?: string }>
         pullInfo(params: { accountId: number; douyinId: string }): Promise<AccountUserInfo | { error: string } | null>
         checkLogin(accountId: number): Promise<AccountLoginState>
         checkWebLogin(platform: WebLoginPlatform, id: number): Promise<WebLoginCheckResult>
@@ -662,14 +674,15 @@ declare global {
           deliveryStartDate?: string; deliveryEndDate?: string; homeVisibility?: string
         }): Promise<Record<string, unknown>>
         planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean; includeSupplementProgress?: boolean }): Promise<Record<string, unknown>>
-        planLogs(params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>>
+        planLogs(params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number; productLogs?: boolean; publishQueueId?: number; keyword?: string; stage?: 'douyin' | 'download' | 'upload' | 'plan' }): Promise<Record<string, unknown>>
         planCandidates(params: { accountId: number; qianchuanAccountId: number; beforePublishQueueId?: number }): Promise<Record<string, unknown>>
         createManualPlan(params: { publishQueueId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>
         planScheduleContext(params: { publishQueueId: number; qianchuanAccountId: number }): Promise<Record<string, unknown>>
         savePlanSchedule(params: { publishQueueId: number; qianchuanAccountId: number; scheduledAt: string; confirmationJson: string }): Promise<Record<string, unknown>>
         cancelPlanSchedule(jobId: number): Promise<Record<string, unknown>>
         planSupplements(): Promise<Record<string, unknown>>
-        runPlan(jobId: number, expectedDailyBudgetYuan: number, strategyJson: string): Promise<Record<string, unknown>>
+        runPlan(jobId: number, expectedDailyBudgetYuan: number, strategyJson: string,
+          scope?: 'single' | 'batch'): Promise<Record<string, unknown>>
         retryBlockedPlan(jobId: number): Promise<Record<string, unknown>>
         resolvePlan(params: { id: number; present: boolean; note: string; remotePlanId?: string }): Promise<Record<string, unknown>>
         scanViolations(target: { accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }): Promise<Record<string, unknown>>

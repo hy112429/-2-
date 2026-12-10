@@ -62,6 +62,10 @@ const assetPane = computed(() => props.showDownloads ? 'downloads' : 'library')
 const downloads = ref<MaterialDownloadProgress[]>([])
 const downloadError = ref('')
 const downloadsLoading = ref(true)
+const selectedDownloadIds = ref(new Set<string>())
+const retryingDownloads = ref(false)
+const retrySummary = ref('')
+const retryIssues = ref<CartDownloadRetryResult[]>([])
 const activeDownloadStatuses = new Set(['queued', 'preparing', 'downloading', 'verifying'])
 const currentFileStatuses = new Set(['downloading', 'verifying', 'retrying'])
 const downloadStatusLabels: Record<MaterialDownloadProgress['status'], string> = {
@@ -84,6 +88,46 @@ const downloadRows = computed(() => {
       return { ...row, screening, duplicateCount, watermarkCount: screening.length - duplicateCount }
     })
 })
+const canRetryDownload = (row: MaterialDownloadProgress): boolean =>
+  row.source === 'cart' && (row.status === 'failed' || row.status === 'partial')
+const retryableDownloads = computed(() => downloadRows.value.filter(canRetryDownload))
+const selectedDownloads = computed(() => retryableDownloads.value.filter(row => selectedDownloadIds.value.has(row.id)))
+const allRetryableDownloadsSelected = computed(() => retryableDownloads.value.length > 0 &&
+  selectedDownloads.value.length === retryableDownloads.value.length)
+watch(retryableDownloads, (rows) => {
+  const ids = new Set(rows.map(row => row.id))
+  for (const id of selectedDownloadIds.value) {
+    if (!ids.has(id)) selectedDownloadIds.value.delete(id)
+  }
+})
+
+function selectRetryableDownloads(checked: boolean): void {
+  selectedDownloadIds.value = new Set(checked ? retryableDownloads.value.map(row => row.id) : [])
+}
+
+async function retryDownloads(rows: MaterialDownloadProgress[]): Promise<void> {
+  if (retryingDownloads.value || !rows.length) return
+  retryingDownloads.value = true
+  retrySummary.value = ''
+  retryIssues.value = []
+  try {
+    const reply = await window.api.assets.retryCartDownloads(rows.map(({ accountId, productId }) => ({ accountId, productId })))
+    if (!reply.ok) {
+      retrySummary.value = reply.error || '无法重试下载任务。'
+      return
+    }
+    const queued = reply.items.filter(item => item.status === 'queued')
+    const waiting = reply.items.filter(item => item.status === 'waiting').length
+    retryIssues.value = reply.items.filter(item => item.status !== 'queued')
+    const skipped = retryIssues.value.length - waiting
+    retrySummary.value = `已排队 ${queued.length} 个商品，等待 ${waiting} 个，跳过 ${skipped} 个。`
+    for (const { accountId, productId } of queued) selectedDownloadIds.value.delete(`cart:${accountId}:${productId}`)
+  } catch {
+    retrySummary.value = '无法提交下载重试，请刷新进度后再试。'
+  } finally {
+    retryingDownloads.value = false
+  }
+}
 const thumbMap = reactive<Record<number, string>>({})
 const UNASSIGNED_ACCOUNT = '__unassigned__'
 const assetPager = useProductListPage(assets, ASSET_PAGE_SIZE)
@@ -460,19 +504,50 @@ onBeforeUnmount(() => {
         <span>已完成 <b>{{ downloadSummary.completed }}</b></span>
         <span>待重试 <b>{{ downloadSummary.retry }}</b></span>
       </div>
+      <div v-if="retryableDownloads.length" class="download-retry-controls">
+        <label>
+          <input
+            type="checkbox"
+            :checked="allRetryableDownloadsSelected"
+            :indeterminate.prop="selectedDownloads.length > 0 && !allRetryableDownloadsSelected"
+            :disabled="retryingDownloads"
+            @change="selectRetryableDownloads(($event.target as HTMLInputElement).checked)"
+          />
+          全选可重试
+        </label>
+        <button type="button" class="btn primary" :disabled="retryingDownloads || !selectedDownloads.length"
+          @click="retryDownloads(selectedDownloads)">
+          批量重试<span v-if="selectedDownloads.length">（{{ selectedDownloads.length }}）</span>
+        </button>
+      </div>
       <p v-if="downloadError" class="notice" role="status">{{ downloadError }}</p>
+      <p v-if="retrySummary" class="notice" role="status">{{ retrySummary }}</p>
+      <details v-if="retryIssues.length" class="download-retry-issues">
+        <summary>查看未排队原因（{{ retryIssues.length }}）</summary>
+        <ul>
+          <li v-for="(item, index) in retryIssues" :key="index">
+            <template v-if="item.productId">账号 {{ item.accountId }} · 商品 {{ item.productId }} · </template>{{ item.reason }}
+          </li>
+        </ul>
+      </details>
       <div ref="downloadList" class="grid-wrap download-list" aria-label="自动素材下载">
         <p v-if="downloadsLoading" class="empty">正在读取下载进度…</p>
         <p v-else-if="!downloadRows.length && !downloadError" class="empty">本次会话暂无自动下载任务。</p>
         <article v-for="row in visibleDownloads" :key="row.id" class="download-row product-list-lazy-row">
           <header class="download-row-head">
             <div>
+              <input v-if="canRetryDownload(row)" v-model="selectedDownloadIds" type="checkbox" :value="row.id"
+                :disabled="retryingDownloads" :aria-label="`选择账号 ${row.accountName || row.accountId} 的商品 ${row.productId}`" />
               <strong>{{ row.accountName || `账号 ${row.accountId}` }}</strong>
               <span class="muted">商品 {{ row.productId }} · {{ row.source === 'cart' ? '百应加车后' : '抖音发布后' }}</span>
             </div>
-            <span class="download-status" :data-status="row.status" :class="{ 'wait-retry': waitingToRetry(row) }">
-              {{ waitingToRetry(row) ? '待重试' : downloadStatusLabels[row.status] }}
-            </span>
+            <div class="download-row-actions">
+              <span class="download-status" :data-status="row.status" :class="{ 'wait-retry': waitingToRetry(row) }">
+                {{ waitingToRetry(row) ? '待重试' : downloadStatusLabels[row.status] }}
+              </span>
+              <button v-if="canRetryDownload(row)" type="button" class="btn small" :disabled="retryingDownloads"
+                @click="retryDownloads([row])">重试下载</button>
+            </div>
           </header>
           <div class="download-metrics">
             <span>{{ row.source === 'cart' ? '不同素材' : '本轮入库' }} {{ row.completedCount }}<template v-if="row.targetCount !== undefined"> / {{ row.targetCount }}</template> 条</span>
@@ -685,6 +760,11 @@ onBeforeUnmount(() => {
 .download-row { padding: 12px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; }
 .download-row-head { justify-content: space-between; align-items: flex-start; }
 .download-row-head > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; min-width: 0; }
+.download-row-head > .download-row-actions { align-items: center; justify-content: flex-end; }
+.download-retry-controls, .download-retry-controls label { display: flex; align-items: center; gap: 8px; }
+.download-retry-controls { flex: 0 0 auto; flex-wrap: wrap; font-size: 13px; }
+.download-retry-issues { flex: 0 0 auto; max-height: 128px; overflow: auto; color: var(--text-muted); font-size: 12px; }
+.download-retry-issues ul { margin: 6px 0; padding-left: 20px; }
 .download-status { flex-shrink: 0; border-radius: 12px; background: var(--brand-soft); color: var(--brand); padding: 3px 8px; font-size: 12px; }
 .download-status[data-status='completed'] { background: #e6f7ed; color: #16834d; }
 .download-status[data-status='failed'], .download-status.wait-retry { background: #fff1eb; color: #9a3412; }

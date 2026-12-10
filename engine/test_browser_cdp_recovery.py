@@ -687,6 +687,114 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         create.click.assert_called_once_with(timeout=5_000)
         direct.assert_not_called()
 
+    def test_baiying_creator_late_official_tabs_reopen_once_before_upload(self):
+        for failure in (None, RuntimeError("官方投稿页也未正常打开")):
+            with self.subTest(reopen_failed=failure is not None):
+                cart_page = MagicMock(url=browser_cdp.BAIYING_SELECTION_CART_URL)
+                decision_page = MagicMock(url="about:blank")
+                creator_page = MagicMock(url="about:blank")
+                for page in (cart_page, decision_page, creator_page):
+                    page.is_closed.return_value = False
+                cart_page.get_by_text.return_value.count.return_value = 0
+                context = MagicMock(pages=[cart_page])
+                create = MagicMock()
+                create.click.side_effect = lambda **_: context.pages.extend([decision_page, creator_page])
+
+                def finish_transitions(_timeout):
+                    decision_page.url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL + "/merch-promoting"
+                    creator_page.url = "https://creator.douyin.com/creator-micro/content/upload"
+
+                cart_page.wait_for_timeout.side_effect = finish_transitions
+                fresh_page = MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+                progress = MagicMock()
+                diagnostic = {}
+                with (
+                    patch.object(browser_cdp, "_visible_baiying_copy_dialog", return_value=MagicMock()),
+                    patch.object(browser_cdp, "_baiying_dialog_creator_actions", return_value=[create]),
+                    patch.object(browser_cdp, "_open_creator_directly", return_value=fresh_page, side_effect=failure) as direct,
+                    patch.object(browser_cdp.time, "monotonic", side_effect=[0, 1, 2, 3, 33]),
+                ):
+                    if failure:
+                        with self.assertRaisesRegex(RuntimeError, "官方投稿页也未正常打开"):
+                            browser_cdp._open_creator_from_baiying(context, cart_page, progress, entry_diagnostic=diagnostic)
+                    else:
+                        self.assertIs(
+                            browser_cdp._open_creator_from_baiying(context, cart_page, progress, entry_diagnostic=diagnostic),
+                            fresh_page,
+                        )
+                create.click.assert_called_once_with(timeout=5_000)
+                direct.assert_called_once_with(context)
+                self.assertIn("直达通用投稿地址", diagnostic["source"])
+                self.assertIn("改用官方投稿地址", progress.call_args.args[0]["message"])
+                decision_page.goto.assert_not_called()
+                creator_page.goto.assert_not_called()
+                fresh_page.locator.assert_not_called()
+
+    def test_reopened_creator_post_uploads_only_after_login_check(self):
+        product_id = "3657286420504173317"
+        video_path = Path("recorded.mp4")
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        command = {
+            "accountId": 4, "queueId": 9001, "productId": product_id, "productName": "隔离验证商品",
+            "productUrl": product_url, "description": "隔离验证简介", "publishMode": "prepare",
+        }
+        for login_required in (False, True):
+            with self.subTest(login_required=login_required):
+                context, cart_page = MagicMock(), MagicMock()
+                url = "https://creator.douyin.com/login" if login_required else browser_cdp.DOUYIN_CREATOR_UPLOAD_URL
+                page = MagicMock(url=url)
+                page.locator.return_value.inner_text.return_value = ""
+                page.locator.return_value.count.side_effect = [0, 1]
+                file_input = page.locator.return_value.nth.return_value
+                file_input.get_attribute.return_value = "video/mp4"
+                with (
+                    patch.object(browser_cdp, "_creator_verified_video_path", return_value=video_path),
+                    patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(cart_page, product_url)),
+                    patch.object(browser_cdp, "_open_creator_from_baiying", return_value=page) as reopen,
+                    patch.object(browser_cdp, "_discard_creator_unpublished_video_draft", return_value=False),
+                    patch.object(browser_cdp, "_bind_creator_upload_file") as bind_upload,
+                    patch.object(browser_cdp, "_creator_description_field", side_effect=RuntimeError("已到新投稿表单")),
+                ):
+                    expected = "尚未登录" if login_required else "已到新投稿表单"
+                    with self.assertRaisesRegex(RuntimeError, expected):
+                        browser_cdp.prepare_douyin_publish(context, command)
+                reopen.assert_called_once()
+                if login_required:
+                    bind_upload.assert_not_called()
+                    file_input.set_input_files.assert_not_called()
+                else:
+                    bind_upload.assert_called_once_with(page, file_input, (4, 9001, product_id, video_path))
+                    file_input.set_input_files.assert_called_once_with(str(video_path), timeout=30_000)
+
+    def test_existing_creator_upload_stays_on_original_post_without_reopening(self):
+        product_id = "3657286420504173317"
+        video_path = Path("recorded.mp4")
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        context, page = MagicMock(), MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.inner_text.return_value = "续发原有视频"
+        command = {
+            "accountId": 4, "queueId": 9001, "productId": product_id, "productName": "隔离验证商品",
+            "productUrl": product_url, "description": "隔离验证简介", "resumeAfterUpload": True,
+        }
+        with (
+            patch.object(browser_cdp, "_creator_verified_video_path", return_value=video_path),
+            patch.object(browser_cdp, "_creator_page_for_uploaded_file", return_value=page),
+            patch.object(browser_cdp, "_creator_upload_complete", return_value=(True, "可见视频预览")),
+            patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(None, product_url)),
+            patch.object(browser_cdp, "_open_creator_directly") as direct,
+            patch.object(browser_cdp, "_open_creator_from_baiying") as from_baiying,
+            patch.object(browser_cdp, "_bind_creator_upload_file") as bind_upload,
+            patch.object(browser_cdp, "_creator_description_field", side_effect=RuntimeError("已到原投稿表单")) as form,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "已到原投稿表单"):
+                browser_cdp.prepare_douyin_publish(context, command)
+        form.assert_called_once_with(page)
+        direct.assert_not_called()
+        from_baiying.assert_not_called()
+        bind_upload.assert_not_called()
+        page.locator.return_value.set_input_files.assert_not_called()
+
     def test_baiying_creator_jump_reuses_only_new_creator_home_page(self):
         cart_page = MagicMock()
         cart_page.url = "https://buyin.jinritemai.com/dashboard/merch-picking-cart"
@@ -2339,6 +2447,18 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         self.assertIsNone(result)
         background_page.close.assert_called_once_with()
 
+    def test_selection_preflight_keeps_new_tab_when_login_is_required(self):
+        page = MagicMock(url="about:blank")
+        context = MagicMock(pages=[])
+        with patch.object(browser_cdp, "_create_background_page", return_value=page), \
+                patch.object(browser_cdp, "_navigate_to_baiying_selection_library", side_effect=(
+                    browser_cdp.BaiyingCollectorPageBlocked("百应当前显示登录页面")
+                )):
+            with self.assertRaisesRegex(browser_cdp.BaiyingCollectorPageBlocked, "登录页面"):
+                find_selection_page(context, keep_account_action_page=True)
+
+        page.close.assert_not_called()
+
     def test_category_parent_expands_to_actionable_leaf_categories(self):
         food_root = {"name": "食品饮料", "children": [
             {"id": "snacks", "name": "休闲食品", "children": [
@@ -3885,26 +4005,55 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     page, target, "目标", require_exact_product_id=True, verified_promotion_id=promotion,
                 )
 
-    def test_baiying_cart_click_stops_if_target_row_changes_before_copy(self):
-        action = MagicMock()
-        submenu = MagicMock()
-        page = MagicMock()
-        row = MagicMock()
-        row.evaluate.return_value = {
-            "matchesProductId": False,
-            "rowKey": "3856902426871333328",
-        }
-        with patch.object(browser_cdp, "_visible_exact_text", side_effect=lambda scope, label: (
-            [action] if scope is row and label == "去带货" else [submenu]
-        )), patch.object(browser_cdp, "_baiying_content_menu_is_open", return_value=False):
-            with self.assertRaisesRegex(RuntimeError, "所在行已无法确认目标商品 ID"):
-                _open_baiying_product_content_menu(
-                    page, row, "按商品 ID 命中 1 行", product_id="3856569676360450523",
-                    verified_promotion_id="3689731165880718829",
-                )
+    def test_baiying_cart_row_pin_preserves_stable_rows_and_relocates_once(self):
+        target = "3856569676360450523"
+        promotion = "3689731165880718829"
+        for mode in ("stable", "replaced", "missing", "replaced_again", "login"):
+            with self.subTest(mode=mode):
+                page, row, replacement = MagicMock(), MagicMock(), MagicMock()
+                original_action, replacement_action = MagicMock(), MagicMock()
+                submenu = MagicMock()
+                submenu.locator.return_value.count.return_value = 0
+                pinned_menu = submenu.element_handle.return_value
+                row.evaluate.return_value = mode == "stable"
+                replacement.evaluate.return_value = mode == "replaced"
+                replacement_error = browser_cdp.WrongBaiyingProductRow(target, "另一商品行")
+                def visible(scope, label):
+                    if label == "去带货":
+                        return [original_action] if scope is row else [replacement_action]
+                    return [submenu]
 
-        action.hover.assert_called_once_with(timeout=5_000)
-        submenu.click.assert_not_called()
+                with (
+                    patch.object(browser_cdp, "_visible_exact_text", side_effect=visible),
+                    patch.object(browser_cdp, "_baiying_content_menu_is_open", return_value=False),
+                    patch.object(browser_cdp, "_locate_baiying_product_row", return_value=(replacement, "原商品已重新定位"),
+                                 side_effect=replacement_error if mode in {"missing", "login"} else None) as relocate,
+                    patch.object(browser_cdp, "_check_baiying_publish_cart_page",
+                                 side_effect=RuntimeError("请先登录") if mode == "login" else None),
+                ):
+                    if mode in {"stable", "replaced"}:
+                        self.assertEqual(_open_baiying_product_content_menu(
+                            page, row, "精确商品 ID 已确认", product_id=target, verified_promotion_id=promotion,
+                        ), "")
+                    elif mode == "login":
+                        with self.assertRaisesRegex(RuntimeError, "请先登录"):
+                            _open_baiying_product_content_menu(page, row, "已定位", product_id=target,
+                                                              verified_promotion_id=promotion)
+                    else:
+                        with self.assertRaises(browser_cdp.BaiyingPublishRowChanged) as caught:
+                            _open_baiying_product_content_menu(page, row, "已定位", product_id=target,
+                                                              verified_promotion_id=promotion)
+                        self.assertFalse(caught.exception.submission_attempted)
+                original_action.hover.assert_called_once_with(timeout=5_000)
+                self.assertEqual(relocate.call_count, 0 if mode == "stable" else 1)
+                if mode != "stable":
+                    relocate.assert_called_once_with(page, target, "", require_exact_product_id=True,
+                                                     verified_promotion_id=promotion)
+                row.evaluate.assert_called_once_with(browser_cdp._BAIYING_CART_ROW_PIN,
+                                                     row.evaluate_handle.return_value, timeout=500)
+                actual_clicks = [call for call in pinned_menu.click.call_args_list if not call.kwargs.get("trial")]
+                self.assertEqual(len(actual_clicks), int(mode in {"stable", "replaced"}))
+                submenu.click.assert_not_called()
 
     def test_baiying_cart_click_rejects_multiple_actions_inside_target_row(self):
         first_action = MagicMock()
@@ -3917,6 +4066,135 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
         first_action.hover.assert_not_called()
         second_action.hover.assert_not_called()
+
+
+class BaiyingPoolDetailNavigationTests(unittest.TestCase):
+    def run_pool_selection(self, context, candidates, checkpoint=None):
+        return run_selection_command(None, context, {
+            "accountId": 1,
+            "settings": {"_visibleSourcesOnly": True, "_poolConsumerOnly": True},
+            "candidateSnapshot": candidates,
+            "selectedIndexes": [candidate["cardIndex"] for candidate in candidates],
+        }, checkpoint=checkpoint)
+
+    def test_saved_promotion_id_opens_exact_detail_without_search(self):
+        candidate = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品"}
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        payload = {"data": {"product_id": candidate["productId"]}}
+        with patch.object(browser_cdp, "_create_background_page", return_value=page) as create_page, \
+                patch.object(browser_cdp, "_read_baiying_decision_detail", return_value=(payload, "")) as read_detail, \
+                patch.object(browser_cdp, "_cache_detail_payload"), \
+                patch.object(browser_cdp, "_search_pool_product_on_account") as search, \
+                patch.object(browser_cdp, "execute_selected_candidates", return_value=[]) as execute_cart:
+            self.run_pool_selection(context, [candidate])
+
+        create_page.assert_called_once_with(context, context.browser)
+        search.assert_not_called()
+        opened_page, url, product_id, promotion_id = read_detail.call_args.args
+        self.assertIs(opened_page, page)
+        self.assertIn("?commodity_id=8000000001&id=8000000001&product_id=9000000001&", url)
+        self.assertEqual((product_id, promotion_id), (candidate["productId"], candidate["commodityId"]))
+        self.assertIs(execute_cart.call_args.args[2][0]["_directDetailPayload"], payload)
+        page.close.assert_called_once()
+
+    def test_mixed_snapshot_searches_only_the_candidate_missing_promotion_id(self):
+        direct = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品甲"}
+        missing = {"cardIndex": 1, "productId": "9000000002", "title": "测试商品乙"}
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        work_page = MagicMock(url="about:blank")
+        work_page.is_closed.return_value = False
+
+        def read_product_detail(page, detail_url, product_id, promotion_id):
+            page.url = detail_url
+            return {"data": {"product_id": product_id}}, ""
+
+        def open_selection_square(page, **kwargs):
+            page.url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL
+            return page
+
+        with patch.object(browser_cdp, "_create_background_page", return_value=work_page) as create_page, \
+                patch.object(browser_cdp, "_read_baiying_decision_detail", side_effect=read_product_detail) as read_detail, \
+                patch.object(browser_cdp, "_cache_detail_payload"), \
+                patch.object(browser_cdp, "_navigate_to_baiying_selection_library", side_effect=open_selection_square) as navigate, \
+                patch.object(browser_cdp, "_search_pool_product_on_account", return_value=("8000000002", "")) as search, \
+                patch.object(browser_cdp, "execute_selected_candidates", return_value=[]):
+            calls = MagicMock()
+            calls.attach_mock(read_detail, "detail")
+            calls.attach_mock(navigate, "square")
+            calls.attach_mock(search, "search")
+            self.run_pool_selection(context, [direct, missing])
+
+        self.assertEqual([call[0] for call in calls.mock_calls], ["detail", "square", "search", "detail"])
+        create_page.assert_called_once_with(context, context.browser)
+        search.assert_called_once_with(work_page, missing["productId"])
+        first, second = read_detail.call_args_list
+        self.assertEqual(first.args[2:], (direct["productId"], direct["commodityId"]))
+        self.assertEqual(second.args[2:], (missing["productId"], "8000000002"))
+        for call in calls.mock_calls:
+            self.assertIs(call.args[0], work_page)
+        work_page.close.assert_called_once()
+
+    def test_login_stop_keeps_new_detail_tab_for_manual_action(self):
+        candidate = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品"}
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        with patch.object(browser_cdp, "_create_background_page", return_value=page), \
+                patch.object(browser_cdp, "_read_baiying_decision_detail", side_effect=RuntimeError("百应需要登录")), \
+                patch.object(browser_cdp, "execute_selected_candidates") as execute_cart:
+            result = self.run_pool_selection(context, [candidate])
+
+        self.assertEqual(result["completed"][0]["accountStopCode"], "ACCOUNT_SWITCH_LOGIN")
+        execute_cart.assert_not_called()
+        page.close.assert_not_called()
+
+    def test_unconfirmed_cart_page_is_kept_while_next_product_runs(self):
+        first = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品甲"}
+        second = {"cardIndex": 1, "productId": "9000000002", "commodityId": "8000000002", "title": "测试商品乙"}
+        pages = [MagicMock(), MagicMock()]
+        for page in pages:
+            page.is_closed.return_value = False
+        unconfirmed = {"productId": first["productId"], "cartAttempted": True, "cartAdded": False}
+        confirmed = {"productId": second["productId"], "cartAttempted": True, "cartAdded": True}
+
+        with patch.object(browser_cdp, "_open_baiying_decision_page", side_effect=[(page, {}) for page in pages]) as open_detail, \
+                patch.object(browser_cdp, "execute_selected_candidates", side_effect=[[unconfirmed], [confirmed]]) as cart:
+            result = self.run_pool_selection(MagicMock(), [first, second])
+
+        self.assertIsNone(open_detail.call_args_list[1].args[2])
+        self.assertEqual([call.args[0] for call in cart.call_args_list], pages)
+        self.assertEqual([row["cartAdded"] for row in result["completed"]], [False, True])
+        pages[0].close.assert_not_called()
+        pages[1].close.assert_called_once()
+
+    def test_unloaded_detail_skips_candidate_without_starting_cart(self):
+        candidate = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品"}
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        pages = [MagicMock(), MagicMock()]
+        for page in pages:
+            page.is_closed.return_value = False
+        checkpoint = MagicMock()
+        with patch.object(browser_cdp, "_create_background_page", side_effect=pages), \
+                patch.object(browser_cdp, "_read_baiying_decision_detail", return_value=(None, "商品数据未加载")) as read_detail, \
+                patch.object(browser_cdp, "_search_pool_product_on_account") as search, \
+                patch.object(browser_cdp, "execute_selected_candidates") as execute_cart:
+            result = self.run_pool_selection(context, [candidate], checkpoint=checkpoint)
+
+        self.assertEqual(read_detail.call_count, 2)
+        search.assert_not_called()
+        execute_cart.assert_not_called()
+        item, = result["completed"]
+        self.assertTrue(item["skipped"])
+        self.assertFalse(item["cartAttempted"])
+        self.assertIn("商品数据未加载", item["status"])
+        self.assertEqual(result["preCartUntouchedProductIds"], [candidate["productId"]])
+        self.assertEqual([call.args[0]["phase"] for call in checkpoint.call_args_list], ["ready", "finished"])
 
 
 class BaiyingCartSearchLoadTests(unittest.TestCase):

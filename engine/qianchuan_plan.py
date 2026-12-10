@@ -6,6 +6,7 @@ import argparse
 import json
 import re
 import sqlite3
+from contextlib import closing
 from datetime import date, datetime, timedelta, timezone
 from math import isfinite
 from pathlib import Path
@@ -909,10 +910,15 @@ def create_manual_plan(db: sqlite3.Connection, publish_queue_id: int,
 
 
 def usable_material_ids(db: sqlite3.Connection, account_id: int, qc_id: int, product_id: str) -> list[str]:
+    try:
+        principal, advertiser = _account_target_snapshot(db, account_id, qc_id)
+    except ValueError:
+        return []
     rows = db.execute("""SELECT remote_material_id, material_evaluation, review_status
         FROM qianchuan_upload_jobs WHERE account_id=? AND qianchuan_account_id=?
-        AND product_id=? AND status='succeeded' AND remote_material_id<>'' ORDER BY id""",
-        (account_id, qc_id, product_id)).fetchall()
+        AND product_id=? AND principal_account_id=? AND advertiser_id=?
+        AND status='succeeded' AND remote_material_id<>'' ORDER BY id""",
+        (account_id, qc_id, product_id, principal, advertiser)).fetchall()
     seen: set[str] = set()
     result: list[str] = []
     for row in rows:
@@ -928,21 +934,26 @@ def usable_material_ids(db: sqlite3.Connection, account_id: int, qc_id: int, pro
 
 def duplicate_material_ids(db: sqlite3.Connection, account_id: int, qc_id: int,
                            product_id: str) -> list[str]:
-    """在目标千川广告主范围内，发现同一远端素材 ID 被多条本地记录认领。"""
+    """在目标千川主体和广告主范围内发现远端素材 ID 的重复登记。"""
+    try:
+        principal, advertiser = _account_target_snapshot(db, account_id, qc_id)
+    except ValueError:
+        return []
     rows = db.execute("""SELECT DISTINCT remote_material_id FROM qianchuan_upload_jobs
         WHERE account_id=? AND qianchuan_account_id=? AND product_id=?
+        AND principal_account_id=? AND advertiser_id=?
         AND status='succeeded' AND remote_material_id<>''""",
-        (account_id, qc_id, product_id)).fetchall()
+        (account_id, qc_id, product_id, principal, advertiser)).fetchall()
     material_ids = sorted({str(row["remote_material_id"]) for row in rows
                            if re.fullmatch(r"\d{8,20}", str(row["remote_material_id"]))})
     if not material_ids:
         return []
     placeholders = ",".join("?" for _ in material_ids)
     duplicates = db.execute(f"""SELECT remote_material_id FROM qianchuan_upload_jobs
-        WHERE qianchuan_account_id=? AND status='succeeded'
+        WHERE qianchuan_account_id=? AND principal_account_id=? AND advertiser_id=? AND status='succeeded'
         AND remote_material_id IN ({placeholders})
         GROUP BY remote_material_id HAVING COUNT(*)>1""",
-        [qc_id, *material_ids]).fetchall()
+        [qc_id, principal, advertiser, *material_ids]).fetchall()
     return sorted(str(row["remote_material_id"]) for row in duplicates)
 
 
@@ -950,7 +961,8 @@ def supplement_due_at(latest_upload_at: str) -> str:
     return (datetime.fromisoformat(latest_upload_at) + timedelta(hours=24)).isoformat(timespec="seconds")
 
 
-def _supplement_progress(db: sqlite3.Connection, plan: sqlite3.Row, session_started_at: str = "") -> dict[str, Any]:
+def _supplement_progress(db: sqlite3.Connection, plan: sqlite3.Row, session_started_at: str = "",
+                         *, active_id: int = 0) -> dict[str, Any]:
     """同一结果用于排程、提交前复核和计划列表。"""
     tasks = db.execute("""SELECT id,remote_material_id,status,scheduled_at,reason,screenshot_path
         FROM qianchuan_plan_supplements WHERE plan_job_id=? ORDER BY id DESC""", (plan["id"],)).fetchall()
@@ -963,28 +975,36 @@ def _supplement_progress(db: sqlite3.Connection, plan: sqlite3.Row, session_star
                } if isinstance(saved_materials, list) else set()
     remaining = max(0, SUPPLEMENT_TARGET - len(applied))
     progress = {"target": SUPPLEMENT_TARGET, "confirmed": len(applied), "remaining": remaining,
-                "latestUploadAt": "", "nextAt": "", "state": "", "reason": "",
-                "uploadedCount": 0, "pendingUploadCount": 0, "eligibleCount": 0,
+                "latestUploadAt": "", "eligibleAt": "", "nextAt": "", "state": "", "reason": "",
+                "baselinePending": False, "uploadedCount": 0, "pendingUploadCount": 0, "eligibleCount": 0,
                 "tasks": [dict(task) for task in tasks[:30]], "eligible": {}}
 
     def state(value: str, reason: str) -> dict[str, Any]:
         return {**progress, "state": value, "reason": reason}
 
-    if any(task["status"] == "needs_review" for task in tasks):
-        return state("needs_review", "此前追加保存结果待核查")
-    if any(task["status"] == "appending" for task in tasks):
-        return state("appending", "正在原计划编辑页追加并回读")
     if not isinstance(strategy, dict) or not isinstance(saved_materials, list) or len(applied) != len(saved_materials):
         return state("blocked", "原计划设置或素材回读记录无法核对")
     params = {"video_source": "both", **strategy}
     if params["video_source"] == SMART_SOURCE:
         return state("not_applicable", "仅智能优选计划没有自选素材追加")
-    if not remaining:
-        return state("complete", "原计划已达到素材目标")
     account_id, qc_id = int(plan["account_id"]), int(plan["qianchuan_account_id"])
     product_id, advertiser_id = str(plan["product_id"]), str(plan["advertiser_id"])
-    if not applied or not re.fullmatch(r"\d{8,20}", str(plan["remote_plan_id"] or "")):
-        return state("blocked", "缺少原计划 ID 或已挂载素材回读")
+    if not re.fullmatch(r"\d{8,20}", str(plan["remote_plan_id"] or "")):
+        return state("blocked", "缺少可核对的原计划 ID")
+    progress["baselinePending"] = not applied or (
+        remaining > 0 and params["video_source"] in {"my_video", "both"} and not db.execute(
+            """SELECT 1 FROM qianchuan_plan_events WHERE plan_job_id=? AND event_type=?
+               LIMIT 1""", (plan["id"], "SUPPLEMENT_BASELINE_VERIFIED")
+        ).fetchone()
+    )
+    if any(task["status"] == "needs_review" for task in tasks):
+        return state("needs_review", "此前追加保存结果待核查")
+    if any(task["status"] == "appending" and task["id"] != active_id for task in tasks):
+        return state("appending", "正在原计划编辑页追加并回读")
+    if receipt_conflicts(db, int(plan["id"]), str(plan["remote_plan_id"])):
+        return state("blocked", "远端计划 ID 对应多个本地计划")
+    if not remaining:
+        return state("complete", "原计划已达到素材目标")
     if plan["publish_queue_id"] in {38, 39} or not db.execute("""SELECT 1 FROM publish_queue WHERE id=? AND account_id=?
         AND product_id=? AND platform_status='published'""",
         (plan["publish_queue_id"], account_id, product_id)).fetchone():
@@ -1007,17 +1027,17 @@ def _supplement_progress(db: sqlite3.Connection, plan: sqlite3.Row, session_star
         return state("disabled", "已关闭自动补料")
     if duplicate_material_ids(db, account_id, qc_id, product_id):
         return state("blocked", "远端素材 ID 存在重复登记，需核对归属")
-    if db.execute("""SELECT 1 FROM qianchuan_plan_jobs WHERE status='published'
-        AND remote_plan_id=? AND id<>?""", (plan["remote_plan_id"], plan["id"])).fetchone():
-        return state("blocked", "远端计划 ID 对应多个本地计划")
-    finished_at = max(successful.values(), default="")
-    progress["latestUploadAt"] = finished_at
-    if not finished_at:
-        return state("waiting_material", "等待带成功时间的千川上传回执")
     try:
-        earliest = supplement_due_at(finished_at)
+        upload_times = [datetime.fromisoformat(value) for value in successful.values() if value]
+        finished_at = max((value.astimezone().replace(tzinfo=None) if value.tzinfo else value
+                           for value in upload_times), default=None)
     except ValueError:
         return state("blocked", "最近一次成功上传时间无法核对")
+    if finished_at is None:
+        return state("waiting_material", "等待带成功时间的千川上传回执")
+    progress["latestUploadAt"] = finished_at.isoformat(timespec="seconds")
+    earliest = supplement_due_at(progress["latestUploadAt"])
+    progress["eligibleAt"] = earliest
     candidates, review_reason, _ = plan_materials(db, account_id, qc_id, product_id, params, require_collection=False)
     by_material = {str(task["remote_material_id"]): task for task in tasks}
     eligible = {}
@@ -1025,21 +1045,25 @@ def _supplement_progress(db: sqlite3.Connection, plan: sqlite3.Row, session_star
         if material_id in applied or not successful.get(material_id):
             continue
         task = by_material.get(material_id)
-        if task and task["status"] not in {"scheduled", "waiting_slot"}:
+        if task and (task["status"] not in {"scheduled", "waiting_slot"} and
+                     not (task["status"] == "appending" and task["id"] == active_id)):
             continue
         if task and session_started_at and task["scheduled_at"] <= session_started_at:
             # 已经过期的旧任务保持原排期，避免重启复活旧任务。
             continue
         eligible[material_id] = max(earliest, str(task["scheduled_at"]) if task and task["reason"]
-                                    and task["status"] == "scheduled" else "")
+                                    and task["status"] in {"scheduled", "appending"} else "")
     progress["eligibleCount"] = len(eligible)
     progress["eligible"] = dict(sorted(eligible.items(), key=lambda item: item[1])[:remaining])
     if eligible:
         progress["nextAt"] = min(progress["eligible"].values())
         if session_started_at and progress["nextAt"] <= session_started_at:
             return state("held", "到期时间早于本次启动，旧任务保留待核查")
-        if progress["nextAt"] > now_text():
-            return state("scheduled", "等待 24 小时到期或素材重查")
+        now = now_text()
+        if earliest > now:
+            return state("scheduled", "等待最近一次成功上传满 24 小时")
+        if progress["nextAt"] > now:
+            return state("scheduled", "等待素材重新检查")
         return state("ready", "已到期，等待千川工作台执行")
     if any(task["status"] == "scheduled" for task in tasks):
         if any(session_started_at and task["scheduled_at"] <= session_started_at for task in tasks
@@ -1097,21 +1121,23 @@ def sync_supplements(db: sqlite3.Connection, session_started_at: str = "") -> di
     return {"ok": True, "created": created}
 
 
-def check_supplement(db: sqlite3.Connection, supplement_id: int, session_started_at: str = "") -> sqlite3.Row:
+def check_supplement(db: sqlite3.Connection, supplement_id: int, session_started_at: str = "",
+                     *, appending: bool = False) -> dict[str, Any]:
     job = db.execute("""SELECT s.*,p.account_id,p.qianchuan_account_id,p.principal_account_id,p.advertiser_id,
         p.product_id,p.plan_name,p.remote_plan_id FROM qianchuan_plan_supplements s
         JOIN qianchuan_plan_jobs p ON p.id=s.plan_job_id WHERE s.id=?""", (supplement_id,)).fetchone()
     now = now_text()
-    if not job or job["status"] != "scheduled" or job["scheduled_at"] > now:
+    expected_status = "appending" if appending else "scheduled"
+    if not job or job["status"] != expected_status or job["scheduled_at"] > now:
         raise ValueError("追加任务未到期或状态已改变")
     parent = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job["plan_job_id"],)).fetchone()
     if not parent or parent["status"] != "published":
         raise ValueError("原千川计划尚未确认发布")
-    progress = _supplement_progress(db, parent, session_started_at)
+    progress = _supplement_progress(db, parent, session_started_at, active_id=supplement_id if appending else 0)
     due = progress["eligible"].get(job["remote_material_id"])
     if progress["state"] != "ready" or not due or due > now or due <= session_started_at:
         raise ValueError(progress["reason"] or "追加等待素材或重新排期")
-    return job
+    return {**dict(job), "baseline_pending": progress["baselinePending"]}
 
 
 def claim_supplement(db: sqlite3.Connection, supplement_id: int, session_started_at: str = "") -> dict[str, Any]:
@@ -1134,56 +1160,66 @@ def claim_supplement(db: sqlite3.Connection, supplement_id: int, session_started
 
 def finish_supplement(db: sqlite3.Connection, supplement_id: int, status: str,
                       submitted: bool, reason: str = "", screenshot: str = "",
-                      observed_ids: list[str] | None = None) -> dict[str, Any]:
-    if status not in {"applied", "already_present", "target_met", "waiting", "needs_review", "blocked"}:
+                      observed_ids: list[str] | None = None, observed_plan_id: str = "") -> dict[str, Any]:
+    receipt_states = {"applied", "already_present", "target_met", "baseline_verified"}
+    retry_states = {"waiting", "deferred", "baseline_verified"}
+    if status not in receipt_states | retry_states | {"needs_review", "blocked"}:
         raise ValueError("追加任务终态无效")
-    if submitted and status in {"waiting", "blocked", "already_present", "target_met"}:
+    if submitted and status not in {"applied", "needs_review"}:
         raise ValueError("已提交的追加任务须核查远端结果")
-    row = db.execute("""SELECT s.*,p.applied_material_ids_json FROM qianchuan_plan_supplements s
-        JOIN qianchuan_plan_jobs p ON p.id=s.plan_job_id WHERE s.id=?""", (supplement_id,)).fetchone()
-    if not row or row["status"] != "appending":
-        raise ValueError("追加任务状态已改变，禁止覆盖")
-    applied = json.loads(row["applied_material_ids_json"] or "[]")
-    if observed_ids is not None:
-        if (status not in {"applied", "already_present", "target_met"}
-                or any(not isinstance(value, str) or not re.fullmatch(r"\d{8,20}", value) for value in observed_ids)
-                or len(observed_ids) != len(set(observed_ids))
-                or not set(applied).issubset(observed_ids)
-                or (status == "target_met" and len(observed_ids) < SUPPLEMENT_TARGET)
-                or (status != "target_met" and row["remote_material_id"] not in observed_ids)):
-            raise ValueError("原计划素材回执无法核对")
-    elif status == "target_met":
-        raise ValueError("原计划达标需要素材回执")
-    due = ((datetime.fromisoformat(now_text()) + timedelta(hours=24)).isoformat(timespec="seconds")
-           if status == "waiting" else row["scheduled_at"])
     with db:
-        db.execute("""UPDATE qianchuan_plan_supplements SET status=?,submit_attempted=?,reason=?,
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""SELECT s.*,p.status AS plan_status,p.remote_plan_id,p.applied_material_ids_json
+            FROM qianchuan_plan_supplements s JOIN qianchuan_plan_jobs p ON p.id=s.plan_job_id
+            WHERE s.id=?""", (supplement_id,)).fetchone()
+        if not row or row["status"] != "appending":
+            raise ValueError("追加任务状态已改变，禁止覆盖")
+        if status in receipt_states:
+            applied = json.loads(row["applied_material_ids_json"] or "[]")
+            valid_receipt = (
+                row["plan_status"] == "published" and re.fullmatch(r"\d{8,20}", observed_plan_id)
+                and observed_plan_id == row["remote_plan_id"]
+                and not receipt_conflicts(db, int(row["plan_job_id"]), observed_plan_id)
+                and isinstance(observed_ids, list) and observed_ids
+                and all(isinstance(value, str) and re.fullmatch(r"\d{8,20}", value) for value in observed_ids)
+                and len(observed_ids) == len(set(observed_ids)) and set(applied).issubset(observed_ids)
+            )
+            if status == "applied":
+                valid_receipt = (valid_receipt and submitted and row["remote_material_id"] not in applied
+                                 and row["remote_material_id"] in observed_ids and len(observed_ids) <= SUPPLEMENT_TARGET)
+            elif status == "already_present":
+                valid_receipt = valid_receipt and row["remote_material_id"] in observed_ids
+            elif status == "target_met":
+                valid_receipt = valid_receipt and len(observed_ids) >= SUPPLEMENT_TARGET
+            if not valid_receipt:
+                status, reason = "needs_review", "原计划素材回执缺失或无法核对，保留上次已确认的素材数量"
+        elif observed_ids is not None:
+            raise ValueError("该追加状态不能记录素材回执")
+        timestamp = now_text()
+        due = supplement_due_at(timestamp) if status == "waiting" else row["scheduled_at"]
+        updated = db.execute("""UPDATE qianchuan_plan_supplements SET status=?,submit_attempted=?,reason=?,
             screenshot_path=?,scheduled_at=?,updated_at=? WHERE id=? AND status='appending'""",
-            ("scheduled" if status == "waiting" else status, int(submitted), reason[:2000],
-             screenshot, due, now_text(), supplement_id))
-        if status in {"applied", "already_present", "target_met"}:
-            applied = observed_ids if observed_ids is not None else list(dict.fromkeys([*applied, row["remote_material_id"]]))
+            ("scheduled" if status in retry_states else status, int(submitted), reason[:2000],
+             screenshot, due, timestamp, supplement_id))
+        if updated.rowcount != 1:
+            raise ValueError("追加任务状态已改变，禁止覆盖")
+        if status in receipt_states:
             db.execute("UPDATE qianchuan_plan_jobs SET applied_material_ids_json=?,updated_at=? WHERE id=?",
-                       (json.dumps(applied), now_text(), row["plan_job_id"]))
-        event_type = {
-            "applied": "SUPPLEMENT_APPLIED",
-            "already_present": "SUPPLEMENT_ALREADY_PRESENT",
-            "target_met": "SUPPLEMENT_TARGET_MET",
-            "waiting": "SUPPLEMENT_WAITING",
-            "needs_review": "SUPPLEMENT_SUBMISSION_UNCERTAIN",
-            "blocked": "SUPPLEMENT_BLOCKED",
-        }[status]
-        message = {
-            "applied": "追加素材已确认写入原千川计划",
-            "already_present": "平台已存在该素材，未重复追加",
-            "target_met": "平台回读已达到原计划素材目标",
-            "waiting": "追加暂未执行，已重新排队等待下一次处理",
-            "needs_review": "追加结果不明确，等待核查原计划",
-            "blocked": "追加在提交前停止，未继续操作",
+                       (json.dumps(observed_ids), timestamp, row["plan_job_id"]))
+        event_type, message = {
+            "applied": ("SUPPLEMENT_APPLIED", "追加素材已确认写入原千川计划"),
+            "already_present": ("SUPPLEMENT_ALREADY_PRESENT", "平台已存在该素材，未重复追加"),
+            "target_met": ("SUPPLEMENT_TARGET_MET", "平台回读已达到原计划素材目标"),
+            "baseline_verified": ("SUPPLEMENT_BASELINE_VERIFIED", "已只读核对原计划当前素材数量"),
+            "deferred": ("SUPPLEMENT_DEFERRED", "追加条件变化，暂未保存原计划"),
+            "waiting": ("SUPPLEMENT_WAITING", "追加暂未执行，已重新排队等待下一次处理"),
+            "needs_review": ("SUPPLEMENT_SUBMISSION_UNCERTAIN", "原计划追加结果待核查"),
+            "blocked": ("SUPPLEMENT_BLOCKED", "追加在保存前停止"),
         }[status]
         record_event(db, int(row["plan_job_id"]), event_type, "supplement", status,
-                     message, reason or "追加任务已记录", screenshot_path=screenshot,
-                     supplement_id=supplement_id)
+                     message, reason or message, str(row["remote_plan_id"] or ""),
+                     screenshot_path=screenshot, supplement_id=supplement_id)
     return {"ok": True, "job": _row(db.execute(
         "SELECT * FROM qianchuan_plan_supplements WHERE id=?", (supplement_id,)).fetchone())}
 
@@ -1192,7 +1228,7 @@ def automatic_material_jobs(db: sqlite3.Connection) -> dict[str, Any]:
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='post_publish_material_runs'").fetchone():
         return {"ok": True, "rows": []}
     skip_condition = existing_product_plan_skip_condition(db, "j")
-    rows = db.execute(f"""SELECT j.id,j.account_id,j.qianchuan_account_id,j.product_id,q.qc_id advertiser_id,
+    rows = db.execute(f"""SELECT j.id,j.account_id,j.qianchuan_account_id,j.product_id,j.principal_account_id,j.advertiser_id,
         p.id plan_id,p.status plan_status,p.reason,p.material_ids_json,p.strategy_snapshot_json
         FROM qianchuan_upload_jobs j
         JOIN accounts a ON a.id=j.account_id AND a.status='active'
@@ -1202,6 +1238,7 @@ def automatic_material_jobs(db: sqlite3.Connection) -> dict[str, Any]:
         LEFT JOIN qianchuan_plan_jobs p ON p.account_id=j.account_id
           AND p.qianchuan_account_id=q.id AND p.product_id=j.product_id
         WHERE j.status='queued' AND j.scheduled_date<=?
+        AND j.principal_account_id=a.qianchuan_principal_id AND j.advertiser_id=q.qc_id
         AND NOT (j.submit_attempted=0 AND j.remote_material_id='' AND {skip_condition})
         AND (j.next_retry_at IS NULL OR j.next_retry_at<=?)
         AND ((s.enabled=1 AND s.video_source IN ('uploaded','both') AND s.daily_budget_yuan>=50)
@@ -1320,6 +1357,11 @@ def sync(db: sqlite3.Connection) -> dict[str, Any]:
                               f"来源=auto; 商品 ID={product_id}; 素材上传结果=已确认 {len(ids)} 条; "
                               f"远端素材 ID={','.join(ids)}; 配置={snapshot}")
             if cursor.rowcount == 0:
+                previous = db.execute("""SELECT * FROM qianchuan_plan_jobs
+                    WHERE account_id=? AND qianchuan_account_id=? AND product_id=?""",
+                    (account_id, qc_id, product_id)).fetchone()
+                if not previous or _profile(_job_parameters(previous, settings)) != _profile(params):
+                    continue
                 db.execute("""UPDATE qianchuan_plan_jobs SET daily_budget_yuan=?,commission_rate=?,roi_target=?,
                     strategy_snapshot_json=?,
                     status=CASE WHEN ?<>'' THEN 'blocked'
@@ -1327,9 +1369,10 @@ def sync(db: sqlite3.Connection) -> dict[str, Any]:
                     reason=CASE WHEN ?<>'' THEN ?
                         WHEN reason LIKE '无法计算保本 ROI：%' OR reason LIKE '计划投放开始日期%' THEN '' ELSE reason END,
                     updated_at=? WHERE account_id=? AND qianchuan_account_id=? AND product_id=? AND creation_source='auto'
-                    AND status IN ('ready','blocked') AND submit_attempted=0 AND schedule_snapshot_json='{}'""",
+                    AND status IN ('ready','blocked') AND submit_attempted=0 AND schedule_snapshot_json='{}'
+                    AND strategy_snapshot_json=?""",
                     (params["daily_budget_yuan"], commission_rate, roi_target, snapshot, reason, reason, reason,
-                     now_text(), account_id, qc_id, product_id))
+                     now_text(), account_id, qc_id, product_id, previous["strategy_snapshot_json"]))
     return {"ok": True, "created": created}
 
 
@@ -1338,8 +1381,42 @@ def _stored_plan_already_exists(db: sqlite3.Connection, row: sqlite3.Row) -> boo
                                        str(row["advertiser_id"]), str(row["product_id"]))
 
 
+def plan_release_wait(db: sqlite3.Connection, row: sqlite3.Row, *, single_product: bool = False) -> str:
+    queue_id, account_id, product_id = int(row["publish_queue_id"]), int(row["account_id"]), str(row["product_id"])
+    if queue_id in {38, 39} or (queue_id == 42 and row["schedule_state"] == "scheduled"):
+        return "该发布队列任务受保护，不能用于当前千川执行"
+    if not db.execute(
+        "SELECT 1 FROM publish_queue WHERE id=? AND account_id=? AND product_id=? AND platform_status='published'",
+        (queue_id, account_id, product_id),
+    ).fetchone():
+        return "抖音作品未确认发布或商品已变化"
+    if single_product and row["schedule_state"] in {"", "cancelled"}:
+        return ""
+    tables = {item["name"] for item in db.execute(
+        "SELECT name FROM sqlite_master WHERE name IN ('selection_run_accounts','selection_run_batches')"
+    )}
+    owners = db.execute("""SELECT DISTINCT b.batch_id,b.state FROM selection_run_accounts a
+        JOIN selection_run_batches b ON b.batch_id=a.batch_id
+        JOIN json_each(CASE WHEN json_valid(a.completed_json) THEN a.completed_json ELSE '[]' END) item
+        WHERE a.account_id=? AND item.type='object'
+        AND CAST(json_extract(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,
+            '$.publishQueueTaskId') AS TEXT)=?
+        AND CAST(json_extract(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,
+            '$.productId') AS TEXT)=?""", (account_id, str(queue_id), product_id)).fetchall() if len(tables) == 2 else []
+    if len(owners) != 1:
+        detail = "有多个匹配批次" if owners else "缺少可核对的批次归属"
+        return f"等待核对所属抖音批次：发布队列 #{queue_id} {detail}，可手动确认单品投放"
+    batch = owners[0]
+    if batch["state"] == "completed":
+        return ""
+    label = {"in_progress": "进行中", "needs_retry": "待恢复", "abandoned": "已结束",
+             "failed": "失败"}.get(batch["state"], str(batch["state"]))
+    return f"等待所属抖音批次完成：{batch['batch_id']}（{label}）"
+
+
 def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int = 0,
-          expected_scheduled_at: str = "", expected_strategy_json: str = "") -> dict[str, Any]:
+          expected_scheduled_at: str = "", expected_strategy_json: str = "",
+          *, single_product: bool = False) -> dict[str, Any]:
     db.commit()
     db.execute("BEGIN IMMEDIATE")
     try:
@@ -1350,8 +1427,17 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
             raise ValueError("该计划已有提交记录，不能再次提交")
         if _stored_plan_already_exists(db, row):
             raise ValueError(EXISTING_PRODUCT_PLAN_SKIP)
+        if single_product and (expected_daily_budget_yuan < 50 or not expected_strategy_json):
+            raise ValueError("手动单品发布须确认日预算与投放设置")
+        wait_reason = plan_release_wait(db, row, single_product=single_product)
+        if wait_reason:
+            db.rollback()
+            saved = defer(db, job_id, wait_reason)
+            return {**saved, "waiting": True}
         try:
-            _validate_plan_target_snapshot(db, row)
+            principal_id, advertiser = _validate_plan_target_snapshot(db, row)
+            if _account_target_snapshot(db, int(row["account_id"]), int(row["qianchuan_account_id"]), advertiser) != (principal_id, advertiser):
+                raise ValueError("当前账号绑定主体已变化，请刷新后重新确认")
         except ValueError as error:
             reason = str(error)
             db.execute("UPDATE qianchuan_plan_jobs SET status='blocked',reason=?,updated_at=? WHERE id=?",
@@ -1383,7 +1469,7 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
         current_budget = int(params["daily_budget_yuan"])
         if (automatic and not settings["enabled"]) or current_budget < 50:
             raise ValueError("该千川账户未启用自动发布或未配置至少 50 元日预算")
-        if automatic and not expected_strategy_json and _profile(settings) != _profile(params):
+        if automatic and _profile(settings) != _profile(params):
             reason = "自动投放组合已变化，请在计划列表核对原参数后手动处理"
             db.execute("UPDATE qianchuan_plan_jobs SET status='blocked',reason=?,updated_at=? WHERE id=?",
                        (reason, now_text(), job_id))
@@ -1411,11 +1497,6 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
                 raise ValueError("商品佣金率未就绪，无法计算控成本投放 ROI")
             if current_rate != params["commission_rate"] or _parameters(params, current_rate)["roi_target"] != params["roi_target"]:
                 raise ValueError("商品佣金率已变化，请先同步计划任务和 ROI")
-        published = db.execute("""SELECT platform_status FROM publish_queue
-            WHERE id=? AND account_id=? AND product_id=?""",
-            (row["publish_queue_id"], row["account_id"], row["product_id"])).fetchone()
-        if not published or published["platform_status"] != "published":
-            raise ValueError("抖音作品未确认发布或商品已变化")
         account = db.execute("SELECT status FROM accounts WHERE id=?", (row["account_id"],)).fetchone()
         if not account or account["status"] != "active":
             raise ValueError("抖音账号已停用")
@@ -1448,7 +1529,7 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
         raise
 
 
-def defer(db: sqlite3.Connection, job_id: int, reason: str) -> dict[str, Any]:
+def defer(db: sqlite3.Connection, job_id: int, reason: str, *, material_wait: bool = False) -> dict[str, Any]:
     """记录可自动恢复的本地前置等待，不把未提交任务误标成发布失败。"""
     message = reason.strip()[:2000] or "等待千川账号浏览器就绪"
     row = db.execute("SELECT status,submit_attempted,reason FROM qianchuan_plan_jobs WHERE id=?",
@@ -1461,19 +1542,30 @@ def defer(db: sqlite3.Connection, job_id: int, reason: str) -> dict[str, Any]:
                                  (message, now_text(), job_id))
             if updated.rowcount != 1:
                 raise ValueError("计划任务已变化，不能覆盖当前状态")
-            record_event(db, job_id, "PLAN_DEFERRED", "automatic_preflight", "ready",
+            event = "PLAN_DEFERRED"
+            if material_wait:
+                event = "PLAN_WAITING_MATERIALS"
+            elif message.startswith(("等待所属抖音批次", "等待核对所属抖音批次")):
+                event = "PLAN_WAITING_BATCH"
+            record_event(db, job_id, event, "automatic_preflight", "ready",
                          "计划暂缓执行并保留在队列中", message)
     return {"ok": True, "job": _row(db.execute(
         "SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone())}
 
 
+def receipt_conflicts(db: sqlite3.Connection, job_id: int, remote_id: str) -> bool:
+    return db.execute("SELECT 1 FROM qianchuan_plan_jobs WHERE id<>? AND remote_plan_id=? LIMIT 1",
+                      (job_id, remote_id)).fetchone() is not None
+
+
 def finish(db: sqlite3.Connection, job_id: int, status: str, submitted: bool,
            remote_id: str = "", reason: str = "", screenshot: str = "",
            selected_material_ids: list[str] | None = None) -> dict[str, Any]:
-    if status == "waiting_materials":
+    if status in {"waiting_materials", "waiting_release"}:
         if submitted or remote_id:
-            raise ValueError("有提交记录的计划不能退回等待素材")
-        message = (MATERIAL_WAIT_PREFIX + reason)[:2000]
+            raise ValueError("有提交记录的计划不能退回发布前等待")
+        materials = status == "waiting_materials"
+        message = ((MATERIAL_WAIT_PREFIX if materials else "") + reason)[:2000]
         with db:
             updated = db.execute("""UPDATE qianchuan_plan_jobs SET status='ready',reason=?,
                 screenshot_path=?,updated_at=? WHERE id=? AND status='submitting'
@@ -1481,13 +1573,14 @@ def finish(db: sqlite3.Connection, job_id: int, status: str, submitted: bool,
                 (message, screenshot, now_text(), job_id))
             if updated.rowcount != 1:
                 raise ValueError("计划任务状态已改变，禁止覆盖")
-            record_event(db, job_id, "PLAN_WAITING_MATERIALS", "pre_submit", "ready",
-                         "计划未提交，等新素材可用后再检查千川页面", message, screenshot_path=screenshot)
+            record_event(db, job_id, "PLAN_WAITING_MATERIALS" if materials else "PLAN_WAITING_BATCH",
+                         "pre_submit", "ready", "计划未提交，等待条件满足再执行", message,
+                         screenshot_path=screenshot)
         return {"ok": True, "job": _row(db.execute(
             "SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone())}
     if status not in {"published", "needs_review", "blocked"}:
         raise ValueError("计划终态无效")
-    if status == "published" and not re.fullmatch(r"\d{8,20}", remote_id):
+    if status == "published" and (not submitted or not re.fullmatch(r"\d{8,20}", remote_id)):
         raise ValueError("没有可核对的千川计划 ID，不能标记已发布")
     if submitted and status == "blocked":
         raise ValueError("已点击发布的任务必须待核查")
@@ -1498,6 +1591,12 @@ def finish(db: sqlite3.Connection, job_id: int, status: str, submitted: bool,
     if not row or not set(selected).issubset(set(json.loads(row["material_ids_json"] or "[]"))):
         raise ValueError("所选素材不属于该计划候选集")
     with db:
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        receipt_conflict = status == "published" and receipt_conflicts(db, job_id, remote_id)
+        if receipt_conflict:
+            status, submitted, reason = "needs_review", True, f"计划 ID {remote_id} 已被其他任务登记，待核查"
+            remote_id = ""
         updated = db.execute("""UPDATE qianchuan_plan_jobs SET status=?,submit_attempted=?,
             remote_plan_id=?,reason=?,screenshot_path=?,selected_material_ids_json=?,
             applied_material_ids_json=CASE WHEN ?='published' THEN ? ELSE applied_material_ids_json END,
@@ -1514,6 +1613,8 @@ def finish(db: sqlite3.Connection, job_id: int, status: str, submitted: bool,
             "needs_review": "PLAN_SUBMISSION_UNCERTAIN",
             "blocked": "PLAN_BLOCKED",
         }[status]
+        if receipt_conflict:
+            event_type = "PLAN_RECEIPT_CONFLICT"
         if status == "published":
             message = f"千川计划已发布，计划 ID：{remote_id}"
         elif status == "needs_review":
@@ -1591,15 +1692,342 @@ def plan_log_details(db: sqlite3.Connection, job_id: int) -> dict[str, Any]:
     return {"ok": True, "job": item, "events": events}
 
 
+def _product_log_sources(db: sqlite3.Connection, tables: set[str]) -> str:
+    # Older databases may have publication receipts before the material/plan tables existed.
+    queue = """SELECT id,account_id,product_id,product_name,platform_status,
+        published_at,updated_at,screenshot_path FROM publish_queue""" if "publish_queue" in tables else """
+        SELECT NULL id,NULL account_id,'' product_id,'' product_name,'' platform_status,
+               NULL published_at,NULL updated_at,'' screenshot_path WHERE 0"""
+    if "qianchuan_plan_jobs" in tables:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(qianchuan_plan_jobs)")}
+        principal = "p.principal_account_id" if "principal_account_id" in columns else "NULL"
+        strategy = "p.strategy_snapshot_json" if "strategy_snapshot_json" in columns else "'{}'"
+        last_event = """(SELECT MAX(e.created_at) FROM qianchuan_plan_events e
+            WHERE e.plan_job_id=p.id)""" if "qianchuan_plan_events" in tables else "NULL"
+        plan = f"""SELECT p.id,p.publish_queue_id,p.account_id,p.qianchuan_account_id,
+            {principal} principal_account_id,p.advertiser_id,p.product_id,p.product_name,
+            p.status,p.reason,p.remote_plan_id,{strategy} strategy_json,p.created_at,MAX(p.updated_at,
+            COALESCE({last_event},'')) updated_at FROM qianchuan_plan_jobs p"""
+    else:
+        plan = """SELECT NULL id,NULL publish_queue_id,NULL account_id,NULL qianchuan_account_id,
+            NULL principal_account_id,'' advertiser_id,'' product_id,'' product_name,
+            '' status,'' reason,'' remote_plan_id,'{}' strategy_json,NULL created_at,NULL updated_at WHERE 0"""
+    if "post_publish_material_runs" in tables:
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(post_publish_material_runs)")}
+        binding = [name if name in columns else f"NULL AS {name}"
+                   for name in ("qianchuan_account_id", "principal_account_id", "advertiser_id")]
+        runs = f"""SELECT publish_queue_id,account_id,product_id,status,reason,asset_ids_json,
+            updated_at,{','.join(binding)} FROM post_publish_material_runs"""
+    else:
+        runs = """SELECT NULL publish_queue_id,NULL account_id,'' product_id,'' status,'' reason,
+            '[]' asset_ids_json,NULL updated_at,NULL qianchuan_account_id,
+            NULL principal_account_id,'' advertiser_id WHERE 0"""
+    return f"""WITH queue AS ({queue}), plans AS ({plan}), runs AS ({runs}),
+        receipts AS (
+            SELECT remote_plan_id,COUNT(*) receipt_count FROM plans
+            WHERE status='published' AND remote_plan_id<>'' GROUP BY remote_plan_id
+        ), joined_queue AS (
+            SELECT q.*,r.status run_status,r.reason run_reason,r.asset_ids_json,r.updated_at run_at,
+                   r.qianchuan_account_id,r.principal_account_id,COALESCE(r.advertiser_id,'') advertiser_id
+            FROM queue q LEFT JOIN runs r ON r.publish_queue_id=q.id
+                AND r.account_id=q.account_id AND r.product_id=q.product_id
+        ), product_logs AS (
+            SELECT p.id plan_id,p.publish_queue_id,p.account_id,p.product_id,
+                COALESCE(NULLIF(p.product_name,''), q.product_name,'') product_name,
+                p.qianchuan_account_id,p.principal_account_id,p.advertiser_id,
+                p.status plan_status,p.reason plan_reason,p.remote_plan_id,p.strategy_json,
+                COALESCE(receipts.receipt_count,0) receipt_count,
+                receipt.platform_status,receipt.published_at,receipt.updated_at queue_at,
+                receipt.screenshot_path queue_screenshot,p.created_at,
+                p.updated_at plan_at,q.run_status,q.run_reason,q.asset_ids_json,q.run_at
+            FROM plans p LEFT JOIN receipts ON receipts.remote_plan_id=p.remote_plan_id
+            LEFT JOIN queue receipt ON receipt.id=p.publish_queue_id
+                AND receipt.account_id=p.account_id AND receipt.product_id=p.product_id
+            LEFT JOIN joined_queue q ON q.id=receipt.id
+                AND q.account_id=p.account_id AND q.product_id=p.product_id
+                AND (COALESCE(q.qianchuan_account_id,0)=0 OR (q.qianchuan_account_id=p.qianchuan_account_id
+                    AND q.principal_account_id IS p.principal_account_id AND q.advertiser_id=p.advertiser_id))
+            UNION ALL
+            SELECT NULL,q.id,q.account_id,q.product_id,q.product_name,q.qianchuan_account_id,
+                   q.principal_account_id,q.advertiser_id,'','','','{{}}',0,q.platform_status,q.published_at,
+                   q.updated_at,q.screenshot_path,COALESCE(NULLIF(q.published_at,''),q.updated_at),NULL,q.run_status,q.run_reason,q.asset_ids_json,q.run_at
+            FROM joined_queue q
+            WHERE q.platform_status='published' AND q.product_id<>''
+              AND NOT EXISTS (SELECT 1 FROM plans p WHERE p.publish_queue_id=q.id
+                AND p.account_id=q.account_id AND p.product_id=q.product_id
+                AND (COALESCE(q.qianchuan_account_id,0)=0 OR (q.qianchuan_account_id=p.qianchuan_account_id
+                    AND q.principal_account_id IS p.principal_account_id AND q.advertiser_id=p.advertiser_id)))
+        )"""
+
+
+def _product_log_uploads(db: sqlite3.Connection, sources: str, params: list[Any],
+                         tables: set[str]) -> dict[tuple, list[sqlite3.Row]]:
+    if "qianchuan_upload_jobs" not in tables:
+        return {}
+    columns = {row["name"] for row in db.execute("PRAGMA table_info(qianchuan_upload_jobs)")}
+    if "advertiser_id" not in columns:
+        return {}
+    principal = "u.principal_account_id" if "principal_account_id" in columns else "NULL"
+    rows = db.execute(sources + f""", scopes AS (
+        SELECT DISTINCT account_id,product_id,qianchuan_account_id,principal_account_id,advertiser_id
+        FROM logs WHERE qianchuan_account_id>0 AND advertiser_id<>''
+    )
+    SELECT s.*,u.id,u.asset_id,u.status,u.remote_material_id,u.error_message,u.failure_stage,
+           u.screenshot_path,u.updated_at
+    FROM scopes s JOIN qianchuan_upload_jobs u ON u.account_id=s.account_id
+        AND u.product_id=s.product_id AND u.qianchuan_account_id=s.qianchuan_account_id
+        AND {principal} IS s.principal_account_id AND u.advertiser_id=s.advertiser_id
+    ORDER BY u.updated_at,u.id""", params)
+    grouped: dict[tuple, list[sqlite3.Row]] = {}
+    for row in rows:
+        grouped.setdefault(_product_log_scope(row), []).append(row)
+    return grouped
+
+
+def _product_log_scope(row: sqlite3.Row) -> tuple:
+    return tuple(row[key] for key in ("account_id", "product_id", "qianchuan_account_id",
+                                      "principal_account_id", "advertiser_id"))
+
+
+def _product_log_item(row: sqlite3.Row, uploads: list[sqlite3.Row], review_reason: str = "") -> dict[str, Any]:
+    receipt = str(row["remote_plan_id"] or "")
+    plan_status = row["plan_status"]
+    if plan_status == "published" and not (re.fullmatch(r"[0-9]{8,20}", receipt) and row["receipt_count"] == 1):
+        plan_status = "needs_review"
+    confirmed = list(dict.fromkeys(
+        u["remote_material_id"] for u in uploads if u["status"] == "succeeded"
+        and re.fullmatch(r"[0-9]{8,20}", u["remote_material_id"] or "")
+    ))
+    issues = [u for u in uploads if u["status"] in {"needs_review", "failed", "rejected_quality"}
+              or (u["status"] == "succeeded" and u["remote_material_id"] not in confirmed)]
+    review_count = sum(u["status"] in {"needs_review", "succeeded"} for u in issues)
+    queued_count = sum(u["status"] == "queued" for u in uploads)
+    uploading_count = sum(u["status"] == "uploading" for u in uploads)
+    pending_count = queued_count + uploading_count
+    upload_issues: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for issue in reversed(issues):
+        state = "needs_review" if issue["status"] in {"needs_review", "succeeded"} else "failed"
+        step = issue["failure_stage"] or ""
+        reason = issue["error_message"] or ("上传回执待核查" if state == "needs_review" else "上传未完成")
+        group = upload_issues.setdefault((state, step, reason), {
+            "status": state, "stage": step, "reason": reason, "count": 0, "screenshotPath": "",
+        })
+        group["count"] += 1
+        group["screenshotPath"] = group["screenshotPath"] or issue["screenshot_path"] or ""
+    issue_groups = sorted(upload_issues.values(), key=lambda issue: issue["status"] != "needs_review")
+    upload_reason = issue_groups[0]["reason"] if issue_groups else ""
+    upload_status = ("needs_review" if review_count else "failed" if issues else
+                     "running" if uploading_count else
+                     "waiting" if pending_count or not confirmed else "complete")
+    try:
+        run_assets = json.loads(row["asset_ids_json"] or "[]")
+    except (TypeError, ValueError):
+        run_assets = []
+    assets = {u["asset_id"] for u in uploads if u["asset_id"] > 0}
+    if isinstance(run_assets, list):
+        assets.update(asset for asset in run_assets if type(asset) is int and asset > 0)
+    downloaded = max(len(assets), row["download_count"] or 0)
+    run_status = row["run_status"]
+    download_reason = row["run_reason"] or row["download_error"] or ""
+    if run_status in {"failed_query", "failed_download"} or row["download_status"] == "failed":
+        download_status = "partial" if downloaded else "failed"
+    elif run_status in {"blocked_auth", "blocked_binding", "disabled"}:
+        download_status = "blocked"
+    elif run_status == "needs_review":
+        download_status = "needs_review"
+    elif run_status in {"needs_fill", "candidate_exhausted", "skipped_no_video"}:
+        download_status = "partial" if downloaded else "waiting"
+    elif run_status == "running" or row["download_status"] == "running":
+        download_status = "running"
+    else:
+        download_status = "complete" if downloaded else "waiting"
+
+    if row["plan_id"] and download_status == "waiting" and not uploads:
+        try:
+            strategy = json.loads(row["strategy_json"] or "{}")
+        except (TypeError, ValueError):
+            strategy = {}
+        if isinstance(strategy, dict) and strategy.get("video_source") in {"smart", "my_video"}:
+            download_status = upload_status = "not_required"
+        elif row["plan_status"] == "published":
+            download_status = upload_status = "unknown"
+
+    plan_reason = row["plan_reason"] or ""
+    if row["plan_status"] == "published" and plan_status == "needs_review":
+        plan_reason = "计划回执缺少有效且唯一的千川计划 ID"
+    elif not row["plan_id"] and review_reason and not pending_count and not issues:
+        plan_status, plan_reason = "awaiting_review", review_reason
+    douyin_status = "complete" if row["platform_status"] == "published" else "unknown"
+    if row["plan_id"]:
+        stage, status, reason = "plan", plan_status, plan_reason
+    elif upload_status in {"needs_review", "failed", "running"} or pending_count:
+        stage, status, reason = "upload", upload_status, upload_reason or (
+            f"{uploading_count} 条正在上传或回读素材 ID" if uploading_count else f"{queued_count} 条素材在上传队列"
+        )
+    elif plan_status == "awaiting_review":
+        stage, status, reason = "plan", plan_status, plan_reason
+    elif confirmed:
+        stage, status, reason = "plan", "waiting", "已回读素材 ID，等待建计划条件满足"
+    elif download_status == "complete":
+        stage, status, reason = "upload", "waiting", "本地已有素材，等待加入千川上传队列"
+    else:
+        stage, status, reason = "download", download_status, download_reason or "等待素材准备"
+
+    return {
+        "key": f"plan:{row['plan_id']}" if row["plan_id"] else f"queue:{row['publish_queue_id']}",
+        "planId": row["plan_id"], "publishQueueId": row["publish_queue_id"],
+        "accountId": row["account_id"], "accountName": row["account_name"],
+        "productId": row["product_id"], "productName": row["product_name"],
+        "advertiserId": row["advertiser_id"], "remotePlanId": receipt if plan_status == "published" else "",
+        "publishedAt": row["published_at"], "updatedAt": max(
+            row["queue_at"] or "", row["run_at"] or "", row["plan_at"] or "",
+            row["download_at"] or "", uploads[-1]["updated_at"] if uploads else ""),
+        "stage": stage, "status": status, "reason": reason,
+        "stages": {"douyin": douyin_status, "download": download_status, "upload": upload_status,
+                   "plan": plan_status or "waiting"},
+        "downloaded": downloaded, "downloadTarget": row["download_target"] or 0,
+        "downloadReason": download_reason, "uploadReason": upload_reason, "uploadIssues": issue_groups,
+        "planReason": plan_reason,
+        "uploadSummary": {"total": len(uploads), "succeeded": len(confirmed), "needsReview": review_count,
+                          "failed": len(issues) - review_count, "pending": pending_count,
+                          "queued": queued_count, "uploading": uploading_count,
+                          "remoteMaterialIds": confirmed},
+    }
+
+
+def _product_log_details(db: sqlite3.Connection, item: dict[str, Any], row: sqlite3.Row,
+                         uploads: list[sqlite3.Row], tables: set[str]) -> dict[str, Any]:
+    events: list[dict[str, Any]] = []
+    if row["platform_status"] == "published":
+        events.append({"id": "douyin", "stage": "douyin", "status": "complete",
+                       "message": "抖音已确认发布", "created_at": row["published_at"] or row["queue_at"],
+                       "screenshot_path": row["queue_screenshot"]})
+    if row["run_status"] and "post_publish_material_events" in tables:
+        for event in db.execute("""SELECT id,stage,status,reason,created_at
+            FROM post_publish_material_events WHERE publish_queue_id=? ORDER BY id DESC LIMIT 100""",
+                                (row["publish_queue_id"],)):
+            events.append({**dict(event), "id": f"material:{event['id']}", "stage": "download",
+                           "step": event["stage"], "message": event["reason"]})
+    if "qianchuan_upload_events" in tables and uploads:
+        # Upload records were already restricted to the exact saved target.
+        upload_ids = json.dumps([upload["id"] for upload in uploads])
+        for event in db.execute("""SELECT id,job_id,stage,outcome,reason,screenshot_path,created_at
+            FROM qianchuan_upload_events WHERE job_id IN (SELECT value FROM json_each(?))
+            ORDER BY created_at DESC,id DESC LIMIT 100""", (upload_ids,)):
+            events.append({**dict(event), "id": f"upload:{event['id']}", "stage": "upload",
+                           "step": event["stage"], "status": event["outcome"], "message": event["reason"]})
+    for upload in [u for u in uploads if u["error_message"] or u["screenshot_path"]][-20:]:
+        events.append({"id": f"upload-result:{upload['id']}", "job_id": upload["id"],
+                       "stage": "upload", "step": upload["failure_stage"], "status": upload["status"],
+                       "message": upload["error_message"], "screenshot_path": upload["screenshot_path"],
+                       "created_at": upload["updated_at"]})
+    plan = None
+    if row["plan_id"]:
+        plan = dict(db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (row["plan_id"],)).fetchone())
+        if "qianchuan_plan_events" in tables:
+            for event in db.execute("""SELECT * FROM qianchuan_plan_events WHERE plan_job_id=?
+                ORDER BY created_at,id""", (row["plan_id"],)):
+                events.append({**dict(event), "id": f"plan:{event['id']}", "stage": "plan",
+                               "step": event["stage"]})
+    events.sort(key=lambda event: event["created_at"] or "", reverse=True)
+    return {"ok": True, "item": item, "plan": plan, "events": events}
+
+
+def product_plan_logs(db: sqlite3.Connection, args: argparse.Namespace) -> dict[str, Any]:
+    tables = {row["name"] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    sources = _product_log_sources(db, tables)
+    filters: list[str] = []
+    params: list[Any] = []
+    for column, value in (("plan_id", args.id), ("account_id", args.account_id),
+                          ("qianchuan_account_id", args.qianchuan_account_id)):
+        if value:
+            filters.append(f"{column}=?")
+            params.append(value)
+    if args.publish_queue_id:
+        filters.append("publish_queue_id=? AND plan_id IS NULL")
+        params.append(args.publish_queue_id)
+    if args.log_keyword:
+        filters.append("(instr(product_id,?)>0 OR instr(lower(product_name),lower(?))>0)")
+        params.extend([args.log_keyword] * 2)
+    for operator, value in ((">=", args.start_date), ("<=", args.end_date)):
+        if value:
+            filters.append(f"substr(created_at,1,10){operator}?")
+            params.append(value)
+    where = " WHERE " + " AND ".join(filters) if filters else ""
+    sources += ", logs AS (SELECT * FROM product_logs" + where + ")"
+    accounts = " LEFT JOIN accounts a ON a.id=l.account_id" if "accounts" in tables else ""
+    name = "COALESCE(a.name,'')" if accounts else "''"
+    cart = "baiying_cart_video_downloads"
+    download = (f" LEFT JOIN {cart} d ON d.account_id=l.account_id AND d.product_id=l.product_id"
+                if cart in tables else "")
+    download_fields = ("d.status,d.available_count,d.target_count,d.error,d.updated_at" if download
+                       else "NULL,NULL,NULL,NULL,NULL").split(",")
+    fields = ", ".join(f"{value} AS download_{key}" for value, key in
+                       zip(download_fields, ("status", "count", "target", "error", "at")))
+    rows = db.execute(sources + f""" SELECT l.*,{name} account_name,{fields} FROM logs l
+        {accounts} {download}""", params).fetchall()
+    uploads = _product_log_uploads(db, sources, params, tables) if rows else {}
+    settings_columns = {column["name"] for column in db.execute("PRAGMA table_info(qianchuan_plan_settings)")}
+    review_settings = {
+        setting["qianchuan_account_id"]: dict(setting) for setting in db.execute(
+            "SELECT * FROM qianchuan_plan_settings WHERE review_before_publish=1")
+        if setting["video_source"] in UPLOAD_SOURCES
+    } if {"review_before_publish", "video_source"}.issubset(settings_columns) else {}
+    if review_settings:
+        upload_columns = {column["name"] for column in db.execute("PRAGMA table_info(qianchuan_upload_jobs)")}
+        required = {"principal_account_id", "review_status", "material_evaluation"}
+        if not required.issubset(upload_columns):
+            review_settings.clear()
+
+    def build_item(row: sqlite3.Row, jobs: list[sqlite3.Row]) -> dict[str, Any]:
+        review_reason = ""
+        settings = review_settings.get(row["qianchuan_account_id"])
+        if not row["plan_id"] and settings and any(job["status"] == "succeeded" for job in jobs):
+            account_id, product_id, qc_id, principal_id, advertiser_id = _product_log_scope(row)
+            try:
+                saved_target = _account_target_snapshot(db, account_id, qc_id, advertiser_id)
+            except (ValueError, sqlite3.OperationalError):
+                saved_target = None
+            if saved_target == (principal_id, advertiser_id):
+                try:
+                    _, reason, _ = plan_materials(db, account_id, qc_id, product_id, settings)
+                except sqlite3.OperationalError:
+                    reason = ""  # Historical schemas can lack audit prerequisites.
+                if reason.startswith(REVIEW_RESULT_WAIT):
+                    review_reason = reason
+        return _product_log_item(row, jobs, review_reason)
+
+    if args.id or args.publish_queue_id:
+        if not rows:
+            raise ValueError("该商品日志已更新，请刷新列表")
+        row = rows[0]
+        jobs = uploads.get(_product_log_scope(row), [])
+        return _product_log_details(db, build_item(row, jobs), row, jobs, tables)
+
+    items = [build_item(row, uploads.get(_product_log_scope(row), [])) for row in rows]
+    matching_statuses = {"waiting", "awaiting_review"} if args.status == "waiting" else {args.status}
+    items = [item for item in items if (not args.log_stage or args.log_stage == item["stage"])
+             and (not args.status or item["status"] in matching_statuses)]
+    items.sort(key=lambda item: (item["updatedAt"], item["publishQueueId"], item["planId"] or 0), reverse=True)
+    account_options = [dict(row) for row in db.execute(
+        "SELECT id accountId,name accountName FROM accounts ORDER BY name,id")] if accounts else []
+    page = items[args.offset:args.offset + args.limit]
+    for item in page:
+        item["uploadSummary"].pop("remoteMaterialIds")
+    return {"ok": True, "items": page, "total": len(items), "accountOptions": account_options}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, default=Path(DEFAULT_DB_PATH))
-    parser.add_argument("command", choices=["settings", "set-settings", "sync", "candidates", "create-manual", "jobs", "logs", "claim", "finish", "defer", "recover", "retry-blocked", "resolve-present", "resolve-absent", "sync-supplements", "supplement-jobs", "supplement-preflight", "set-supplement-enabled", "claim-supplement", "finish-supplement", "schedule-context", "save-schedule", "cancel-schedule", "sync-schedules", "schedule-preflight", "material-preflight", "automatic-material-jobs", "pause-schedule"])
+    parser.add_argument("command", choices=["settings", "set-settings", "sync", "candidates", "create-manual", "jobs", "logs", "claim", "finish", "defer", "recover", "retry-blocked", "resolve-present", "resolve-absent", "sync-supplements", "supplement-jobs", "supplement-preflight", "set-supplement-enabled", "claim-supplement", "finish-supplement", "schedule-context", "save-schedule", "cancel-schedule", "sync-schedules", "schedule-preflight", "material-preflight", "release-preflight", "automatic-material-jobs", "pause-schedule"])
     parser.add_argument("--scheduled-at", default="")
     parser.add_argument("--confirmation-json", default="{}")
     parser.add_argument("--expected-scheduled-at", default="")
     parser.add_argument("--strategy-json", default="{}")
     parser.add_argument("--expected-strategy-json", default="")
+    parser.add_argument("--single-product", action="store_true")
+    parser.add_argument("--material-wait", action="store_true")
     parser.add_argument("--scheduled-only", action="store_true")
     parser.add_argument("--account-id", type=int, default=0)
     parser.add_argument("--publish-queue-id", type=int, default=0)
@@ -1626,6 +2054,9 @@ def main() -> int:
     parser.add_argument("--reason", default="")
     parser.add_argument("--screenshot-path", default="")
     parser.add_argument("--selected-material-ids-json", default="[]")
+    parser.add_argument("--product-logs", action="store_true")
+    parser.add_argument("--log-keyword", default="")
+    parser.add_argument("--log-stage", choices=("", "douyin", "download", "upload", "plan"), default="")
     parser.add_argument("--start-date", default="")
     parser.add_argument("--end-date", default="")
     args = parser.parse_args()
@@ -1633,6 +2064,14 @@ def main() -> int:
         max_limit = 10000 if args.command in ("jobs", "logs") and not args.due_only else 200
         if args.offset < 0 or not 1 <= args.limit <= max_limit:
             raise ValueError("任务列表分页参数无效")
+        if args.command == "logs" and args.product_logs:
+            if not args.db.is_file() and not (args.id or args.publish_queue_id):
+                return emit({"ok": True, "items": [], "total": 0, "accountOptions": []})
+            uri = args.db.resolve().as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=15)) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("BEGIN")
+                return emit(product_plan_logs(db, args))
         with connect(args.db) as db:
             ensure_schema(db)
             if args.command == "settings":
@@ -1660,6 +2099,11 @@ def main() -> int:
             elif args.command == "schedule-preflight":
                 with db:
                     result = schedule_preflight(db, args.id)
+            elif args.command == "release-preflight":
+                row = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=? AND status='ready'", (args.id,)).fetchone()
+                reason = (plan_release_wait(db, row, single_product=args.single_product) if row else
+                          "计划任务已变化，请刷新后重新确认")
+                result = {"ok": True, "ready": not reason, "reason": reason}
             elif args.command == "material-preflight":
                 row = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (args.id,)).fetchone()
                 reason = ""
@@ -1771,9 +2215,10 @@ def main() -> int:
                 result = {"ok": True, "rows": [dict(r) for r in db.execute(query, [*filters, args.offset])]}
             elif args.command == "claim":
                 result = claim(db, args.id, args.expected_daily_budget_yuan,
-                               args.expected_scheduled_at, args.expected_strategy_json)
+                               args.expected_scheduled_at, args.expected_strategy_json,
+                               single_product=args.single_product)
             elif args.command == "defer":
-                result = defer(db, args.id, args.reason)
+                result = defer(db, args.id, args.reason, material_wait=args.material_wait)
             elif args.command == "supplement-preflight":
                 result = {"ok": True, "job": dict(check_supplement(db, args.id, args.session_started_at))}
             elif args.command == "claim-supplement":
@@ -1801,6 +2246,8 @@ def main() -> int:
                 result = {"ok": True, "recovered": changed, "supplementsRecovered": supplements}
             elif args.command in ("retry-blocked", "resolve-present", "resolve-absent"):
                 with db:
+                    if not db.in_transaction:
+                        db.execute("BEGIN IMMEDIATE")
                     row = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (args.id,)).fetchone()
                     if not row:
                         raise ValueError("计划任务不存在")
@@ -1821,9 +2268,13 @@ def main() -> int:
                         if args.command == "resolve-present":
                             if not re.fullmatch(r"\d{8,20}", args.remote_plan_id):
                                 raise ValueError("请填写千川页面核实的计划 ID")
+                            if receipt_conflicts(db, args.id, args.remote_plan_id):
+                                raise ValueError("该计划 ID 已被其他任务登记，请核对平台回执")
                             status, remote_id = "published", args.remote_plan_id
                         else:
                             status, remote_id = "ready", ""
+                            db.execute("""UPDATE qianchuan_plan_jobs SET submit_attempted=0,creation_source='manual'
+                                WHERE id=?""", (args.id,))
                     db.execute("""UPDATE qianchuan_plan_jobs SET status=?,remote_plan_id=?,
                         reason=?,applied_material_ids_json=CASE WHEN ?='published'
                             AND selected_material_ids_json<>'[]' THEN selected_material_ids_json
@@ -1851,7 +2302,7 @@ def main() -> int:
                 if observed_ids is not None and not isinstance(observed_ids, list):
                     raise ValueError("原计划素材回执格式无效")
                 result = finish_supplement(db, args.id, args.status, bool(args.submit_attempted),
-                                           args.reason, args.screenshot_path, observed_ids)
+                                           args.reason, args.screenshot_path, observed_ids, args.remote_plan_id)
             else:
                 result = finish(db, args.id, args.status, bool(args.submit_attempted),
                                 args.remote_plan_id, args.reason, args.screenshot_path,

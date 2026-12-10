@@ -12,13 +12,14 @@ import sys
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import db
 import baiying_cache
 import publish_queue
 import qianchuan_plan as plan
 import qianchuan_upload
+import qianchuan_plan_supplement_browser as supplement_browser
 from qianchuan_plan_browser import plan_id_in_list_text
 
 
@@ -132,6 +133,7 @@ class QianchuanPlanTests(unittest.TestCase):
                                                  (job["id"],)).fetchone()[0], 5)
 
     def test_scheduler_lists_old_ready_jobs_and_due_supplements(self) -> None:
+        self.bind_plan_principal()
         plan.save_settings(self.connection, self.qc_id, 50, "my_video", True, True, True, False)
         for number in range(205):
             self.add_published(str(7000000000000000000 + number), "2099-01-01T00:00:00")
@@ -265,58 +267,207 @@ class QianchuanPlanTests(unittest.TestCase):
         details = plan.plan_log_details(self.connection, job_id)
         self.assertEqual(details["job"]["upload_summary"]["lastFailure"], "file_input: 提交结果不明确")
 
-    def test_next_day_material_is_added_to_original_plan_once(self) -> None:
-        plan.save_settings(self.connection, self.qc_id, 50, "uploaded", True, True, True, False)
+    def bind_plan_principal(self) -> str:
+        clock = db.now_text()
+        advertiser_id = self.connection.execute(
+            "SELECT qc_id FROM qianchuan_accounts WHERE id=?", (self.qc_id,)
+        ).fetchone()[0]
+        self.principal_id = int(self.connection.execute(
+            "INSERT INTO qianchuan_principal_accounts(name,created_at,updated_at) VALUES (?,?,?)",
+            ("隔离主体", clock, clock)
+        ).lastrowid)
+        self.connection.execute("UPDATE accounts SET qianchuan_id=?,qianchuan_principal_id=? WHERE id=?",
+                                (advertiser_id, self.principal_id, self.account_id))
+        self.connection.commit()
+        return advertiser_id
+
+    def prepare_supplement_plan(self, mounted: int, uploads: int, *, video_source: str = "uploaded",
+                                completed_at: str | None = None) -> tuple[int, list[str]]:
+        advertiser_id = self.bind_plan_principal()
+        plan.save_settings(self.connection, self.qc_id, 50, video_source, True, True, True, False)
         product_id = "4444444444444444444"
         self.add_published(product_id, "2099-01-01T00:00:00")
-        self.connection.execute(
-            "INSERT INTO qianchuan_quota_groups(name,created_at) VALUES (?,?)",
-            ("隔离额度组", db.now_text()),
-        )
         group_id = int(self.connection.execute(
-            "SELECT id FROM qianchuan_quota_groups WHERE name=?", ("隔离额度组",)
-        ).fetchone()[0])
-        material_ids = ["7700000000000000001", "7700000000000000002"]
+            "INSERT INTO qianchuan_quota_groups(name,created_at) VALUES (?,?)", ("隔离额度组", db.now_text())
+        ).lastrowid)
+        material_ids = [str(7700000000000000000 + index) for index in range(1, uploads + 1)]
+        completed_at = completed_at or (datetime.now() - timedelta(days=2)).isoformat(timespec="seconds")
         for asset_id, material_id in enumerate(material_ids, start=1):
             self.connection.execute("""INSERT INTO qianchuan_upload_jobs
-                (asset_id,account_id,qianchuan_account_id,quota_group_id,product_id,
-                 file_path,material_name,status,scheduled_date,remote_material_id,
-                 created_at,completed_at,updated_at)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (asset_id, self.account_id, self.qc_id, group_id, product_id,
-                 f"D:/isolated/{asset_id}.mp4", f"{asset_id}.mp4", "succeeded",
-                 datetime.now().date().isoformat(), material_id,
-                 db.now_text(), db.now_text(), db.now_text()),
-            )
+                (asset_id,account_id,qianchuan_account_id,principal_account_id,advertiser_id,quota_group_id,product_id,
+                 file_path,material_name,status,scheduled_date,remote_material_id,created_at,completed_at,updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (asset_id, self.account_id, self.qc_id, self.principal_id, advertiser_id, group_id, product_id,
+                 f"D:/isolated/{asset_id}.mp4", f"{asset_id}.mp4", "succeeded", completed_at[:10], material_id,
+                 completed_at, completed_at, completed_at))
         self.connection.commit()
         self.assertEqual(plan.sync(self.connection)["created"], 1)
-        job_id = int(self.connection.execute("SELECT id FROM qianchuan_plan_jobs").fetchone()[0])
-        plan.claim(self.connection, job_id)
+        job = self.connection.execute("SELECT * FROM qianchuan_plan_jobs").fetchone()
+        job_id = int(job["id"])
+        plan.claim(self.connection, job_id, 50, expected_strategy_json=job["strategy_snapshot_json"], single_product=True)
+        self.remote_plan = "1880000000000001"
         plan.finish(self.connection, job_id, "published", True,
-                    remote_id="1880000000000001", selected_material_ids=[material_ids[0]])
-        self.assertEqual(plan.sync_supplements(self.connection)["created"], 1)
-        self.assertEqual(plan.sync_supplements(self.connection)["created"], 0)
-        supplement = self.connection.execute(
-            "SELECT * FROM qianchuan_plan_supplements"
-        ).fetchone()
-        self.assertEqual(supplement["remote_material_id"], material_ids[1])
-        self.assertGreater(datetime.fromisoformat(supplement["scheduled_at"]), datetime.now())
-        with self.assertRaisesRegex(ValueError, "未到期"):
-            plan.claim_supplement(self.connection, int(supplement["id"]))
-        self.connection.execute(
-            "UPDATE qianchuan_plan_supplements SET scheduled_at=? WHERE id=?",
-            ((datetime.now() - timedelta(minutes=1)).isoformat(timespec="seconds"), supplement["id"]),
-        )
+                    remote_id=self.remote_plan, selected_material_ids=material_ids[:mounted])
+        return job_id, material_ids
+
+    def supplement_plan(self, job_id: int):
+        return self.connection.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone()
+
+    def first_supplement(self) -> int:
+        plan.sync_supplements(self.connection)
+        return int(self.connection.execute(
+            "SELECT id FROM qianchuan_plan_supplements WHERE status='scheduled' ORDER BY id LIMIT 1"
+        ).fetchone()[0])
+
+    def test_supplement_respects_latest_upload_at_exactly_24_hours(self) -> None:
+        initial = "2026-11-08T20:25:00"
+        parent, ids = self.prepare_supplement_plan(1, 2, completed_at=initial)
+        latest = "2026-11-09T01:12:30"
+        self.connection.execute("UPDATE qianchuan_upload_jobs SET completed_at=? WHERE remote_material_id=?", (latest, ids[1]))
         self.connection.commit()
-        plan.claim_supplement(self.connection, int(supplement["id"]))
-        plan.finish_supplement(self.connection, int(supplement["id"]), "applied", True)
-        applied = self.connection.execute(
-            "SELECT applied_material_ids_json FROM qianchuan_plan_jobs WHERE id=?", (job_id,)
-        ).fetchone()[0]
-        self.assertEqual(json.loads(applied), material_ids)
+        task = self.first_supplement()
+        expected = "2026-11-10T01:12:30"
+        with patch.object(plan, "now_text", return_value="2026-11-10T01:12:29"):
+            self.assertEqual(plan._supplement_progress(self.connection, self.supplement_plan(parent))["eligibleAt"], expected)
+            with self.assertRaisesRegex(ValueError, "未到期"):
+                plan.claim_supplement(self.connection, task)
+        with patch.object(plan, "now_text", return_value=expected):
+            claimed = plan.claim_supplement(self.connection, task)
+        self.assertEqual(claimed["job"]["scheduled_at"], expected)
+        self.assertEqual(plan.supplement_due_at("2026-11-08T20:25:00"), "2026-11-09T20:25:00")
+
+    def test_supplement_appends_only_two_from_eight_to_ten(self) -> None:
+        parent, ids = self.prepare_supplement_plan(8, 12)
+        self.assertEqual(plan.sync_supplements(self.connection)["created"], 2)
+        self.assertEqual(plan.sync_supplements(self.connection)["created"], 0)
+        tasks = self.connection.execute(
+            "SELECT id,remote_material_id FROM qianchuan_plan_supplements ORDER BY id"
+        ).fetchall()
+        self.assertEqual([row["remote_material_id"] for row in tasks], ids[8:10])
+        for index, task in enumerate(tasks, start=9):
+            plan.claim_supplement(self.connection, task["id"])
+            result = plan.finish_supplement(self.connection, task["id"], "applied", True,
+                                            observed_ids=ids[:index], observed_plan_id=self.remote_plan)
+            self.assertEqual(result["job"]["status"], "applied")
+        row = self.supplement_plan(parent)
+        self.assertEqual(json.loads(row["applied_material_ids_json"]), ids[:10])
+        self.assertEqual(row["remote_plan_id"], self.remote_plan)
+        self.assertEqual(plan._supplement_progress(self.connection, row)["state"], "complete")
         self.assertEqual(plan.sync_supplements(self.connection)["created"], 0)
         with self.assertRaisesRegex(ValueError, "状态已改变"):
-            plan.finish_supplement(self.connection, int(supplement["id"]), "applied", True)
+            plan.finish_supplement(self.connection, tasks[0]["id"], "applied", True,
+                                   observed_ids=ids[:9], observed_plan_id=self.remote_plan)
+
+    def test_supplement_missing_or_wrong_plan_receipt_stays_for_review(self) -> None:
+        parent, ids = self.prepare_supplement_plan(8, 10)
+        task = self.first_supplement()
+        plan.claim_supplement(self.connection, task)
+        result = plan.finish_supplement(self.connection, task, "applied", True)
+        self.assertEqual(result["job"]["status"], "needs_review")
+        self.assertEqual(json.loads(self.supplement_plan(parent)["applied_material_ids_json"]), ids[:8])
+        self.assertEqual(plan._supplement_progress(self.connection, self.supplement_plan(parent))["state"], "needs_review")
+        with self.assertRaisesRegex(ValueError, "未到期或状态已改变"):
+            plan.claim_supplement(self.connection, task)
+
+    def test_supplement_rejects_receipt_from_another_remote_plan(self) -> None:
+        parent, ids = self.prepare_supplement_plan(1, 2)
+        task = self.first_supplement()
+        plan.claim_supplement(self.connection, task)
+        result = plan.finish_supplement(self.connection, task, "applied", True,
+                                        observed_ids=ids, observed_plan_id="1880000000000002")
+        self.assertEqual(result["job"]["status"], "needs_review")
+        self.assertEqual(json.loads(self.supplement_plan(parent)["applied_material_ids_json"]), ids[:1])
+
+    def test_supplement_inventory_for_my_video_is_read_back_before_editing(self) -> None:
+        parent, _ = self.prepare_supplement_plan(0, 2, video_source="my_video")
+        task = self.first_supplement()
+        self.assertTrue(plan.claim_supplement(self.connection, task)["job"]["baseline_pending"])
+        already_mounted = ["7760000000000000001"]
+        with patch.object(supplement_browser, "sync_playwright") as pw, \
+             patch.object(supplement_browser, "read_verified_port"), \
+             patch.object(supplement_browser, "is_managed_qianchuan_profile", return_value=False), \
+             patch.object(supplement_browser, "read_verified_edit", return_value=already_mounted), \
+             patch.object(supplement_browser, "video_drawer") as drawer:
+            pw.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value.contexts = [MagicMock()]
+            result = supplement_browser.append_material(self.path, task, Path(self.temp.name), 1, Path(self.temp.name))
+            drawer.assert_not_called()
+        self.assertEqual(result["status"], "baseline_verified")
+        self.assertFalse(result["submitAttempted"])
+        plan.finish_supplement(self.connection, task, result["status"], False,
+                               observed_ids=result["observedMaterialIds"], observed_plan_id=result["remotePlanId"])
+        row = self.supplement_plan(parent)
+        self.assertEqual(json.loads(row["applied_material_ids_json"]), already_mounted)
+        self.assertFalse(plan._supplement_progress(self.connection, row)["baselinePending"])
+
+    def test_supplement_checks_switch_again_immediately_before_saving(self) -> None:
+        _, ids = self.prepare_supplement_plan(1, 2)
+        task = self.first_supplement()
+        plan.save_settings(self.connection, self.qc_id, 50, "uploaded", False, True, True, False)
+        self.assertEqual(plan.claim_supplement(self.connection, task)["job"]["status"], "scheduled")
+
+        def close_switch(*args, **kwargs):
+            plan.save_supplement_settings(self.connection, self.qc_id, False)
+            return True
+
+        with patch.object(supplement_browser, "sync_playwright") as pw, \
+             patch.object(supplement_browser, "read_verified_port"), \
+             patch.object(supplement_browser, "is_managed_qianchuan_profile", return_value=False), \
+             patch.object(supplement_browser, "read_verified_edit", return_value=ids[:1]), \
+             patch.object(supplement_browser, "check_qianchuan_task_page"), \
+             patch.object(supplement_browser, "video_drawer", side_effect=close_switch), \
+             patch.object(supplement_browser, "exact") as exact:
+            pw.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value.contexts = [MagicMock()]
+            result = supplement_browser.append_material(self.path, task, Path(self.temp.name), 1, Path(self.temp.name))
+            exact.return_value.click.assert_not_called()
+        self.assertEqual(result["status"], "deferred")
+        self.assertFalse(result["submitAttempted"])
+        self.assertIn("关闭自动补料", result["reason"])
+        restored = plan.finish_supplement(self.connection, task, result["status"], False, reason=result["reason"])
+        self.assertEqual(restored["job"]["status"], "scheduled")
+
+    def test_supplement_new_upload_during_edit_moves_due_time(self) -> None:
+        _, ids = self.prepare_supplement_plan(8, 11)
+        task = self.first_supplement()
+        first = plan.claim_supplement(self.connection, task)["job"]
+        latest = db.now_text()
+        self.connection.execute("UPDATE qianchuan_upload_jobs SET completed_at=? WHERE remote_material_id=?", (latest, ids[-1]))
+        self.connection.commit()
+        with self.assertRaisesRegex(ValueError, "满 24 小时"):
+            plan.check_supplement(self.connection, task, appending=True)
+        restored = plan.finish_supplement(self.connection, task, "deferred", False, reason="等待最新素材上传满 24 小时")
+        self.assertEqual(restored["job"]["scheduled_at"], first["scheduled_at"])
+        plan.sync_supplements(self.connection)
+        actual = self.connection.execute("SELECT scheduled_at FROM qianchuan_plan_supplements WHERE id=?", (task,)).fetchone()[0]
+        self.assertEqual(actual, plan.supplement_due_at(latest))
+
+    def test_supplement_old_due_tasks_remain_held_after_restart(self) -> None:
+        parent, _ = self.prepare_supplement_plan(1, 2)
+        task = self.first_supplement()
+        started_at = db.now_text()
+        self.assertEqual(plan._supplement_progress(self.connection, self.supplement_plan(parent), started_at)["state"], "held")
+        with self.assertRaisesRegex(ValueError, "本次启动"):
+            plan.claim_supplement(self.connection, task, started_at)
+
+    def test_supplement_browser_saves_once_and_rereads_same_tab(self) -> None:
+        _, ids = self.prepare_supplement_plan(8, 10)
+        task = self.first_supplement()
+        plan.claim_supplement(self.connection, task)
+        with patch.object(supplement_browser, "sync_playwright") as pw, \
+             patch.object(supplement_browser, "read_verified_port"), \
+             patch.object(supplement_browser, "is_managed_qianchuan_profile", return_value=False), \
+             patch.object(supplement_browser, "check_qianchuan_task_page"), \
+             patch.object(supplement_browser, "read_verified_edit", side_effect=[ids[:8], ids[:8]]) as readback, \
+             patch.object(supplement_browser, "video_drawer", return_value=True), \
+             patch.object(supplement_browser, "exact") as exact:
+            context = MagicMock()
+            pw.return_value.__enter__.return_value.chromium.connect_over_cdp.return_value.contexts = [context]
+            result = supplement_browser.append_material(self.path, task, Path(self.temp.name), 1, Path(self.temp.name))
+            context.new_page.assert_called_once()
+            exact.return_value.click.assert_called_once()
+            self.assertEqual(readback.call_count, 2)
+            self.assertIs(readback.call_args_list[0].args[0], readback.call_args_list[1].args[0])
+        self.assertEqual(result["status"], "needs_review")
+        self.assertTrue(result["submitAttempted"])
 
     def test_created_plan_list_requires_exact_name_and_budget(self) -> None:
         name = "2026-11-08_商品全域投放_3745547582882054358"
@@ -327,13 +478,6 @@ class QianchuanPlanTests(unittest.TestCase):
         self.assertEqual(plan_id_in_list_text(body, name, 100), "")
         self.assertEqual(plan_id_in_list_text(body + "\n" + body, name, 50), "")
 
-    def test_later_upload_can_join_on_the_same_next_day(self) -> None:
-        self.assertEqual(plan.supplement_due_at("2026-11-08T20:25:00",
-                                                 "2026-11-09T21:00:00"),
-                         "2026-11-09T21:00:00")
-        self.assertEqual(plan.supplement_due_at("2026-11-08T20:25:00",
-                                                 "2026-11-08T20:10:00"),
-                         "2026-11-09T20:25:00")
 
 
 if __name__ == "__main__":

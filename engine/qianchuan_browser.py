@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import queue
 import random
 import re
+import sqlite3
+import subprocess
 import sys
+import threading
 import time
 import uuid
-from contextlib import suppress
-from dataclasses import dataclass
+from contextlib import closing, suppress
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -40,6 +44,16 @@ WRITE_ENDPOINT = re.compile(r"(?:material|creative|asset|video).*(?:create|save|
 REMOTE_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 SUCCESS_TEXT = re.compile(r"上传成功|提交成功|保存成功|创建成功")
 FAIL_TEXT = re.compile(r"上传失败|上传中断|网络异常|请求失败|操作被拦截")
+UPLOAD_TRANSFER_FAILURE = re.compile(r"上传失败|上传中断")
+UPLOAD_SPEC_REJECTION = re.compile(
+    r"(?:素材|视频)(?:的)?(?:尺寸|高度|宽度|宽高比|分辨率|码率|时长|大小|格式|编码)[^\n]{0,45}"
+    r"(?:不符合规范|不符合要求|不支持|超过限制|小于要求)[^\n]*"
+)
+BATCH_UPLOAD_ROW = """row => ({
+    text: row.innerText,
+    labels: [row, ...row.querySelectorAll('[title]')].map(el => el.getAttribute('title')).filter(Boolean),
+    done: !!row.querySelector('.oc-upload-table-name-progress-success, .ovui-progress--success')
+})"""
 CAPTCHA_TEXT = re.compile(r"请完成验证|滑动验证|安全验证|人机验证|验证码错误")
 UPLOAD_LABELS = ("点击上传", "选择视频", "上传本地视频", "上传")
 FILE_TRANSFER_LIMIT_BYTES = 50 * 1024 * 1024
@@ -234,6 +248,55 @@ def _is_account_picker(page: Any) -> bool:
     )
 
 
+def _dismiss_inefficient_plan_notice(page: Any, stage: str) -> None:
+    title = _one_visible(page.get_by_text("低效计划清理通知", exact=True))
+    if title is None:
+        return
+    panel = _one_visible(title.locator(
+        "xpath=ancestor::*[self::dialog or @role='dialog' or @aria-modal='true' "
+        "or contains(@class,'modal') or contains(@class,'dialog') "
+        "or contains(@class,'Modal') or contains(@class,'Dialog')]"
+        "[.//*[normalize-space(.)='去删除']][1]"
+    ))
+    if panel is None or not _visible_count(panel.get_by_text("去删除", exact=True)):
+        return
+
+    from playwright.sync_api import Error as PlaywrightError
+
+    error_message = "千川「低效计划清理通知」未能安全关闭，请点击通知右上角的 × 后继续"
+    try:
+        box = panel.bounding_box(timeout=2_000)
+        if box is None:
+            raise UploadStopped(error_message, stage=stage, manual=True)
+        named_buttons = panel.get_by_role(
+            "button", name=re.compile(r"^(?:关闭(?:弹窗|对话框)?|close|[×✕✖])$", re.I),
+        )
+        close_selectors = (
+            '[aria-label="关闭"],[aria-label="close" i],[title="关闭"],[title="close" i],'
+            '[class*="modal-close" i],[class*="dialog-close" i]'
+        )
+        close_icons = panel.locator(f":is({close_selectors}):not(svg, svg *, :is({close_selectors}) *)")
+        top_right = []
+        for controls in (named_buttons, close_icons):
+            for index in range(controls.count()):
+                control = controls.nth(index)
+                position = control.bounding_box(timeout=1_000)
+                if position is None:
+                    continue
+                center_x = position["x"] + position["width"] / 2 - box["x"]
+                center_y = position["y"] + position["height"] / 2 - box["y"]
+                if box["width"] * 0.75 <= center_x <= box["width"] and 0 <= center_y <= min(75, box["height"] / 3):
+                    top_right.append(control)
+            if top_right:
+                break
+        if len(top_right) != 1:
+            raise UploadStopped(error_message, stage=stage, manual=True)
+        top_right[0].click(timeout=3_500)
+        panel.wait_for(state="hidden", timeout=4_500)
+    except PlaywrightError as error:
+        raise UploadStopped(error_message, stage=stage, manual=True) from error
+
+
 def _check_page_gate(page: Any, stage: str) -> None:
     url = page.url
     if is_login_page(url):
@@ -243,6 +306,7 @@ def _check_page_gate(page: Any, stage: str) -> None:
     _check_auth_controls(page, stage)
     if _is_account_picker(page):
         raise UploadStopped("千川仍停在选择账户页面，请先进入目标广告主工作台", stage=stage, manual=True)
+    _dismiss_inefficient_plan_notice(page, stage)
 
 
 def _auth_control_issue(page: Any) -> tuple[str, str] | None:
@@ -459,6 +523,7 @@ def require_confirmed_qianchuan_workbench(context: Any, advertiser_id: str) -> A
 def check_qianchuan_task_page(page: Any, advertiser_id: str, workbench: Any | None = None) -> None:
     if workbench is None:
         _check_upload_account(page, advertiser_id)
+        _dismiss_inefficient_plan_notice(page, "account")
         return
     _check_page_gate(page, "account")
     location = urlparse(page.url)
@@ -600,26 +665,48 @@ def _set_task_page_available(page: Any, advertiser_id: str, path: str, available
     page.evaluate("([key, value]) => sessionStorage.setItem(key, value)", [TASK_PAGE_STORAGE_KEY, marker])
 
 
+def _owned_task_page_marker(page: Any) -> list | None:
+    if page.is_closed() or not is_qianchuan_page(page.url):
+        return None
+    try:
+        marker = json.loads(page.evaluate("key => sessionStorage.getItem(key)", TASK_PAGE_STORAGE_KEY) or "null")
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(marker, list) or len(marker) not in (4, 5):
+        return None
+    tab_id, advertiser, path, available = marker[:4]
+    if (not isinstance(advertiser, str) or not re.fullmatch(r"\d{8,20}", advertiser)
+            or path not in (PLAN_CREATE_PATH, PLAN_LIST_PATH) or type(available) is not bool
+            or not _task_page_matches(page, advertiser, {path, PLAN_LIST_PATH})
+            or tab_id != _browser_tab_id(page)):
+        return None
+    return marker
+
+
 def _claim_task_page(context: Any, advertiser_id: str, path: str, *, reuse: bool) -> Any:
-    """同一主体的任务已有串行锁，只接回本工具明确释放的标签。"""
+    """主体锁持有期间，仅复用本客户端已释放的任务标签。"""
     if reuse:
         from playwright.sync_api import Error as PlaywrightError
 
+        available = []
         for page in context.pages:
-            if page.is_closed() or not _task_page_matches(page, advertiser_id, {path, PLAN_LIST_PATH}):
-                continue
             try:
-                marker = page.evaluate("key => sessionStorage.getItem(key)", TASK_PAGE_STORAGE_KEY)
-                if not marker or marker != _task_page_marker(page, advertiser_id, path, available=True):
-                    continue
-                _check_page_gate(page, "navigate")
-                # 正在操作的标签在脚本意外退出后也不允许自动重用。
-                _set_task_page_available(page, advertiser_id, path, False)
-                return page
-            except PlaywrightError:
+                marker = _owned_task_page_marker(page)
+                if (marker is not None and len(marker) == 4 and marker[3] is True
+                        and not _confirmed_workbench_advertiser(page)):
+                    _check_page_gate(page, "navigate")
+                    available.append((page, marker))
+            except (PlaywrightError, UploadStopped):
                 continue
+        if available:
+            available.sort(key=lambda item: (item[1][1] != advertiser_id, item[1][2] != path))
+            page, marker = available[0]
+            _set_task_page_available(page, marker[1], marker[2], False)
+            for extra, _ in available[1:]:
+                with suppress(PlaywrightError):
+                    extra.close()
+            return page
     return context.new_page()
-
 
 def _load_task_page(page: Any, advertiser_id: str, path: str, workbench: Any | None) -> None:
     target_url = f"https://{QIANCHUAN_HOST}{path}?" + urlencode({"aavid": advertiser_id})
@@ -645,11 +732,19 @@ def _workflow_page(context: Any, tab_id: str, reuse_opened_login: bool, advertis
             if _browser_tab_id(page) == tab_id:
                 return page
         raise UploadStopped("本轮千川标签页已关闭或已离开千川，请重新开始本轮", stage="connect", manual=True)
-    confirmed = [page for page in pages if _confirmed_workbench_advertiser(page) == advertiser_id]
+    workbenches = [(page, _confirmed_workbench_advertiser(page)) for page in pages if _is_shared_workbench(page)]
+    confirmed = [page for page, active in workbenches if active == advertiser_id]
     if len(confirmed) > 1:
         raise UploadStopped("已确认的目标千川工作台不唯一，请在共享窗口核对账户", stage="account", manual=True)
     if confirmed:
         return confirmed[0]
+    previously_confirmed = [page for page, active in workbenches if active]
+    if len(previously_confirmed) == 1:
+        return previously_confirmed[0]
+    home = [page for page, _ in workbenches if urlparse(page.url).path == "/home"]
+    matching_home = [page for page in home if parse_qs(urlparse(page.url).query).get("aavid") == [advertiser_id]]
+    if matching_home or home:
+        return (matching_home or home)[0]  # URL is only a hint; the actual account card is checked next.
     if reuse_opened_login:
         landing = [page for page in pages if page.url == f"https://{QIANCHUAN_HOST}/dashboard"
                    or is_login_page(page.url) or _is_account_picker(page)]
@@ -715,7 +810,7 @@ def _upload_dialog(page: Any) -> Any:
     """优先在当前可见的添加视频弹窗/抽屉中定位上传控件。"""
     dialogs = page.get_by_role("dialog")
     visible = [dialogs.nth(index) for index in range(dialogs.count()) if dialogs.nth(index).is_visible()]
-    return visible[-1] if visible else page
+    return visible[-1] if visible else page.locator("body")
 
 
 def _open_material_area(anchor: Any, plan_page: Any, options: UploadOptions) -> None:
@@ -780,6 +875,169 @@ def _finish_task_page(page: Any | None, advertiser_id: str, path: str, *, reuse:
             page.close()
     except Exception:
         pass  # 浏览器断连或关页失败不影响已取得的回执。
+
+
+def _mark_upload_task_page(page: Any, options: UploadOptions, job_ids: list[int],
+                           diagnostic: str = "", *, confirmed: bool = False, stage: str = "") -> None:
+    marker = json.loads(_task_page_marker(page, options.advertiser_id, PLAN_CREATE_PATH, available=False))
+    marker.append({"jobs": job_ids, "diagnostic": diagnostic, "confirmed": confirmed, "stage": stage})
+    page.evaluate("([key, value]) => sessionStorage.setItem(key, value)",
+                  [TASK_PAGE_STORAGE_KEY, json.dumps(marker)])
+
+
+def _upload_task_page_idle(page: Any, *, confirmed: bool, verify_stage: bool, expected_count: int | None) -> bool:
+    """需要明确的空上传面板或确认回执，单纯没有进度条不能释放待核查页。"""
+    return page.evaluate(r"""([confirmed, verifyStage, expectedCount]) => {
+      const visible = el => el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+      const text = document.body?.innerText || '';
+      if (document.readyState !== 'complete' || /正在上传|上传中(?!断)|文件处理中|解析中/.test(text)) return false;
+      const active = [...document.querySelectorAll(
+        '[role="progressbar"],progress,.oc-upload-table-name-progress,.ovui-spin,[aria-busy="true"]'
+      )].some(el => visible(el) && !el.closest('.oc-upload-table-name-progress-success,.ovui-progress--success')
+        && !/^100\s*%$/.test(el.innerText?.trim() || ''));
+      if (active) return false;
+      if (confirmed) return true;
+      const panel = [...document.querySelectorAll('[role="dialog"],[class*="drawer"],[class*="Drawer"]')]
+        .filter(visible)
+        .filter(el => /文件名称/.test(el.innerText) && /点击上传/.test(el.innerText)).at(-1) || document.body;
+      const upload = panel?.innerText || '';
+      const uploadPanel = /上传视频/.test(text) && /文件名称/.test(upload) && /点击上传/.test(upload);
+      if (!uploadPanel) {
+        return verifyStage && /添加商品/.test(text) && /添加视频/.test(text) && !/文件名称/.test(text);
+      }
+      if (/暂无数据/.test(upload) && /已选择\s*0\s*\/\s*\d+/.test(upload)) return true;
+      const rows = [...panel.querySelectorAll('tr,[role="row"]')].filter(visible)
+        .filter(row => /\.(?:mp4|mov|webm)\b/i.test(row.innerText) ||
+          [...row.querySelectorAll('[title]')].some(el => /\.(?:mp4|mov|webm)$/i.test(el.title.trim())));
+      return (expectedCount === null ? rows.length > 0 : rows.length === expectedCount)
+        && rows.every(row => /上传失败|上传中断|上传成功|100\s*%|(?:素材|视频)[^\n]{0,45}(?:不符合规范|不符合要求|不支持|超过限制|小于要求)/.test(row.innerText)
+        || row.querySelector('.oc-upload-table-name-progress-success,.ovui-progress--success'));
+    }""", [confirmed, verify_stage, expected_count]) is True
+
+
+def _upload_transfer_in_progress(page: Any) -> bool:
+    return page.evaluate(r"""() => {
+      const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+      const panel = [...document.querySelectorAll('[role="dialog"],[class*="drawer"],[class*="Drawer"]')]
+        .filter(visible).filter(el => /文件名称|点击上传|上传视频/.test(el.innerText)).at(-1) || document.body;
+      if (!/已选择\s*\d+\s*\/|点击上传|文件名称/.test(panel.innerText)) return false;
+      return /正在上传|上传中(?!断)|文件处理中|解析中/.test(panel.innerText) ||
+        [...panel.querySelectorAll('[role="progressbar"],progress,.oc-upload-table-name-progress')]
+          .some(el => visible(el) && !el.closest('.oc-upload-table-name-progress-success,.ovui-progress--success')
+            && !/上传失败|上传中断|不符合规范|不符合要求/.test(el.closest('tr,[role="row"]')?.innerText || '')
+            && !/^100\s*%$/.test(el.innerText?.trim() || ''));
+    }""") is True
+
+
+def _upload_page_checkpoints_saved(connection: sqlite3.Connection, checkpoint_db: Path,
+                                   principal_id: int, advertiser_id: str, saved: dict) -> bool:
+    ids, diagnostic = saved.get("jobs"), saved.get("diagnostic")
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= 10
+            or any(type(job) is not int or job <= 0 for job in ids) or len(set(ids)) != len(ids)
+            or not isinstance(diagnostic, str) or not diagnostic):
+        return False
+    path = Path(diagnostic)
+    root = (checkpoint_db.parent / "diagnostics" / "qianchuan-upload").resolve()
+    if path.suffix != ".json" or path.resolve().parent != root or not path.is_file():
+        return False
+    placeholders = ",".join("?" for _ in ids)
+    count = connection.execute(f"""SELECT COUNT(*) FROM qianchuan_upload_jobs j
+        WHERE j.principal_account_id=? AND j.advertiser_id=?
+        AND j.id IN ({placeholders}) AND EXISTS (SELECT 1 FROM qianchuan_upload_events e
+            WHERE e.job_id=j.id AND e.reason=? AND (
+                (j.submit_attempted=1 AND ((j.status='succeeded' AND j.remote_material_id<>'') OR j.status='needs_review'))
+                OR (j.status='queued' AND j.submit_attempted=0 AND EXISTS (
+                    SELECT 1 FROM qianchuan_upload_events r WHERE r.job_id=j.id
+                    AND r.id>e.id AND r.stage='manual_review' AND r.outcome='queued'
+                ))
+            ))""",
+        (principal_id, advertiser_id, *ids, f"浏览器诊断文件：{diagnostic}"),
+    ).fetchone()[0]
+    return count == len(ids)
+
+
+def _release_saved_upload_task_pages(context: Any, connection: sqlite3.Connection,
+                                     checkpoint_db: Path, principal_id: int, *,
+                                     target: tuple[int, str, int, int, str] | None = None) -> dict:
+    from playwright.sync_api import Error as PlaywrightError
+
+    released = waiting = active = parked = unverified = 0
+    for page in context.pages:
+        marker = None
+        try:
+            marker = _owned_task_page_marker(page)
+            if marker is None or marker[2] != PLAN_CREATE_PATH or marker[3] is not False:
+                continue
+            _check_page_gate(page, "upload_page_cleanup")
+            if _upload_transfer_in_progress(page):
+                active += 1
+                continue
+            saved = marker[4] if len(marker) == 5 else None
+            if not isinstance(saved, dict) and target is None:
+                continue
+            advertiser, path = marker[1:3]
+            checkpoints_saved = isinstance(saved, dict) and _upload_page_checkpoints_saved(
+                connection, checkpoint_db, principal_id, advertiser, saved)
+            stage = saved.get("stage") if checkpoints_saved else None
+            confirmed = checkpoints_saved and saved.get("confirmed") is True
+            releasable = confirmed or stage in ("upload_wait", "upload_refill", "submit", "verify")
+            idle_options = {
+                "confirmed": confirmed,
+                "verify_stage": not releasable or stage in ("submit", "verify"),
+                "expected_count": len(saved["jobs"]) if releasable else None,
+            }
+            settled = False
+            if (releasable or target is not None) and _upload_task_page_idle(page, **idle_options):
+                page.wait_for_timeout(250)
+                settled = (_owned_task_page_marker(page) == marker
+                           and _upload_task_page_idle(page, **idle_options))
+            if not settled or not releasable:
+                waiting += 1
+                if not settled:
+                    unverified += 1
+                continue
+            _check_page_gate(page, "upload_page_cleanup")
+            if not confirmed:
+                parked += 1
+                continue
+            _set_task_page_available(page, advertiser, path, True)
+            released += 1
+        except (OSError, PlaywrightError, UploadStopped):
+            if marker is not None and len(marker) == 5:
+                waiting += 1
+            unverified += 1
+    result = {"ok": True, "released": released, "waiting": waiting, "active": active, "parked": parked}
+    if target is not None:
+        pending = connection.execute(
+            """SELECT 1 FROM qianchuan_upload_jobs
+               WHERE account_id=? AND product_id=? AND qianchuan_account_id=?
+                 AND principal_account_id=? AND advertiser_id=? AND remote_material_id=''
+                 AND (status='uploading' OR (submit_attempted=1 AND status IN ('queued', 'needs_review')))
+               LIMIT 1""", target,
+        ).fetchone() is not None
+        result.update(targetUploadPending=pending, canStartFresh=not (active or unverified or pending))
+    return result
+
+
+def release_saved_upload_task_pages(profile: Path, port: int, qc_id: int, principal_id: int,
+                                    checkpoint_db: Path, *, account_id: int = 0, product_id: str = "",
+                                    advertiser_id: str = "") -> dict:
+    from playwright.sync_api import sync_playwright
+
+    verified_port = read_verified_port(profile, port, qc_id, principal_account_id=principal_id)
+    if principal_id < 1 or profile.name.lower() != f"{PRINCIPAL_PROFILE_PREFIX}{principal_id}":
+        raise UploadStopped("只回收已核对主体的千川上传页", stage="upload_page_cleanup")
+    target = None
+    if account_id or product_id or advertiser_id:
+        if account_id < 1 or not re.fullmatch(r"\d{8,20}", product_id) or not re.fullmatch(r"\d{8,20}", advertiser_id):
+            raise UploadStopped("重新上传前必须核对商品和广告主", stage="upload_page_cleanup")
+        target = (account_id, product_id, qc_id, principal_id, advertiser_id)
+    uri = checkpoint_db.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection, sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{verified_port}", timeout=15_000)
+        if len(browser.contexts) != 1:
+            raise UploadStopped("千川浏览器上下文不唯一，暂不回收上传页", stage="upload_page_cleanup")
+        return _release_saved_upload_task_pages(browser.contexts[0], connection, checkpoint_db, principal_id, target=target)
 
 
 def _file_input(page: Any) -> Any | None:
@@ -918,7 +1176,9 @@ def _set_file_chooser_files(page: Any, chooser: Any, paths: list[Path], timeout:
 
 def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path],
                                       mark_selection_started: Callable[[], None]) -> str | None:
-    """从实际点击触发的选择器拿到文件控件，兼容延迟创建及 Shadow DOM。"""
+    """从实际点击触发的 Windows 或浏览器文件选择器交接素材。"""
+    if _choose_files_in_windows_dialog(page, trigger, paths, mark_selection_started):
+        return "windows_file_dialog"
     session = page.context.new_cdp_session(page)
     events: list[dict[str, Any]] = []
     session.on("Page.fileChooserOpened", lambda event: events.append(event))
@@ -952,6 +1212,93 @@ def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path]
             session.send("Page.setInterceptFileChooserDialog", {"enabled": False})
         with suppress(Exception):
             session.detach()
+
+
+def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
+                                    mark_selection_started: Callable[[], None]) -> bool:
+    if sys.platform != "win32":
+        return False
+    helper = Path(__file__).parent / "resources" / "qianchuan_upload_file_dialog.ps1"
+    browser = page.context.browser
+    if browser is None or not helper.is_file():
+        return False
+    session = None
+    try:
+        session = browser.new_browser_cdp_session()
+        processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+        browser_ids = [int(process["id"]) for process in processes if process["type"] == "browser"]
+        if len(browser_ids) != 1 or browser_ids[0] <= 0:
+            return False
+        page.bring_to_front()
+        paths_to_open = [str(path.resolve(strict=True)) for path in paths]
+        helper_process = subprocess.Popen(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(helper)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, RuntimeError, KeyError, ValueError):
+        return False
+    finally:
+        if session is not None:
+            with suppress(Exception):
+                session.detach()
+
+    replies: queue.Queue[str] = queue.Queue()
+
+    def read_replies() -> None:
+        try:
+            for line in helper_process.stdout:
+                replies.put(line.strip())
+        finally:
+            replies.put("")
+
+    def send_command(value: str) -> None:
+        helper_process.stdin.write(value + "\n")
+        helper_process.stdin.flush()
+
+    def reply(timeout: float) -> str:
+        try:
+            return replies.get(timeout=timeout)
+        except queue.Empty:
+            return ""
+
+    reader = threading.Thread(target=read_replies, daemon=True)
+    reader.start()
+    clicked = False
+    try:
+        send_command(json.dumps({"browserId": browser_ids[0], "paths": paths_to_open}))
+        ready = reply(10)
+        if ready == "BUSY":
+            raise UploadStopped("目标千川窗口已有文件选择框，请核对后继续", stage="file_input", manual=True)
+        if ready != "READY":
+            return False
+        clicked = True
+        trigger.click(timeout=5_000, no_wait_after=True)
+        if reply(14) != "FILLED":
+            raise UploadStopped("点击上传后未能核对本次千川文件选择框和素材路径", stage="file_input", manual=True)
+        if len(paths) > 1:
+            file_input = _file_input(page)
+            if file_input is not None and not file_input.evaluate("(input) => input.multiple"):
+                raise UploadStopped("千川上传控件当前不允许多选", stage="file_input", manual=True)
+        mark_selection_started()
+        send_command("OPEN")
+        if reply(12) != "OPENED":
+            raise UploadStopped("Windows 未确认文件选择框已完成交接", stage="file_input", manual=True)
+        return True
+    except OSError as error:
+        if not clicked:
+            return False
+        raise UploadStopped("Windows 文件选择交接中断", stage="file_input", manual=True) from error
+    finally:
+        with suppress(OSError):
+            helper_process.stdin.close()
+        try:
+            helper_process.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            helper_process.kill()
+            helper_process.wait(timeout=3)
+        reader.join(timeout=1)
+        helper_process.stdout.close()
 
 
 def _choose_files(page: Any, paths: list[Path], file_timeout_ms: int,
@@ -1116,7 +1463,7 @@ def _wait_confirmation(page: Any, responses: list[Any], options: UploadOptions) 
 
 
 def _save_evidence(page: Any | None, options: UploadOptions, result: dict[str, Any],
-                   endpoint: str | None = None) -> dict[str, Any]:
+                   endpoint: str | None = None, *, upload_jobs: list[int] | None = None) -> dict[str, Any]:
     try:
         options.diagnostics_dir.mkdir(parents=True, exist_ok=True)
         stem = f"qianchuan-upload-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -1154,8 +1501,13 @@ def _save_evidence(page: Any | None, options: UploadOptions, result: dict[str, A
                 details["pageReadError"] = "浏览器断连或页面已关闭"
         result["diagnosticPath"] = str(diagnostic)
         diagnostic.write_text(json.dumps(details, ensure_ascii=False, indent=2), encoding="utf-8")
+        if page is not None and upload_jobs:
+            _mark_upload_task_page(page, options, upload_jobs, str(diagnostic),
+                                    confirmed=result["status"] == "succeeded",
+                                    stage=str(result.get("stage", "")))
+            result["uploadTaskParked"] = True
     except Exception as error:
-        result["reason"] += f"；诊断落盘失败：{error}"
+        result["reason"] = f"{result.get('reason', '')}；诊断或上传标签检查点保存失败：{error}"
     return result
 
 
@@ -1165,6 +1517,14 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
     submitted = confirmed = False
     reuse = False
     transfer_method: str | None = None
+
+    def save_result(result: dict, endpoint: str | None = None) -> dict:
+        if reuse and submitted and options.checkpoint_db is not None:
+            return _save_evidence(page, options, result, endpoint, upload_jobs=[options.job_id])
+        if endpoint is not None:
+            return _save_evidence(page, options, result, endpoint)
+        return _save_evidence(page, options, result)
+
     try:
         _validate(options)
         port = read_verified_port(options.profile_path, options.cdp_port,
@@ -1213,6 +1573,8 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
                         options.advertiser_id,
                     )
             submitted = True
+            if reuse and options.checkpoint_db is not None:
+                _mark_upload_task_page(page, options, [options.job_id])
         transfer_method = _choose_file(page, options, mark_selection_started)
         stage = "upload_wait"
         _wait_upload_ready(page, options)
@@ -1237,70 +1599,127 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
             result["fileTransferMethod"] = transfer_method
             result["verificationNameApplied"] = verification_name_applied is True
             confirmed = True
-            return _save_evidence(page, options, result, endpoint)
+            return save_result(result, endpoint)
         reason = "素材文件已交给千川，但未回读到明确的远端素材 ID；恢复连接后继续核验"
         result = _result("needs_review", reason, stage, submitted)
         result["fileTransferMethod"] = transfer_method
-        return _save_evidence(page, options, result)
+        return save_result(result)
     except UploadStopped as error:
         status = "needs_review" if submitted else "failed"
         result = _result(status, str(error), error.stage, submitted)
         result["manualActionRequired"] = error.manual
         result["fileTransferMethod"] = transfer_method
-        return _save_evidence(page, options, result)
+        return save_result(result)
     except Exception as error:
         status = "needs_review" if submitted else "failed"
         result = _result(status, f"千川上传在 {stage} 阶段异常：{error}", stage, submitted)
         result["fileTransferMethod"] = transfer_method
-        return _save_evidence(page, options, result)
+        return save_result(result)
     finally:
         _finish_task_page(page, options.advertiser_id, PLAN_CREATE_PATH, reuse=reuse,
-                          submitted=submitted, confirmed=confirmed)
+                          submitted=submitted, confirmed=confirmed and not (reuse and options.checkpoint_db))
         if playwright is not None:
             playwright.stop()
 
 
-def _wait_batch_ready(page: Any, options: list[UploadOptions]) -> tuple[set[str], set[str]]:
-    from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+def _upload_row_matches(row: dict[str, Any], name: str) -> bool:
+    names = (name, Path(name).stem)
+    return (any(label.strip() in names for label in row["labels"]) or
+            any(re.search(rf"(?<![\w.-]){re.escape(value)}(?![\w.-])", row["text"]) for value in names))
 
-    names = {item.asset_path.name for item in options}
-    patterns = {name: re.compile(rf"(?<![\w.-]){re.escape(name)}(?![\w.-])|"
-                                 rf"(?<![\w.-]){re.escape(Path(name).stem)}(?![\w.-])") for name in names}
-    deadline = time.monotonic() + options[0].upload_timeout_s
+
+def _batch_upload_rows(scope: Any) -> Any:
+    return scope.locator('tr:visible, [role="row"]:visible')
+
+
+UPLOAD_SELECTED_COUNT = re.compile(r"已选择\s*(\d+)\s*/\s*[1-9]\d*")
+
+
+def _batch_upload_panel(page: Any) -> Any | None:
+    """按选中计数、文件列表和确定按钮定位同一个抽屉，可以没有 dialog 标识。"""
+    counter = page.get_by_text(re.compile(rf"^{UPLOAD_SELECTED_COUNT.pattern}\s*[:：]?$")).filter(visible=True)
+    if counter.count() != 1:
+        return None
+    confirm = page.get_by_role("button", name="确定", exact=True).filter(visible=True)
+    rows = _batch_upload_rows(page)
+    dialog = counter.locator("xpath=ancestor::*[@role='dialog' or self::dialog]").filter(
+        has=confirm,
+    ).filter(has=rows).last
+    if dialog.count() == 1:
+        return dialog
+
+    # 没有角色标识时要求计数与按钮同处底栏，避免把创编页上的其他确定按钮当成上传按钮。
+    ancestors = "xpath=ancestor::*[not(self::body or self::html)]"
+    footer = counter.locator(ancestors).filter(has=confirm, has_not=rows).last
+    panel = footer.locator(ancestors).filter(has=rows).last
+    return panel if panel.count() == 1 else None
+
+
+def _upload_row_done(row: dict[str, Any]) -> bool:
+    return bool(row["done"] or SUCCESS_TEXT.search(row["text"]) or re.search(r"(?:^|\s)100\s*%", row["text"]))
+
+
+def _wait_full_batch_round(page: Any, options: list[UploadOptions], deadline: float, *,
+                          wait_for_active: bool = True) -> dict[str, str]:
+    """以逐条完成、规格拒绝或传输失败为准，仍有明确进度就继续等待。"""
+    while True:
+        _check_page_gate(page, "upload_refill")
+        scope = _batch_upload_panel(page)
+        rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})") if scope is not None else []
+        complete: set[str] = set()
+        rejected: dict[str, str] = {}
+        for item in options:
+            name = item.asset_path.name
+            matches = [row for row in rows if _upload_row_matches(row, name)]
+            if len(matches) > 1:
+                raise UploadStopped(f"上传面板出现多条同名文件：{name}，需核查", stage="upload_refill", manual=True)
+            if not matches:
+                continue
+            row = matches[0]
+            rejection = UPLOAD_SPEC_REJECTION.search(row["text"])
+            transfer_error = UPLOAD_TRANSFER_FAILURE.search(row["text"])
+            done = _upload_row_done(row)
+            if rejection and not done:
+                rejected[name] = rejection.group().strip()[:250]
+            elif transfer_error and not done:
+                rejected[name] = transfer_error.group()
+            elif FAIL_TEXT.search(row["text"]) or rejection:
+                raise UploadStopped(f"{name} 的上传结果需核查", stage="upload_refill", manual=True)
+            elif done:
+                complete.add(name)
+        selected = UPLOAD_SELECTED_COUNT.findall(scope.inner_text(timeout=5_000)) if scope is not None else []
+        if len(complete) + len(rejected) == len(options) and selected == [str(len(complete))]:
+            return rejected
+        if time.monotonic() >= deadline and not (wait_for_active and _upload_transfer_in_progress(page)):
+            break
+        page.wait_for_timeout(350)
+    raise UploadStopped("未能确认每条素材的上传结果和选中数量，保留当前面板", stage="upload_refill", manual=True)
+
+
+def _remove_rejected_upload_row(page: Any, name: str,
+                                failure_pattern: re.Pattern[str] = UPLOAD_SPEC_REJECTION) -> None:
+    scope = _batch_upload_panel(page)
+    if scope is None:
+        raise UploadStopped("未能确认上传视频抽屉，暂不删除文件", stage="upload_refill", manual=True)
+    handles = _batch_upload_rows(scope).element_handles()
+    matches = [row for row in handles if _upload_row_matches(row.evaluate(BATCH_UPLOAD_ROW), name)]
+    if len(matches) != 1:
+        raise UploadStopped(f"无法唯一定位被拒文件 {name}", stage="upload_refill", manual=True)
+    row = matches[0]
+    details = row.evaluate(BATCH_UPLOAD_ROW)
+    controls = [control for control in row.query_selector_all('text="删除"') if control.is_visible()]
+    if (not _upload_row_matches(details, name) or _upload_row_done(details) or
+            not failure_pattern.search(details["text"]) or len(controls) != 1):
+        raise UploadStopped(f"被拒文件 {name} 的行状态或删除控件已变化", stage="upload_refill", manual=True)
+    controls[0].click(timeout=5_000)
+    deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
-        try:
-            _check_page_gate(page, "upload_wait")
-            scope = _upload_dialog(page)
-            rows = scope.locator('tr:visible, [role="row"]:visible').evaluate_all(
-                """rows => rows.map(row => ({
-                    text: row.innerText,
-                    done: !!row.querySelector('.oc-upload-table-name-progress-success, .ovui-progress--success')
-                }))"""
-            )
-            complete, failed = set(), set()
-            for name, pattern in patterns.items():
-                matching = [row for row in rows if pattern.search(row["text"])]
-                if len(matching) != 1:
-                    continue
-                row = matching[0]
-                if FAIL_TEXT.search(row["text"]):
-                    failed.add(name)
-                elif row["done"] or SUCCESS_TEXT.search(row["text"]) or re.search(r"(?:^|\s)100\s*%", row["text"]):
-                    complete.add(name)
-            text = scope.inner_text(timeout=5_000) if scope is not page else _page_text(page)
-            selected = {int(n) for n, limit in re.findall(r"已选择\s*(\d+)\s*/\s*([1-9]\d*)", text)
-                        if int(n) <= int(limit)}
-            if failed == names:
-                raise UploadStopped("本批视频均显示上传失败，请核对素材", stage="upload_wait")
-            if complete | failed == names and selected == {len(complete)}:
-                button = _one_visible(scope.get_by_role("button", name="确定", exact=True))
-                if button is not None and button.is_enabled():
-                    return complete, failed
-        except PlaywrightTimeoutError:
-            pass
-        time.sleep(1)
-    raise UploadStopped(f"等待本批视频上传完成超时 {options[0].upload_timeout_s} 秒",
-                        stage="upload_wait", manual=True)
+        rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})")
+        if (not any(_upload_row_matches(current, name) for current in rows) and
+                UPLOAD_SELECTED_COUNT.search(scope.inner_text(timeout=3_000))):
+            return
+        page.wait_for_timeout(150)
+    raise UploadStopped(f"未确认被拒文件 {name} 已从本轮移除", stage="upload_refill", manual=True)
 
 
 def _named_material_ids(value: Any, names: dict[str, str], found: dict[str, set[str]]) -> None:
@@ -1352,13 +1771,84 @@ def _batch_receipts(page: Any, responses: list[Any], complete: set[str], timeout
     return ids
 
 
-def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
+def _resume_saved_upload_panel(workbench: Any, options: UploadOptions) -> tuple[Any, list[UploadOptions]]:
+    from db import connect
+    from qianchuan_upload import legacy_upload_batches, resume_upload_batch
+
+    target = (options.account_id, options.product_id, options.qianchuan_account_id,
+              options.principal_account_id, options.advertiser_id)
+    matches = []
+    found_target = False
+    with connect(options.checkpoint_db) as connection:
+        legacy = legacy_upload_batches(connection, target)
+        for candidate in workbench.context.pages:
+            marker = _owned_task_page_marker(candidate)
+            if (marker is None or marker[1:4] != [options.advertiser_id, PLAN_CREATE_PATH, False]
+                    or not _task_page_matches(candidate, options.advertiser_id, {PLAN_CREATE_PATH})):
+                continue
+            product = candidate.get_by_text(re.compile(rf"^ID\s*[:：]\s*{re.escape(options.product_id)}$"))
+            visible_products = _visible_count(product)
+            if not visible_products:
+                continue
+            found_target = True
+            if visible_products != 1:
+                continue
+            check_qianchuan_task_page(candidate, options.advertiser_id, workbench)
+            panel = _batch_upload_panel(candidate)
+            if panel is None or not _one_visible(panel.get_by_role("button", name="确定", exact=True)):
+                continue
+            rows = _batch_upload_rows(panel).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})")
+            candidates = [marker[4]] if len(marker) == 5 else legacy
+            for saved in candidates:
+                if not isinstance(saved, dict) or saved.get("confirmed") is True:
+                    continue
+                job_ids, diagnostic = saved.get("jobs"), saved.get("diagnostic")
+                stage = saved.get("stage", "upload_wait" if len(marker) == 4 else "")
+                if (not isinstance(job_ids, list) or stage not in ("upload_wait", "upload_refill")
+                        or (stage == "upload_wait" and len(job_ids) != 10)):
+                    continue
+                if not _upload_page_checkpoints_saved(connection, options.checkpoint_db, options.principal_account_id,
+                                                      options.advertiser_id, saved):
+                    continue
+                try:
+                    jobs = resume_upload_batch(connection, job_ids, target, diagnostic)
+                except ValueError:
+                    continue
+                originals = [replace(options, job_id=job["id"], asset_path=Path(job["filePath"]),
+                                     asset_name=job["verificationName"]) for job in jobs]
+                names = [item.asset_path.name for item in originals]
+                file_rows = [row for row in rows if any(_upload_row_matches(row, name) for name in names)
+                             or re.search(r"删除|\.(?:mp4|mov|webm)\b", row["text"], re.I)]
+                if (len(file_rows) == len(names) and len({name.casefold() for name in names}) == len(names)
+                        and all(sum(_upload_row_matches(row, name) for row in file_rows) == 1 for name in names)
+                        and all(sum(_upload_row_matches(row, name) for name in names) == 1 for row in file_rows)):
+                    matches.append((candidate, marker, saved, originals))
+    if len(matches) != 1:
+        stage = "upload_resume" if found_target else "upload_resume_missing"
+        raise UploadStopped("未找到唯一可续传的原上传面板，请核对原商品与素材", stage=stage, manual=True)
+    page, marker, saved, originals = matches[0]
+    _wait_full_batch_round(page, originals, time.monotonic() + 2, wait_for_active=False)
+    check_qianchuan_task_page(page, options.advertiser_id, workbench)
+    if _owned_task_page_marker(page) != marker:
+        raise UploadStopped("原上传面板检查点已变化", stage="upload_resume", manual=True)
+    with connect(options.checkpoint_db) as connection:
+        resume_upload_batch(connection, saved["jobs"], target, saved["diagnostic"], activate=True)
+    return page, originals
+
+
+def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: bool = False,
+                          replacement_ids: list[int] | None = None,
+                          resume_saved_panel: bool = False) -> dict[str, Any]:
     """同一商品在计划页一次选择多文件，确认一次并逐条收集素材 ID。"""
-    if not 2 <= len(options_list) <= 10:
+    if not 1 <= len(options_list) <= 10:
         return {"ok": False, "status": "failed", "items": []}
     first = options_list[0]
+    options_list = [] if resume_saved_panel else list(options_list)
     page = playwright = None
-    handed_off = confirmed = False
+    handed_off: set[int] = set()
+    removed: dict[int, str] = {}
+    transfer_failures: dict[int, dict[str, Any]] = {}
+    verification_name_applied = False
     stage = "input"
     try:
         target = (first.profile_path, first.cdp_port, first.account_id, first.qianchuan_account_id, first.principal_account_id,
@@ -1373,7 +1863,9 @@ def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
                     item.advertiser_id, item.product_id, item.checkpoint_db) != target:
                 raise UploadStopped("批量素材必须属于同一账号、广告主和商品", stage=stage)
         from db import connect
-        from qianchuan_upload import mark_batch_upload_handoff
+        from qianchuan_upload import (
+            claim_upload_refills, mark_batch_upload_handoff, record_removed_transfer_failure, reject_batch_video_spec,
+        )
         from playwright.sync_api import sync_playwright
 
         stage = "connect"
@@ -1382,52 +1874,170 @@ def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
         playwright = sync_playwright().start()
         browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}", timeout=15_000)
         workbench = _upload_workbench(browser, first.advertiser_id, shared=True)
-        stage = "navigate"
-        page = _claim_task_page(workbench.context, first.advertiser_id, PLAN_CREATE_PATH, reuse=True)
-        _open_material_area(workbench, page, first)
-        stage = "file_input"
+        if resume_saved_panel:
+            stage = "upload_resume"
+            page, options_list = _resume_saved_upload_panel(workbench, first)
+            handed_off.update(item.job_id for item in options_list)
+            first = options_list[0]
+        else:
+            stage = "navigate"
+            page = _claim_task_page(workbench.context, first.advertiser_id, PLAN_CREATE_PATH, reuse=True)
+            _open_material_area(workbench, page, first)
+            stage = "file_input"
         responses: list[Any] = []
         page.on("response", lambda response: responses.append(response))
 
-        def mark_handoff() -> None:
-            nonlocal handed_off
-            if handed_off:
-                return
-            check_qianchuan_task_page(page, first.advertiser_id, workbench)
-            with connect(first.checkpoint_db) as connection:
-                mark_batch_upload_handoff(
-                    connection, [(item.job_id, item.asset_name, item.asset_path) for item in options_list],
-                    first.account_id, first.qianchuan_account_id, first.product_id, first.advertiser_id,
-                )
-            responses.clear()  # 只读取本次文件交接之后的响应。
-            handed_off = True
+        def choose(chunk: list[UploadOptions], mark_retry_handoff: Callable[[], None] | None = None) -> None:
+            for item in chunk:
+                _validate(item)
 
-        _choose_files(page, [item.asset_path for item in options_list], first.upload_timeout_s * 1_000,
-                      mark_handoff)
-        stage = "upload_wait"
-        complete, failed = _wait_batch_ready(page, options_list)
+            def mark_handoff() -> None:
+                chunk_ids = {item.job_id for item in chunk}
+                check_qianchuan_task_page(page, first.advertiser_id, workbench)
+                if mark_retry_handoff:
+                    mark_retry_handoff()
+                if chunk_ids <= handed_off:
+                    return
+                with connect(first.checkpoint_db) as connection:
+                    mark_batch_upload_handoff(
+                        connection, [(item.job_id, item.asset_name, item.asset_path) for item in chunk],
+                        first.account_id, first.qianchuan_account_id, first.product_id, first.advertiser_id,
+                    )
+                if not handed_off:
+                    responses.clear()
+                handed_off.update(chunk_ids)
+                _mark_upload_task_page(page, first, sorted(handed_off))
+
+            _choose_files(page, [item.asset_path for item in chunk], first.upload_timeout_s * 1_000, mark_handoff)
+
+        if not resume_saved_panel:
+            choose(options_list)
+        stage = "upload_refill"
+        active = list(options_list)
+        while active or fill_to_ten:
+            failures = _wait_full_batch_round(page, active, time.monotonic() + first.upload_timeout_s) if active else {}
+            retry_in_panel = []
+            failed_transfer_names = {name.casefold(): name for name, reason in failures.items()
+                                     if reason in ("上传失败", "上传中断")}
+            receipt_candidates: dict[str, set[str]] = {}
+            if failed_transfer_names:
+                for response in responses:
+                    payload = _successful_write_payload(response)
+                    if payload is not None:
+                        _named_material_ids(payload, failed_transfer_names, receipt_candidates)
+            for item in active:
+                name = item.asset_path.name
+                reason = failures.get(name)
+                if not reason:
+                    continue
+                check_qianchuan_task_page(page, first.advertiser_id, workbench)
+                if name.casefold() not in failed_transfer_names:
+                    _remove_rejected_upload_row(page, item.asset_path.name)
+                    with connect(first.checkpoint_db) as connection:
+                        reject_batch_video_spec(connection, item.job_id, item.asset_name, reason)
+                    removed[item.job_id] = reason
+                    continue
+                if receipt_candidates.get(name):
+                    raise UploadStopped(f"{name} 同时出现失败和远端回执，保留待核查", stage=stage, manual=True)
+                _remove_rejected_upload_row(page, name, UPLOAD_TRANSFER_FAILURE)
+                with connect(first.checkpoint_db) as connection:
+                    outcome = record_removed_transfer_failure(connection, item.job_id, item.asset_name, reason)
+                if outcome["outcome"] == "same_panel":
+                    retry_in_panel.append(item)
+                else:
+                    transfer_failures[item.job_id] = outcome["job"]
+                    handed_off.discard(item.job_id)
+            active = [item for item in active if item.job_id not in removed and item.job_id not in transfer_failures]
+            if retry_in_panel:
+                retry_started = False
+
+                def mark_retry_handoff() -> None:
+                    nonlocal retry_started
+                    retry_started = True
+
+                try:
+                    choose(retry_in_panel, mark_retry_handoff)
+                except UploadStopped as error:
+                    if retry_started or error.stage != "file_input":
+                        raise
+                    # A failed row was removed, and the replacement picker never received the file.
+                    for item in retry_in_panel:
+                        with connect(first.checkpoint_db) as connection:
+                            outcome = record_removed_transfer_failure(
+                                connection, item.job_id, item.asset_name, f"原上传面板无法重新选文件：{error}")
+                        transfer_failures[item.job_id] = outcome["job"]
+                        handed_off.discard(item.job_id)
+                    active = [item for item in active if item.job_id not in transfer_failures]
+                else:
+                    continue
+            if not fill_to_ten or len(active) == 10:
+                break
+            with connect(first.checkpoint_db) as connection:
+                jobs = claim_upload_refills(connection, first.job_id, tuple(item.job_id for item in active),
+                                            replacement_ids or [],
+                                            {item.asset_path.stem.casefold() for item in options_list},
+                                            10 - len(active))
+            if not jobs:
+                raise UploadStopped(f"本轮已有 {len(active)}/10 条已选中，可用替补不足，已保留上传面板",
+                                    stage="upload_refill", manual=True)
+            chunk = [replace(first, job_id=job["id"], asset_path=Path(job["filePath"]),
+                             asset_name=job["verificationName"]) for job in jobs]
+            options_list.extend(chunk)
+            active.extend(chunk)
+            choose(chunk)
+        complete = {item.asset_path.name for item in active}
+        if not complete:
+            raise UploadStopped("本轮没有待确认的合格素材", stage="upload_transfer")
+        discarded_names = {item.asset_path.name for item in options_list
+                           if item.job_id in removed or item.job_id in transfer_failures}
+        if _wait_full_batch_round(page, active, time.monotonic(), wait_for_active=False):
+            raise UploadStopped("已选素材状态发生变化，请核对上传抽屉", stage="upload_refill", manual=True)
+        scope = _batch_upload_panel(page)
+        if scope is None:
+            raise UploadStopped("没有唯一可核对的上传视频抽屉", stage="upload_refill", manual=True)
+        if discarded_names:
+            rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})")
+            if any(_upload_row_matches(row, name) for row in rows for name in discarded_names):
+                raise UploadStopped("上传面板重新显示已移除的失败项，先核对当前选择", stage="upload_refill", manual=True)
+        single = len(options_list) == 1
+        if single:
+            stage = "name"
+            verification_name_applied = _fill_name(scope, active[0].asset_name)
         stage = "submit"
         check_qianchuan_task_page(page, first.advertiser_id, workbench)
-        confirm = _one_visible(_upload_dialog(page).get_by_role("button", name="确定", exact=True))
+        confirm = _one_visible(scope.get_by_role("button", name="确定", exact=True))
         if confirm is None or not confirm.is_enabled():
             raise UploadStopped("没有唯一可用的批量上传确认按钮", stage=stage, manual=True)
+        if single:
+            responses.clear()
         confirm.click(timeout=5_000)
         stage = "verify"
         confirm.wait_for(state="hidden", timeout=15_000)
-        receipts = _batch_receipts(page, responses, complete, first.result_timeout_s)
+        if single:
+            remote_id, _ = _wait_confirmation(page, responses, active[0])
+            receipts = {active[0].asset_path.name: remote_id} if remote_id else {}
+        else:
+            receipts = _batch_receipts(page, responses, complete, first.result_timeout_s)
         items = []
         for option in options_list:
             name = option.asset_path.name
             remote_id = receipts.get(name)
             reason = ("千川上传结果已确认" if remote_id else
-                      "此文件显示上传失败，需核对平台结果" if name in failed else
-                      "本次上传未回读到与此文件唯一对应的素材 ID")
+                      "本次上传未回读到与此文件唯一对应的素材 ID，先核对平台回执")
+            if option.job_id in removed:
+                result = _result("rejected_quality", removed[option.job_id], "upload_wait", True)
+            elif option.job_id in transfer_failures:
+                job = transfer_failures[option.job_id]
+                result = {**_result(job["status"], job["reason"], "upload_transfer", False), "transferFailureSaved": True}
+            else:
+                result = _result("succeeded" if remote_id else "needs_review", reason, stage, True, remote_id)
             items.append({"jobId": option.job_id, "assetName": option.asset_name,
-                          **_result("succeeded" if remote_id else "needs_review", reason, stage, True, remote_id)})
-        status = ("succeeded" if len(receipts) == len(options_list)
+                          "verificationNameApplied": verification_name_applied, **result})
+        full_result = len(receipts) == 10 if fill_to_ten else not removed and not transfer_failures
+        status = ("succeeded" if len(receipts) == len(complete) and full_result
                   else "partial" if receipts else "needs_review")
-        confirmed = status == "succeeded"
-        return _save_evidence(page, first, {"ok": bool(receipts), "status": status, "items": items})
+        return _save_evidence(page, first, {"ok": bool(receipts), "status": status, "stage": stage, "items": items},
+                              upload_jobs=sorted(handed_off.difference(removed)))
     except Exception as error:
         if isinstance(error, UploadStopped):
             stage = error.stage
@@ -1435,18 +2045,25 @@ def upload_material_batch(options_list: list[UploadOptions]) -> dict[str, Any]:
         manual = isinstance(error, UploadStopped) and error.manual
         status = "needs_review" if handed_off else "failed"
         items = [{"jobId": item.job_id, "assetName": item.asset_name, "manualActionRequired": manual,
-                  **_result(status, reason, stage, handed_off)} for item in options_list]
-        return _save_evidence(page, first, {"ok": False, "status": status, "items": items})
+                  "verificationNameApplied": verification_name_applied,
+                  **(_result("rejected_quality", removed[item.job_id], "upload_wait", True) if item.job_id in removed else
+                     {**_result(transfer_failures[item.job_id]["status"], transfer_failures[item.job_id]["reason"],
+                                "upload_transfer", False), "transferFailureSaved": True}
+                     if item.job_id in transfer_failures else
+                     _result("needs_review" if item.job_id in handed_off else "failed", reason, stage, item.job_id in handed_off))}
+                 for item in options_list]
+        return _save_evidence(page, first, {"ok": False, "status": status, "stage": stage, "reason": reason,
+                                           "manualActionRequired": manual, "items": items},
+                              upload_jobs=sorted(handed_off.difference(removed)) or None)
     finally:
-        _finish_task_page(page, first.advertiser_id, PLAN_CREATE_PATH, reuse=True,
-                          submitted=handed_off, confirmed=confirmed)
+        _finish_task_page(page, first.advertiser_id, PLAN_CREATE_PATH, reuse=True, submitted=bool(handed_off))
         if playwright is not None:
             playwright.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="通过 Step 11 千川专属 Chrome 只执行一次素材上传")
-    parser.add_argument("upload", choices=["prepare-upload", "upload", "batch-upload"])
+    parser.add_argument("upload", choices=["prepare-upload", "upload", "batch-upload", "release-upload-pages"])
     parser.add_argument("--profile-path", type=Path, required=True)
     parser.add_argument("--cdp-port", type=int, required=True)
     parser.add_argument("--qianchuan-account-id", type=int, required=True)
@@ -1457,6 +2074,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--asset-name", default="")
     parser.add_argument("--product-id", default="")
     parser.add_argument("--batch-assets-json", default="[]")
+    parser.add_argument("--fill-to-ten", action="store_true")
+    parser.add_argument("--resume-saved-panel", action="store_true")
+    parser.add_argument("--replacement-ids-json", default="[]")
     parser.add_argument("--checkpoint-db", type=Path)
     parser.add_argument("--job-id", type=int, default=0)
     parser.add_argument("--account-id", type=int, default=0)
@@ -1469,6 +2089,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--upload-timeout-s", type=int, default=600)
     parser.add_argument("--result-timeout-s", type=int, default=120)
     args = parser.parse_args(argv)
+    if args.upload == "release-upload-pages":
+        if args.checkpoint_db is None:
+            parser.error("回收上传标签必须提供 --checkpoint-db")
+        try:
+            result = release_saved_upload_task_pages(args.profile_path, args.cdp_port, args.qianchuan_account_id,
+                                                     args.principal_account_id, args.checkpoint_db,
+                                                     account_id=args.account_id, product_id=args.product_id,
+                                                     advertiser_id=args.advertiser_id)
+        except Exception as error:
+            result = {"ok": False, "reason": str(error)}
+        print(json.dumps(result, ensure_ascii=False), flush=True)
+        return 0
     if args.upload == "prepare-upload":
         result = prepare_upload_browser(args.profile_path, args.cdp_port, args.qianchuan_account_id,
                                         args.advertiser_id, args.douyin_account_id,
@@ -1484,8 +2116,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.upload == "batch-upload":
         try:
             assets = json.loads(args.batch_assets_json)
-            if not isinstance(assets, list) or not 2 <= len(assets) <= 10:
-                raise ValueError("批量素材须为 2–10 条")
+            if not isinstance(assets, list) or not 1 <= len(assets) <= 10:
+                raise ValueError("本轮初始素材数量无效")
+            replacements = json.loads(args.replacement_ids_json)
+            if (not isinstance(replacements, list) or len(replacements) > 500 or
+                    any(type(item) is not int or item <= 0 for item in replacements)):
+                raise ValueError("补位任务 ID 列表无效")
             options_list = [UploadOptions(
                 profile_path=args.profile_path, cdp_port=args.cdp_port,
                 qianchuan_account_id=args.qianchuan_account_id,
@@ -1500,7 +2136,12 @@ def main(argv: list[str] | None = None) -> int:
                 for item in assets]
         except (ValueError, TypeError, KeyError) as error:
             parser.error(f"批量素材参数无效：{error}")
-        print(json.dumps(upload_material_batch(options_list), ensure_ascii=False), flush=True)
+        if args.resume_saved_panel and not args.fill_to_ten:
+            parser.error("续传原面板必须按 10 条合格素材确认")
+        result = (upload_material_batch(options_list, fill_to_ten=True, replacement_ids=replacements,
+                                        **({"resume_saved_panel": True} if args.resume_saved_panel else {}))
+                  if args.fill_to_ten else upload_material_batch(options_list))
+        print(json.dumps(result, ensure_ascii=False), flush=True)
         return 0
     options = UploadOptions(
         profile_path=args.profile_path, cdp_port=args.cdp_port,

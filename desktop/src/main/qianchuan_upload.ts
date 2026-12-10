@@ -3,7 +3,7 @@ import { mkdirSync } from 'fs'
 import { join } from 'path'
 import { getClientPaths } from './app-dirs'
 import { runEngineCommand } from './engine'
-import { prepareQianchuanWorkbench } from './qianchuan_browser_session'
+import { existingQianchuanPrincipalBrowser, prepareQianchuanWorkbench } from './qianchuan_browser_session'
 import { releaseQianchuanAccount, reserveQianchuanAccount } from './qianchuan_account_lock'
 
 type Json = Record<string, unknown>
@@ -12,6 +12,7 @@ const browserWaitingReasons = new Map<number, string>()
 const activeJobs = new Set<number>()
 const sessionUploadJobIds = new Set<number>()
 const pendingJobs = new Set<number>()
+const manualUploadsWaitingForBrowser = new Set<number>()
 const activePrincipalAccounts = new Set<number>()
 const preflightPrincipalAccounts = new Set<number>()
 const schedulerBlockedPrincipalAccounts = new Set<number>()
@@ -172,7 +173,8 @@ async function waitForUploadBrowser(id: number, principalId: number, qcId: numbe
     manualActionRequired, loginRequired }
 }
 
-async function saveUploadResult(id: number, verificationName: string, browser: Json): Promise<Json> {
+async function saveUploadResult(id: number, verificationName: string, browser: Json,
+  connection?: { profilePath: string; port: number }): Promise<Json> {
   const stage = stringValue(browser['stage']) || 'verification'
   const diagnostic = stringValue(browser['diagnosticPath'])
   if (diagnostic) {
@@ -182,6 +184,18 @@ async function saveUploadResult(id: number, verificationName: string, browser: J
         '--reason', `浏览器诊断文件：${diagnostic}`
       ])
     } catch { /* 诊断事件失败不改变上传结果。 */ }
+  }
+  if (browser['transferFailureSaved'] === true) {
+    const job = await readJob(id)
+    if (job['verificationName'] !== verificationName || job['status'] !== browser['status'] ||
+        job['stage'] !== 'upload_transfer' || job['submitAttempted'] || job['remoteMaterialId'] ||
+        !['queued', 'failed'].includes(stringValue(job['status']))) {
+      throw new Error('明确失败素材的重试记录与当前任务不一致')
+    }
+    const retryAt = stringValue(job['nextRetryAt'])
+    const reason = stringValue(job['reason']) || '素材上传失败'
+    return { ok: false, status: retryAt ? 'retry_wait' : 'failed', stage: 'upload_transfer', jobId: id, job,
+      error: retryAt ? `${reason}，将在 ${retryAt.replace('T', ' ')} 从上传流程重新执行` : reason }
   }
   const remoteId = stringValue(browser['remoteMaterialId'] ?? browser['remote_material_id'])
   if (browser['status'] === 'succeeded' && remoteId) {
@@ -198,8 +212,30 @@ async function saveUploadResult(id: number, verificationName: string, browser: J
   if (browser['submitAttempted'] === true || browser['status'] === 'needs_review') failArgs.push('--submit-attempted')
   if (browser['manualActionRequired'] === true) failArgs.push('--manual-action-required')
   const failed = await queueCommand('fail', failArgs)
+  const job = asObject(failed['job'])
+  if (connection && browser['verificationNameApplied'] === true && job['status'] === 'needs_review' &&
+      ['submit', 'verify'].includes(stage)) {
+    try {
+      const checked = await runEngineCommand('qianchuan_material_status.py', [
+        '--db', getClientPaths().databasePath, '--job-id', String(id), '--recover-upload',
+        '--profile-path', connection.profilePath, '--cdp-port', String(connection.port),
+        '--advertiser-id', stringValue(job['advertiserId']), '--principal-account-id', String(job['principalAccountId'])
+      ])
+      const receipt = asObject(checked.result)
+      if (checked.ok && receipt['confirmed'] === true && receipt['jobId'] === id) {
+        const confirmed = await readJob(id)
+        if (confirmed['status'] === 'succeeded' && confirmed['verificationName'] === verificationName &&
+            confirmed['remoteMaterialId'] === receipt['remoteMaterialId']) {
+          return { ok: true, status: 'succeeded', stage: 'verify', jobId: id, job: confirmed,
+            remoteMaterialId: confirmed['remoteMaterialId'] }
+        }
+      }
+    } catch (error) {
+      console.warn(`[千川上传] 任务 #${id} 回执仍待核查：${String(error)}`)
+    }
+  }
   return {
-    ok: false, status: asObject(failed['job'])['status'] ?? browser['status'] ?? 'failed',
+    ok: false, status: job['status'] ?? browser['status'] ?? 'failed',
     stage, jobId: id, manualActionRequired: browser['manualActionRequired'] === true,
     error: reason, screenshotPath: screenshot, job: failed['job']
   }
@@ -215,7 +251,30 @@ async function saveInterruptedUpload(id: number, verificationName: string, reaso
   }
 }
 
-async function runUploadGroupCore(ids: number[]): Promise<Json> {
+async function releaseUploadTaskPages(connection: { profilePath: string; port: number },
+  qcId: number, principalId: number, target?: { accountId: number; productId: string; advertiserId: string }): Promise<Json> {
+  const outcome = await runEngineCommand('qianchuan_browser.py', [
+    'release-upload-pages', '--profile-path', connection.profilePath, '--cdp-port', String(connection.port),
+    '--qianchuan-account-id', String(qcId), '--principal-account-id', String(principalId),
+    '--checkpoint-db', getClientPaths().databasePath,
+    ...(target ? ['--account-id', String(target.accountId), '--product-id', target.productId,
+      '--advertiser-id', target.advertiserId] : [])
+  ])
+  const result = asObject(outcome.result)
+  if (!outcome.ok || result['ok'] !== true) {
+    throw new Error(stringValue(result['reason']) || outcome.error || '暂不能核对先前的千川上传标签')
+  }
+  return result
+}
+
+function rejectedUpload(job: Json): Json {
+  return {
+    ok: false, status: 'rejected_quality', jobId: job['id'], job,
+    stage: job['stage'], error: stringValue(job['reason']) || '素材未通过本地质量检查'
+  }
+}
+
+async function runUploadGroupCore(ids: number[], manualBatch: boolean, scheduled = false): Promise<Json> {
   const id = ids[0]
   if (ids.some((jobId) => activeJobs.has(jobId))) return { ok: false, status: 'deferred', error: '其中有素材正在上传' }
   const first = await readJob(id)
@@ -239,6 +298,7 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
   }
   preflightPrincipalAccounts.add(principalId)
   let claimed: Json[] = []
+  let rejected: Json[] = []
   let active = false
   try {
     const accountId = numericField(first, 'accountId', 'account_id')
@@ -248,31 +308,154 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
     if (activeCount >= Number(limits['maxConcurrentUploads'] ?? 1)) {
       return { ok: false, status: 'deferred', error: '当前上传并发已满' }
     }
+    const specs = await queueCommand('preflight-video-specs', ['--ids', ids.join(',')])
+    const checkedFiles = asObject(specs['checkedFiles'])
+    rejected = (Array.isArray(specs['rejectedJobs']) ? specs['rejectedJobs'].map(asObject) : []).map(rejectedUpload)
+    const uploadIds = ids.filter((jobId) => Object.hasOwn(checkedFiles, String(jobId)))
+    const resolvedIds = [...uploadIds, ...rejected.map((item) => jobIdFrom(item['jobId']))]
+    if (resolvedIds.length !== ids.length || new Set(resolvedIds).size !== ids.length ||
+        resolvedIds.some((jobId) => !ids.includes(jobId))) {
+      throw new Error('本批千川上传任务的规格检查结果不完整')
+    }
+    if (!uploadIds.length) return { ...rejected[0], items: rejected }
+    const firstUploadId = uploadIds[0]
+    const fillToTen = ids.length === 10
+    const diagnosticsDir = join(getClientPaths().dataDir, 'diagnostics', 'qianchuan-upload')
+    let parkedUploadPages = 0
+    const dueReplacementIds = async (): Promise<number[]> => {
+      const available = await queueCommand('jobs', ['--status', 'queued', '--due-only', '--limit', '500',
+        '--account-id', String(accountId), '--product-id', productId, '--qianchuan-account-id', String(qcId)])
+      const candidates = Array.isArray(available['rows']) ? available['rows'].map(asObject) : []
+      return candidates.filter((job) =>
+        Number(job['principalAccountId']) === principalId && job['advertiserId'] === advertiserId &&
+        !job['submitAttempted'] && !job['remoteMaterialId'] &&
+        (manualBatch || scheduled || sessionUploadJobIds.has(jobIdFrom(job['id'])))
+      ).map((job) => jobIdFrom(job['id'])).filter((jobId) => !ids.includes(jobId))
+    }
+    const replacementIds = fillToTen ? await dueReplacementIds() : []
+    const activate = (): void => {
+      if (active) return
+      ids.forEach((jobId) => activeJobs.add(jobId))
+      activePrincipalAccounts.add(principalId)
+      preflightPrincipalAccounts.delete(principalId)
+      activeCount += 1
+      active = true
+    }
+    const handleParkedPanel = async (connection: { profilePath: string; port: number }): Promise<Json> => {
+      const candidates = fillToTen ? replacementIds : await dueReplacementIds()
+      activate()
+      const outcome = await runEngineCommand('qianchuan_browser.py', [
+        'batch-upload', '--resume-saved-panel', '--fill-to-ten', '--prepared-workbench',
+        '--cdp-port', String(connection.port), '--profile-path', connection.profilePath,
+        '--qianchuan-account-id', String(qcId), '--advertiser-id', advertiserId,
+        '--principal-account-id', String(principalId), '--account-id', String(accountId),
+        '--checkpoint-db', getClientPaths().databasePath, '--product-id', productId,
+        '--diagnostics-dir', diagnosticsDir, '--batch-assets-json', JSON.stringify([
+          { jobId: firstUploadId, filePath: stringValue(first['filePath']), materialName: '' }
+        ]),
+        '--replacement-ids-json', JSON.stringify([...new Set([...uploadIds, ...candidates])].slice(0, 500))
+      ])
+      if (!outcome.ok) throw new Error(outcome.error ?? '千川原面板续传进程异常结束')
+      const browser = asObject(outcome.result)
+      const replies = Array.isArray(browser['items']) ? browser['items'].map(asObject) : []
+      if (!replies.length) {
+        return waitForUploadBrowser(firstUploadId, principalId, qcId,
+          stringValue(browser['reason']) || '本商品先前的上传仍待核查。')
+      }
+      if (new Set(replies.map((item) => jobIdFrom(item['jobId']))).size !== replies.length) {
+        throw new Error('千川原面板返回重复的素材结果')
+      }
+      const results: Json[] = []
+      for (const item of replies) {
+        const jobId = jobIdFrom(item['jobId'])
+        const job = await readJob(jobId)
+        const materialName = stringValue(job['verificationName'])
+        if (job['accountId'] !== accountId || job['productId'] !== productId ||
+            job['qianchuanAccountId'] !== qcId || job['principalAccountId'] !== principalId ||
+            job['advertiserId'] !== advertiserId || item['assetName'] !== materialName ||
+            !/^TG-[0-9a-f]{24}$/.test(materialName) ||
+            (!['uploading', 'rejected_quality'].includes(stringValue(job['status'])) &&
+             !(item['transferFailureSaved'] === true && ['queued', 'failed'].includes(stringValue(job['status']))))) {
+          throw new Error('原面板素材任务与本轮目标或核验记录不一致')
+        }
+        if (item['status'] === 'rejected_quality' && job['status'] === 'rejected_quality') {
+          results.push(rejectedUpload(job))
+          continue
+        }
+        try {
+          results.push(await saveUploadResult(jobId, materialName, {
+            ...item, diagnosticPath: browser['diagnosticPath'], screenshotPath: browser['screenshotPath']
+          }, connection))
+        } catch (error) {
+          results.push(await saveInterruptedUpload(jobId, materialName, String(error)))
+        }
+      }
+      if (browser['uploadTaskParked'] === true) {
+        try {
+          await releaseUploadTaskPages(connection, qcId, principalId)
+        } catch (error) {
+          console.warn('[千川上传] 原面板结果已保存，稍后核对任务标签：' + String(error))
+        }
+      }
+      browserWaitingReasons.delete(principalId)
+      const successes = results.filter(item => item['status'] === 'succeeded')
+      const issue = results.find(item => ['needs_review', 'retry_wait', 'failed'].includes(stringValue(item['status'])))
+      return {
+        ...issue, ok: successes.length > 0, items: [...results, ...rejected],
+        status: successes.length === 10 ? 'succeeded' : successes.length ? 'partial' : (issue?.['status'] ?? 'needs_review'),
+        stage: browser['stage'], remoteMaterialId: successes[successes.length - 1]?.['remoteMaterialId']
+      }
+    }
+    const checkParkedPanel = async (connection: { profilePath: string; port: number }): Promise<Json | undefined> => {
+      const cleanup = await releaseUploadTaskPages(connection, qcId, principalId, { accountId, productId, advertiserId })
+      if (Number(cleanup['active']) > 0) {
+        if (manualBatch) for (const jobId of uploadIds) {
+          manualUploadsWaitingForBrowser.add(jobId)
+          sessionUploadJobIds.add(jobId)
+        }
+        return waitForUploadBrowser(firstUploadId, principalId, qcId, '旧千川页面仍在传输，等待上传结束后继续。')
+      }
+      for (const jobId of uploadIds) manualUploadsWaitingForBrowser.delete(jobId)
+      parkedUploadPages = Number(cleanup['parked']) || 0
+      if (cleanup['targetUploadPending'] === true) {
+        if (manualBatch) return handleParkedPanel(connection)
+        return waitForUploadBrowser(firstUploadId, principalId, qcId, '本商品先前的上传仍待核查，请先核对上传回执。')
+      }
+      if (cleanup['canStartFresh'] === true) return undefined
+      return waitForUploadBrowser(firstUploadId, principalId, qcId, '暂不能确认先前的千川上传页已停止传输。')
+    }
+    // 先看旧任务页，避免上一批仍在交接文件时切换同一主体的广告主。
+    const existing = await existingQianchuanPrincipalBrowser(principalId)
+    if (existing) {
+      const resumed = await checkParkedPanel(existing)
+      if (resumed) return resumed
+    }
     const readiness = await prepareQianchuanWorkbench(qcId, principalId, advertiserId)
     if (!readiness.connection) {
-      return waitForUploadBrowser(id, principalId, qcId, readiness.reason || '目标千川工作台尚未就绪',
+      return waitForUploadBrowser(firstUploadId, principalId, qcId, readiness.reason || '目标千川工作台尚未就绪',
         readiness.manualActionRequired, readiness.loginRequired)
+    }
+    if (!existing || existing.port !== readiness.connection.port) {
+      const resumed = await checkParkedPanel(readiness.connection)
+      if (resumed) return resumed
     }
     browserWaitingReasons.delete(principalId)
 
-    ids.forEach((jobId) => activeJobs.add(jobId))
-    activePrincipalAccounts.add(principalId)
-    preflightPrincipalAccounts.delete(principalId)
-    activeCount += 1
-    active = true
-    const response = ids.length === 1
-      ? await queueCommand('claim', ['--id', String(id), '--track-handoff'], true)
-      : await queueCommand('claim-batch', ['--ids', ids.join(','), '--track-handoff'], true)
-    const rejected = (Array.isArray(response['rejectedJobs']) ? response['rejectedJobs'].map(asObject) : [])
-      .map((job) => ({
-        ok: false, status: 'rejected_quality', jobId: job['id'], job,
-        error: stringValue(job['reason']) || '素材未通过本地质量检查'
-      }))
+    activate()
+    const claimArgs = ['--track-handoff', '--checked-files', JSON.stringify(checkedFiles)]
+    const response = uploadIds.length === 1
+      ? await queueCommand('claim', ['--id', String(firstUploadId), ...claimArgs], true)
+      : await queueCommand('claim-batch', ['--ids', uploadIds.join(','), ...claimArgs], true)
+    if (Array.isArray(response['rejectedJobs'])) {
+      rejected.push(...response['rejectedJobs'].map(asObject).map(rejectedUpload))
+    } else if (response['rejected'] === true && response['job']) {
+      rejected.push(rejectedUpload(asObject(response['job'])))
+    }
     if (response['deferred'] === true) return { ok: false, status: 'deferred', error: response['error'], job: response['job'] }
     if (response['rejected'] === true) {
       return { ok: false, status: 'rejected_quality', error: response['error'], job: response['job'], items: rejected }
     }
-    claimed = ids.length === 1 ? [asObject(response['job'])]
+    claimed = uploadIds.length === 1 ? [asObject(response['job'])]
       : Array.isArray(response['jobs']) ? response['jobs'].map(asObject) : []
     for (const job of claimed) sessionUploadJobIds.add(jobIdFrom(job['id']))
     const assets = claimed.map((job) => ({
@@ -282,7 +465,7 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
     }))
     if (!assets.length || new Set(assets.map((asset) => asset.jobId)).size !== assets.length ||
       claimed.some((job, index) =>
-        !ids.includes(assets[index].jobId) || !assets[index].filePath ||
+        !uploadIds.includes(assets[index].jobId) || !assets[index].filePath ||
         !/^TG-[0-9a-f]{24}$/.test(assets[index].materialName) ||
         numericField(job, 'qianchuanAccountId', 'qianchuan_account_id') !== qcId ||
         numericField(job, 'principalAccountId', 'principal_account_id') !== principalId ||
@@ -291,12 +474,10 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
         stringValue(job['productId'] ?? job['product_id']) !== productId)) {
       throw new Error('上传任务、归属或核验标识在领取后发生变化')
     }
-    const diagnosticsDir = join(getClientPaths().dataDir, 'diagnostics', 'qianchuan-upload')
     mkdirSync(diagnosticsDir, { recursive: true })
     const { profilePath, port } = readiness.connection
-    const batch = assets.length > 1
     const browserOutcome = await runEngineCommand('qianchuan_browser.py', [
-      batch ? 'batch-upload' : 'upload', '--prepared-workbench',
+      'batch-upload', '--prepared-workbench',
       '--cdp-port', String(port), '--profile-path', profilePath,
       '--qianchuan-account-id', String(qcId), '--advertiser-id', advertiserId,
       '--principal-account-id', String(principalId),
@@ -304,33 +485,73 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
       '--product-id', productId, '--diagnostics-dir', diagnosticsDir,
       '--min-delay-ms', String(limits['minStepDelayMs'] ?? 800),
       '--max-delay-ms', String(limits['maxStepDelayMs'] ?? 2000),
-      ...(batch ? ['--batch-assets-json', JSON.stringify(assets)]
-        : ['--job-id', String(assets[0].jobId), '--asset-path', assets[0].filePath, '--asset-name', assets[0].materialName])
+      ...(fillToTen ? ['--fill-to-ten', '--replacement-ids-json', JSON.stringify(replacementIds)] : []),
+      '--batch-assets-json', JSON.stringify(assets)
     ])
     if (!browserOutcome.ok) throw new Error(browserOutcome.error ?? '浏览器上传进程异常结束')
     const browser = asObject(browserOutcome.result)
     const replies = Array.isArray(browser['items']) ? browser['items'].map(asObject) : []
+    if (fillToTen) {
+      for (const jobId of new Set(replies.map((item) => jobIdFrom(item['jobId'])))) {
+        if (assets.some((asset) => asset.jobId === jobId)) continue
+        if (!replacementIds.includes(jobId)) throw new Error('千川返回了本轮授权范围以外的替补素材')
+        const job = await readJob(jobId)
+        const materialName = stringValue(job['verificationName'])
+        if (job['accountId'] !== accountId || job['productId'] !== productId ||
+            job['qianchuanAccountId'] !== qcId || job['principalAccountId'] !== principalId ||
+            job['advertiserId'] !== advertiserId || !/^TG-[0-9a-f]{24}$/.test(materialName) ||
+            (!['uploading', 'rejected_quality'].includes(stringValue(job['status'])) &&
+             !(replies.some(item => item['jobId'] === jobId && item['transferFailureSaved'] === true) &&
+               ['queued', 'failed'].includes(stringValue(job['status']))))) {
+          throw new Error('替补素材任务与本轮商品、广告主或核验记录不一致')
+        }
+        assets.push({ jobId, filePath: stringValue(job['filePath']), materialName })
+        sessionUploadJobIds.add(jobId)
+      }
+    }
     const results: Json[] = []
     for (const { jobId, materialName } of assets) {
       const matches = replies.filter((item) => item['jobId'] === jobId && item['assetName'] === materialName)
-      const item = !batch ? browser : matches.length === 1 ? {
+      const item: Json = matches.length === 1 ? {
         ...matches[0], diagnosticPath: browser['diagnosticPath'], screenshotPath: browser['screenshotPath']
       } : { reason: '批量上传未返回该文件的唯一结果', stage: 'verification', submitAttempted: true }
       try {
-        results.push(await saveUploadResult(jobId, materialName, item))
+        if (item['status'] === 'rejected_quality') {
+          const job = await readJob(jobId)
+          if (job['status'] !== 'rejected_quality' || job['verificationName'] !== materialName) {
+            throw new Error('千川拒绝项的本地检查点不一致')
+          }
+          results.push(rejectedUpload(job))
+          continue
+        }
+        results.push(await saveUploadResult(jobId, materialName, item, readiness.connection))
       } catch (error) {
         results.push(await saveInterruptedUpload(jobId, materialName, String(error)))
       }
     }
-    if (ids.length === 1) return results[0]
+    if (browser['uploadTaskParked'] === true) {
+      try {
+        const cleanup = await releaseUploadTaskPages(readiness.connection, qcId, principalId)
+        if (Number(cleanup['released']) > 0 && Number(cleanup['waiting']) === 0 && !Number(cleanup['active'])) {
+          // 上传结果仍由队列回执决定。静止页面已归档时，调度后续素材无需等用户关页。
+          for (const item of results) {
+            if (item['stage'] === 'upload_wait' || item['stage'] === 'verify') item['manualActionRequired'] = false
+          }
+        }
+      } catch (error) {
+        console.warn('[千川上传] 上传记录已保存，稍后核对任务标签：' + String(error))
+      }
+    }
+    if (ids.length === 1 && !fillToTen) return { ...results[0], parkedUploadPages }
     const combined: Json[] = [...results, ...rejected]
     const issue = combined.find((item) => item['manualActionRequired'] === true) ??
       combined.find((item) => item['ok'] === false)
     const successes = results.filter((item) => item['ok'] === true)
+    const targetComplete = fillToTen && successes.length === 10
     return {
-      ...issue, ok: successes.length > 0,
-      status: successes.length ? (issue ? 'partial' : 'succeeded') : (issue?.['status'] ?? 'failed'),
-      items: combined, remoteMaterialId: successes[successes.length - 1]?.['remoteMaterialId']
+      ...(targetComplete ? {} : issue), ok: successes.length > 0,
+      status: successes.length ? (issue && !targetComplete ? 'partial' : 'succeeded') : (issue?.['status'] ?? 'failed'),
+      items: combined, parkedUploadPages, remoteMaterialId: successes[successes.length - 1]?.['remoteMaterialId']
     }
   } catch (error) {
     const reason = String(error)
@@ -342,7 +563,7 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
     if (ids.length === 1 && results.length) return results[0]
     return {
       ok: false, status: results.some((item) => item['status'] === 'needs_review') ? 'needs_review' : 'failed',
-      stage: 'orchestration', error: reason, items: results
+      stage: 'orchestration', error: reason, items: [...results, ...rejected]
     }
   } finally {
     if (active) {
@@ -355,12 +576,15 @@ async function runUploadGroupCore(ids: number[]): Promise<Json> {
   }
 }
 
-async function runUploadGroup(ids: number[]): Promise<Json> {
+async function runUploadGroup(ids: number[], manualBatch = false, scheduled = false): Promise<Json> {
   if (!ids.length || ids.length > 10 || new Set(ids).size !== ids.length) throw new Error('请选择 1–10 条不同的上传任务')
   if (ids.some((id) => pendingJobs.has(id))) return { ok: false, status: 'deferred', error: '其中有上传任务正在执行或预检查' }
   ids.forEach((id) => pendingJobs.add(id))
   try {
-    const result = await runUploadGroupCore(ids)
+    const result = await runUploadGroupCore(ids, manualBatch, scheduled)
+    const productScoped = ['upload_refill', 'upload_transfer', 'verify'].includes(stringValue(result['stage'])) &&
+      result['loginRequired'] !== true &&
+      !/登录|验证码|完成验证|安全验证|风控|账号确认|账户选择|工作台|主体|广告主|无权|权限|授权冲突|访问限制/.test(stringValue(result['error']))
     const items = Array.isArray(result['items']) ? result['items'].map(asObject) : [result]
     for (const item of items) {
       if (item['status'] === 'succeeded') {
@@ -368,10 +592,40 @@ async function runUploadGroup(ids: number[]): Promise<Json> {
         if (Number.isSafeInteger(principalId)) schedulerBlockedPrincipalAccounts.delete(principalId)
       }
     }
-    return result
+    return { ...result, productScoped }
   } finally {
     ids.forEach((id) => pendingJobs.delete(id))
   }
+}
+
+function dueUploadGroup(anchor: Json, candidates: Json[], now = new Date()): number[] {
+  const today = now.toLocaleDateString('sv-SE')
+  const timestamp = now.toLocaleString('sv-SE').replace(' ', 'T')
+  return candidates.filter((job) => {
+    const scheduled = stringValue(job['scheduledDate'])
+    const retryAt = stringValue(job['nextRetryAt'])
+    return job['status'] === 'queued' && Boolean(scheduled) && scheduled <= today && (!retryAt || retryAt <= timestamp) &&
+      Number(job['accountId']) === Number(anchor['accountId']) &&
+      Number(job['qianchuanAccountId']) === Number(anchor['qianchuanAccountId']) &&
+      Number(job['principalAccountId'] ?? 0) === Number(anchor['principalAccountId'] ?? 0) &&
+      job['advertiserId'] === anchor['advertiserId'] && job['productId'] === anchor['productId']
+  }).slice(0, 10).map(job => jobIdFrom(job['id']))
+}
+
+export async function runDueProductUpload(rawJobId: unknown, sessionOnly = true): Promise<Json> {
+  const anchor = await readJob(jobIdFrom(rawJobId))
+  if (anchor['status'] !== 'queued') return { ok: false, status: 'deferred', error: '上传任务已由其它入口处理' }
+  if (sessionOnly && !isQianchuanUploadActiveInSession(jobIdFrom(anchor['id']))) {
+    return { ok: false, status: 'deferred', error: '上传任务尚未在本次会话启动' }
+  }
+  const due = await queueCommand('jobs', ['--status', 'queued', '--due-only', '--limit', '500',
+    '--account-id', String(numericField(anchor, 'accountId', 'account_id')),
+    '--qianchuan-account-id', String(numericField(anchor, 'qianchuanAccountId', 'qianchuan_account_id')),
+    '--product-id', stringValue(anchor['productId'])])
+  const candidates = Array.isArray(due['rows']) ? due['rows'].map(asObject) : []
+  const ids = dueUploadGroup(anchor, candidates.filter(job => !sessionOnly || isQianchuanUploadActiveInSession(jobIdFrom(job['id']))))
+  return ids.length ? runUploadGroup(ids, false, !sessionOnly)
+    : { ok: false, status: 'deferred', error: '本商品暂无符合本次范围的到期素材' }
 }
 
 export async function runOneUpload(rawJobId: unknown): Promise<Json> {
@@ -467,10 +721,10 @@ export function registerQianchuanUploadIpc(): void {
     activateQueuedUploads(queued)
     return queued
   }))
-  ipcMain.handle('qianchuan:upload:run', (_event, id: unknown) => reply(() => runOneUpload(id)))
+  ipcMain.handle('qianchuan:upload:run', (_event, id: unknown) => reply(() => runUploadGroup([jobIdFrom(id)], true)))
   ipcMain.handle('qianchuan:upload:runBatch', (_event, ids: unknown) => reply(async () => {
     if (!Array.isArray(ids) || ids.length < 2 || ids.length > 10) throw new Error('批量上传需要 2–10 条到期任务')
-    return runUploadGroup(ids.map(jobIdFrom))
+    return runUploadGroup(ids.map(jobIdFrom), true)
   }))
   ipcMain.handle('qianchuan:upload:retrySafe', (_event, rawId: unknown) => reply(async () => {
     const id = jobIdFrom(rawId)
@@ -554,36 +808,22 @@ async function schedulerTick(): Promise<void> {
       rows = await duePage(0)
     }
     if (rows.length) uploadScanAfterId = rows.length < 500 ? 0 : jobIdFrom(rows[rows.length - 1]['id'])
-    const today = new Date().toLocaleDateString('sv-SE')
     const ordered = rows.filter((job) => isQianchuanUploadActiveInSession(Number(job['id'])))
     const processed = new Set<number>()
     const waitingAccounts = new Set<number>()
     jobsLoop: for (const job of ordered) {
       const jobId = jobIdFrom(job['id'])
       if (processed.has(jobId)) continue
-      if (stringValue(job['scheduledDate']) > today) continue
-      const retryAt = stringValue(job['nextRetryAt'])
-      if (retryAt && retryAt > new Date().toLocaleString('sv-SE').replace(' ', 'T')) continue
-      const qcId = numericField(job, 'qianchuanAccountId', 'qianchuan_account_id')
       const principalId = Number(job['principalAccountId'] ?? job['principal_account_id']) || 0
-      const advertiserId = stringValue(job['advertiserId'] ?? job['advertiser_id'])
       if (schedulerBlockedPrincipalAccounts.has(principalId) || waitingAccounts.has(principalId)) continue
-      const group = ordered.filter((candidate) =>
-        !processed.has(jobIdFrom(candidate['id'])) &&
-        candidate['status'] === 'queued' &&
-        stringValue(candidate['scheduledDate']) <= today &&
-        Number(candidate['accountId']) === Number(job['accountId']) &&
-        Number(candidate['qianchuanAccountId']) === qcId &&
-        Number(candidate['principalAccountId'] ?? candidate['principal_account_id'] ?? 0) === principalId &&
-        stringValue(candidate['advertiserId'] ?? candidate['advertiser_id']) === advertiserId &&
-        stringValue(candidate['productId']) === stringValue(job['productId']) &&
-        (!stringValue(candidate['nextRetryAt']) ||
-          stringValue(candidate['nextRetryAt']) <= new Date().toLocaleString('sv-SE').replace(' ', 'T'))
-      ).slice(0, 10)
-      if (!group.length) continue
-      const ids = group.map((candidate) => jobIdFrom(candidate['id']))
+      const manual = manualUploadsWaitingForBrowser.has(jobId)
+      const ids = dueUploadGroup(job, ordered.filter(candidate => {
+        const candidateId = jobIdFrom(candidate['id'])
+        return !processed.has(candidateId) && manualUploadsWaitingForBrowser.has(candidateId) === manual
+      }))
+      if (!ids.length) continue
       ids.forEach((id) => processed.add(id))
-      const outcome = await runUploadGroup(ids)
+      const outcome = await runUploadGroup(ids, manual)
       if (outcome['status'] === 'deferred') {
         if (outcome['loginRequired'] === true) break jobsLoop
         if (outcome['stage'] === 'browser_preflight') waitingAccounts.add(principalId)
@@ -591,7 +831,7 @@ async function schedulerTick(): Promise<void> {
       }
       const stage = stringValue(outcome['stage'])
       const error = stringValue(outcome['error'])
-      if (outcome['manualActionRequired'] === true ||
+      if ((outcome['manualActionRequired'] === true && outcome['productScoped'] !== true) ||
         (outcome['ok'] === false && (/登录|验证码|无权限/.test(error) || /login|captcha/.test(stage)))) {
         if (principalId > 0) schedulerBlockedPrincipalAccounts.add(principalId)
       } else if (outcome['ok'] === false && ['connect', 'profile', 'account', 'navigate'].includes(stage)) {
@@ -681,4 +921,5 @@ export function disposeQianchuanUploadScheduler(): void {
   if (statusTimer) clearInterval(statusTimer)
   statusTimer = null
   sessionUploadJobIds.clear()
+  manualUploadsWaitingForBrowser.clear()
 }

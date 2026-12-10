@@ -13,9 +13,12 @@ import argparse
 import json
 import re
 import sqlite3
+import subprocess
 import sys
 from uuid import uuid4
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
@@ -36,6 +39,9 @@ DEFAULT_LIMITS = {
 OCCUPIED_STATUSES = ("queued", "uploading", "needs_review", "succeeded")
 MAX_DEFER_DAYS = 366
 AUTO_RETRY_DELAYS_MINUTES = (5, 15, 60)
+MAX_UPLOAD_VIDEO_BYTES = 1_000_000_000
+VIDEO_SPEC_VERSION = 1
+VIDEO_SPEC_TIMEOUT = "文件规格读取超时，请核对原片"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS qianchuan_quota_groups (
@@ -124,6 +130,14 @@ CREATE TABLE IF NOT EXISTS qianchuan_asset_quality_checks (
     reason TEXT NOT NULL,
     evidence_json TEXT NOT NULL DEFAULT '{}',
     checked_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS qianchuan_asset_video_specs (
+    asset_id INTEGER PRIMARY KEY,
+    file_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    file_mtime_ns INTEGER NOT NULL,
+    spec_version INTEGER NOT NULL,
+    reason TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS qianchuan_product_upload_status (
     account_id INTEGER NOT NULL REFERENCES accounts(id),
@@ -565,6 +579,14 @@ def _quality_reason(connection: sqlite3.Connection, asset_id: int, path: Path) -
     return f"劣质：{row['reason']}" if row["verdict"] == "poor_quality" else None
 
 
+def _cached_video_spec(connection: sqlite3.Connection, asset_id: int,
+                       fingerprint: tuple[str, int, int]) -> Optional[str]:
+    row = connection.execute("""SELECT reason FROM qianchuan_asset_video_specs
+        WHERE asset_id=? AND file_path=? AND file_size=? AND file_mtime_ns=? AND spec_version=?""",
+        (asset_id, *fingerprint, VIDEO_SPEC_VERSION)).fetchone()
+    return row["reason"] if row else None
+
+
 def eligible_assets(connection: sqlite3.Connection, account_id: int, limit: int = 200, *, all_rows: bool = False) -> Dict[str, Any]:
     _required_asset_schema(connection)
     account = connection.execute("SELECT name FROM accounts WHERE id = ?", (account_id,)).fetchone()
@@ -607,6 +629,13 @@ def eligible_assets(connection: sqlite3.Connection, account_id: int, limit: int 
         elif item["qualityVerdict"] == "poor_quality":
             item["reason"] = f"劣质：{quality['reason']}"
             item["reasonCode"] = "moving_watermark"
+        else:
+            try:
+                spec_reason = _cached_video_spec(connection, int(item["assetId"]), _quality_fingerprint(file_path))
+            except OSError:
+                spec_reason = None
+            if spec_reason:
+                item.update(eligible=False, reason=spec_reason, reasonCode="video_spec")
         result.append(item)
     return {"ok": True, "accountId": account_id, "rows": result}
 
@@ -827,15 +856,39 @@ def enqueue(
         raise ValueError("请选择至少一条素材")
     today = today or date.today()
     connection.commit()
+    spec_checks: dict[int, tuple[tuple[str, int, int] | None, str, str]] = {}
     for asset_id in ids:
         asset = connection.execute(
-            "SELECT file_path FROM assets WHERE id = ? AND account_id = ? "
-            "AND source_type = 'web_download' AND status = 'ready'",
+            "SELECT file_path FROM assets a WHERE id = ? AND account_id = ? "
+            "AND source_type = 'web_download' AND status = 'ready' AND NOT EXISTS ("
+            "SELECT 1 FROM qianchuan_upload_jobs j WHERE j.asset_id=a.id AND j.account_id=a.account_id)",
             (asset_id, account_id),
         ).fetchone()
         if asset:
             path = Path(str(asset["file_path"]))
             if path.suffix.lower() == ".mp4" and path.is_file():
+                try:
+                    fingerprint = _quality_fingerprint(path)
+                    reason = _cached_video_spec(connection, asset_id, fingerprint)
+                    code = "video_spec"
+                    if reason is None:
+                        issues = _upload_video_spec_issues(path, fingerprint[1])
+                        reason = "千川视频规格未通过：" + "；".join(issues) if issues else ""
+                        if _quality_fingerprint(path) != fingerprint:
+                            raise ValueError("本地视频文件在规格检查期间发生变化")
+                        if VIDEO_SPEC_TIMEOUT in issues:
+                            code = "video_spec_unavailable"
+                        else:
+                            connection.execute("""INSERT OR REPLACE INTO qianchuan_asset_video_specs
+                                (asset_id,file_path,file_size,file_mtime_ns,spec_version,reason)
+                                VALUES (?,?,?,?,?,?)""", (asset_id, *fingerprint, VIDEO_SPEC_VERSION, reason))
+                            connection.commit()
+                    spec_checks[asset_id] = (fingerprint, code, reason)
+                except (OSError, ValueError) as error:
+                    spec_checks[asset_id] = (None, "video_spec_unavailable", str(error))
+                    continue
+                if reason:
+                    continue
                 _check_quality(connection, asset_id, path)
     connection.execute("BEGIN IMMEDIATE")
     try:
@@ -887,12 +940,20 @@ def enqueue(
                 product_id = str(asset["product_id"]).strip()
                 if skips_existing_product_plan(connection, account_id, principal_id, advertiser_snapshot, product_id):
                     raise ValueError(EXISTING_PRODUCT_PLAN_SKIP)
-                poor_reason = _quality_reason(connection, asset_id, Path(str(asset["file_path"])))
+                path = Path(str(asset["file_path"]))
+                snapshot, spec_code, spec_reason = spec_checks.get(
+                    asset_id, (None, "video_spec_unavailable", "素材规格尚未核对"))
+                if snapshot is not None and snapshot != _quality_fingerprint(path):
+                    snapshot, spec_code, spec_reason = None, "video_spec_unavailable", "素材文件已变化，需重新核对规格"
+                if snapshot is None or spec_reason:
+                    rejected.append({"assetId": asset_id, "code": spec_code, "reason": spec_reason})
+                    continue
+                poor_reason = _quality_reason(connection, asset_id, path)
                 if poor_reason:
                     rejected.append({"assetId": asset_id, "code": "moving_watermark", "reason": poor_reason})
                     continue
                 scheduled = _reserve_date(connection, account_id, group_id, product_id, today)
-            except ValueError as error:
+            except (OSError, ValueError) as error:
                 rejected.append({"assetId": asset_id, "reason": str(error)})
                 continue
             timestamp = now_text()
@@ -957,14 +1018,176 @@ def _job_payload(row: sqlite3.Row) -> Dict[str, Any]:
     }
 
 
+def _decimal_measure(value: Any) -> Decimal | None:
+    try:
+        number = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return number if number.is_finite() else None
+
+
+def _upload_video_spec_issues(path: Path, size: int) -> list[str]:
+    if size > MAX_UPLOAD_VIDEO_BYTES:
+        return [f"文件大小 {size:,} 字节，最大允许 {MAX_UPLOAD_VIDEO_BYTES:,} 字节（1000 MB）"]
+    if path.suffix.lower() != ".mp4" or size <= 0:
+        return ["文件需要为非空 MP4"]
+
+    from download_queue import _ffprobe
+
+    try:
+        result = subprocess.run([
+            _ffprobe(), "-v", "error", "-select_streams", "V:0", "-show_entries",
+            "stream=width,height,sample_aspect_ratio,bit_rate,duration:stream_tags=rotate:"
+            "stream_side_data=rotation:format=duration", "-of", "json", str(path),
+        ], capture_output=True, encoding="utf-8", errors="replace", timeout=25, check=False,
+           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except FileNotFoundError as error:
+        raise ValueError("找不到 FFprobe，无法核对千川素材规格") from error
+    except subprocess.TimeoutExpired:
+        return [VIDEO_SPEC_TIMEOUT]
+    if result.returncode != 0:
+        return ["无法读取视频规格，请核对原片是否可播放"]
+    try:
+        data = json.loads(result.stdout)
+        stream = data["streams"][0]
+        width, height = int(stream["width"]), int(stream["height"])
+        sar_text = stream.get("sample_aspect_ratio")
+        sar = Fraction(1) if sar_text in (None, "N/A", "0:1") else Fraction(sar_text.replace(":", "/"))
+        rotation = _decimal_measure(next((side["rotation"] for side in stream.get("side_data_list", [])
+                                          if "rotation" in side), stream.get("tags", {}).get("rotate", 0)))
+        if min(width, height, sar) <= 0 or rotation is None:
+            raise ValueError("invalid video geometry")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError, ZeroDivisionError):
+        return ["无法读取视频宽高、像素宽高比或旋转信息"]
+
+    issues: list[str] = []
+    if rotation % 90:
+        issues.append(f"视频旋转角度为 {rotation}°，无法核对横竖画幅")
+    display_ratio = width * sar / height
+    if abs(rotation) % 180 == 90:
+        width, height = height, width
+        display_ratio = 1 / display_ratio
+    landscape = display_ratio >= 1
+    required_ratio = Fraction(16, 9) if landscape else Fraction(9, 16)
+    min_width, min_height, max_width, max_height = (1280, 720, 2560, 1440) if landscape else (720, 1280, 1440, 2560)
+    if display_ratio != required_ratio:
+        issues.append(f"画幅 {display_ratio.numerator}:{display_ratio.denominator}，要求横版 16:9 或竖版 9:16")
+    if not (min_width <= width <= max_width and min_height <= height <= max_height):
+        issues.append(f"分辨率 {width}×{height}，要求 {min_width}×{min_height} 至 {max_width}×{max_height}")
+
+    bitrate = _decimal_measure(stream.get("bit_rate"))
+    if bitrate is None or bitrate <= 0:
+        issues.append("无法核对视频流码率，要求至少 516 kbps")
+    elif bitrate < 516_000:
+        issues.append(f"视频码率 {bitrate / 1000:.3f} kbps，要求至少 516 kbps")
+    duration = _decimal_measure(data.get("format", {}).get("duration"))
+    if duration is None:
+        duration = _decimal_measure(stream.get("duration"))
+    if duration is None:
+        issues.append("无法核对视频时长，要求 4～300 秒")
+    elif not 4 <= duration <= 300:
+        issues.append(f"时长 {duration:f} 秒，要求 4～300 秒")
+    return issues
+
+
+def _video_spec_snapshot(path: Path) -> list[str | int]:
+    filename, size, modified = _quality_fingerprint(path)
+    return [filename, size, str(modified)]
+
+
+def preflight_video_specs(connection: sqlite3.Connection, job_ids: list[int]) -> Dict[str, Any]:
+    """在打开浏览器前核对原文件，将明确不合格的到期任务逐条退出上传队列。"""
+    if not 1 <= len(job_ids) <= 10 or len(set(job_ids)) != len(job_ids) or any(i <= 0 for i in job_ids):
+        raise ValueError("规格检查须提供 1–10 个不重复的上传任务 ID")
+    connection.commit()
+    rows = [_job(connection, job_id) for job_id in job_ids]
+    scope = ("account_id", "product_id", "qianchuan_account_id", "principal_account_id", "advertiser_id")
+    first_scope = tuple(rows[0][key] for key in scope)
+    checked_at = now_text()
+    checks = []
+    for row in rows:
+        if tuple(row[key] for key in scope) != first_scope:
+            raise ValueError("批量素材必须属于同一账号、商品和千川广告主")
+        if (row["status"] != "queued" or row["submit_attempted"] or row["remote_material_id"]
+                or row["scheduled_date"] > checked_at[:10]
+                or (row["next_retry_at"] and row["next_retry_at"] > checked_at)):
+            raise ValueError(f"素材任务 {row['id']} 未到期或状态已变化")
+        _check_upload_existing_plan(connection, row)
+        path = Path(row["file_path"])
+        try:
+            snapshot = _video_spec_snapshot(path)
+        except FileNotFoundError:
+            checks.append((row, None, ["本地视频文件不存在"]))
+            continue
+        issues = _upload_video_spec_issues(path, int(snapshot[1]))
+        checks.append((row, snapshot, issues))
+
+    ready: dict[str, list[str | int]] = {}
+    rejected = []
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        for row, snapshot, issues in checks:
+            job_id = int(row["id"])
+            current = _job(connection, job_id)
+            if tuple(current) != tuple(row):
+                raise ValueError(f"素材任务 {job_id} 在规格检查期间已变化，请重新检查")
+            _check_upload_existing_plan(connection, current)
+            path = Path(row["file_path"])
+            if snapshot is None:
+                if path.exists():
+                    raise ValueError(f"素材任务 {job_id} 的文件已更新，请重新检查")
+            elif snapshot != _video_spec_snapshot(path):
+                raise ValueError(f"素材任务 {job_id} 的文件已更新，请重新检查")
+            if not issues:
+                ready[str(job_id)] = snapshot
+                continue
+            reason = "千川视频规格未通过：" + "；".join(issues)
+            timestamp = now_text()
+            connection.execute(
+                "UPDATE qianchuan_upload_jobs SET status='rejected_quality', error_code='VIDEO_SPEC', "
+                "error_message=?, failure_stage='video_spec', next_retry_at=NULL, completed_at=?, updated_at=? WHERE id=?",
+                (reason, timestamp, timestamp, job_id),
+            )
+            _event(connection, job_id, "video_spec", "rejected_quality", reason,
+                   details={"remoteWriteAttempted": False, "quotaHeld": False})
+            rejected.append(_job_payload(_job(connection, job_id)))
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    return {"ok": True, "checkedFiles": ready, "rejectedJobs": rejected}
+
+
+def _verify_video_spec_snapshot(row: sqlite3.Row, checked_files: dict | None) -> None:
+    if checked_files is None:
+        return
+    if not isinstance(checked_files, dict):
+        raise ValueError("上传文件规格检查结果格式无效")
+    try:
+        unchanged = checked_files.get(str(row["id"])) == _video_spec_snapshot(Path(row["file_path"]))
+    except OSError:
+        unchanged = False
+    if not unchanged:
+        raise ValueError(f"素材任务 {row['id']} 的文件在规格检查后已变化，请重新检查")
+
+
+def _other_upload_count(connection: sqlite3.Connection, continuing_ids: tuple[int, ...]) -> int:
+    return int(connection.execute(
+        "SELECT COUNT(*) FROM qianchuan_upload_jobs WHERE status='uploading' "
+        "AND id NOT IN (SELECT value FROM json_each(?))", (json.dumps(continuing_ids),),
+    ).fetchone()[0])
+
+
 def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = None,
-          now: Optional[datetime] = None, *, track_handoff: bool = False) -> Dict[str, Any]:
+          now: Optional[datetime] = None, *, track_handoff: bool = False,
+          checked_files: dict | None = None, continuing_ids: tuple[int, ...] = ()) -> Dict[str, Any]:
     now = now or datetime.now()
     today = today or now.date()
     connection.commit()
     candidate = _job(connection, job_id)
     _check_upload_existing_plan(connection, candidate)
     if candidate["status"] == "queued":
+        _verify_video_spec_snapshot(candidate, checked_files)
         path = Path(str(candidate["file_path"]))
         if path.is_file():
             _check_quality(connection, int(candidate["asset_id"]), path)
@@ -978,6 +1201,7 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
             raise ValueError(f"该素材配额已顺延至 {row['scheduled_date']}")
         if row["next_retry_at"] and row["next_retry_at"] > now.isoformat(timespec="seconds"):
             raise ValueError(f"任务等待自动重试，预计 {row['next_retry_at']}")
+        _verify_video_spec_snapshot(row, checked_files)
         try:
             _validate_job_target_snapshot(connection, row)
         except ValueError as error:
@@ -986,9 +1210,7 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
             connection.commit()
             return {"ok": False, "blocked": True, "error": reason,
                     "job": _job_payload(_job(connection, job_id))}
-        running = int(connection.execute(
-            "SELECT COUNT(*) FROM qianchuan_upload_jobs WHERE status = 'uploading'"
-        ).fetchone()[0])
+        running = _other_upload_count(connection, continuing_ids)
         concurrency = _limits(connection, int(row["account_id"]))["maxConcurrentUploads"]
         if running >= concurrency:
             raise ValueError(f"当前上传并发已达 {concurrency}，稍后重试领取")
@@ -1047,7 +1269,8 @@ def claim(connection: sqlite3.Connection, job_id: int, today: Optional[date] = N
 
 
 def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
-                today: Optional[date] = None, now: Optional[datetime] = None, *, track_handoff: bool = False) -> Dict[str, Any]:
+                today: Optional[date] = None, now: Optional[datetime] = None, *, track_handoff: bool = False,
+                checked_files: dict | None = None, continuing_ids: tuple[int, ...] = ()) -> Dict[str, Any]:
     """同一账号、商品和千川账户的多条任务共用一次浏览器提交。"""
     if not 2 <= len(job_ids) <= 10 or len(set(job_ids)) != len(job_ids) or any(i <= 0 for i in job_ids):
         raise ValueError("批量上传须提供 2–10 个不重复的任务 ID")
@@ -1060,6 +1283,7 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
         if row["status"] != "queued":
             raise ValueError(f"任务 {job_id} 状态已变化，不能批量领取")
         _check_upload_existing_plan(connection, row)
+        _verify_video_spec_snapshot(row, checked_files)
         path = Path(str(row["file_path"]))
         if path.is_file():
             _check_quality(connection, int(row["asset_id"]), path)
@@ -1089,6 +1313,7 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
             raise ValueError("批量任务存在未到期或状态已变化的素材")
         for row in rows:
             _check_upload_existing_plan(connection, row)
+            _verify_video_spec_snapshot(row, checked_files)
         # 重启后可能同时积压多条跨日任务。先在当前事务中把旧日期临时
         # 重排到今天，再按整批检查配额；不足时回滚，交给安全的单条路径
         # 逐条重排，避免一半任务被批量锁住。
@@ -1133,9 +1358,7 @@ def claim_batch(connection: sqlite3.Connection, job_ids: List[int],
                     usage["groupVideos"] > group_video_cap or
                     usage["groupProducts"] > group_product_cap):
                 raise ValueError("跨日批量任务重排后当日配额不足")
-        running = int(connection.execute(
-            "SELECT COUNT(*) FROM qianchuan_upload_jobs WHERE status = 'uploading'"
-        ).fetchone()[0])
+        running = _other_upload_count(connection, continuing_ids)
         if running >= _limits(connection, account_id)["maxConcurrentUploads"]:
             raise ValueError("当前上传并发已满，稍后重试批量领取")
         paths: set[str] = set()
@@ -1234,6 +1457,153 @@ def mark_batch_upload_handoff(
         for job_id, verification_name, file_path in files:
             _mark_upload_handoff(connection, job_id, verification_name, account_id, qc_id,
                                  product_id, file_path, advertiser_id)
+
+
+def legacy_upload_batches(connection: sqlite3.Connection, target: tuple[int, str, int, int, str]) -> list[dict[str, Any]]:
+    prefix = "浏览器诊断文件："
+    rows = connection.execute("""SELECT e.reason, GROUP_CONCAT(DISTINCT j.id) jobs
+        FROM qianchuan_upload_jobs j JOIN qianchuan_upload_events e ON e.job_id=j.id
+        WHERE j.account_id=? AND j.product_id=? AND j.qianchuan_account_id=? AND j.principal_account_id=?
+          AND j.advertiser_id=? AND j.status='needs_review' AND j.submit_attempted=1 AND j.remote_material_id=''
+          AND j.failure_stage='upload_wait' AND e.stage='upload_wait' AND e.outcome='needs_review'
+          AND instr(e.reason,?)=1
+        GROUP BY e.reason HAVING COUNT(DISTINCT j.id)=10 ORDER BY MAX(e.id) DESC LIMIT 10""", (*target, prefix))
+    return [{"jobs": [int(job) for job in row["jobs"].split(",")],
+             "diagnostic": row["reason"][len(prefix):]} for row in rows]
+
+
+def resume_upload_batch(connection: sqlite3.Connection, job_ids: list[int], target: tuple[int, str, int, int, str],
+                        diagnostic: str, *, activate: bool = False) -> list[Dict[str, Any]]:
+    """核对原上传面板的待核查任务；仅在页面身份和文件都已确认后恢复其原状态。"""
+    if not 1 <= len(job_ids) <= 10 or len(set(job_ids)) != len(job_ids) or not diagnostic:
+        raise ValueError("原千川批次缺少唯一任务或诊断记录")
+    if activate:
+        connection.execute("BEGIN IMMEDIATE")
+    try:
+        rows = [_job(connection, job_id) for job_id in job_ids]
+        scope = ("account_id", "product_id", "qianchuan_account_id", "principal_account_id", "advertiser_id")
+        if _table_exists(connection, "publish_queue") and connection.execute(
+            "SELECT 1 FROM publish_queue WHERE id IN (38,39) AND account_id=? AND product_id=?", target[:2],
+        ).fetchone():
+            raise ValueError("原千川上传批次不在可续传范围")
+        if skips_existing_product_plan(connection, target[0], target[3], target[4], target[1]):
+            raise ValueError(EXISTING_PRODUCT_PLAN_SKIP)
+        for row in rows:
+            if (tuple(row[key] for key in scope) != target or row["status"] != "needs_review"
+                    or not row["submit_attempted"] or row["remote_material_id"]
+                    or row["failure_stage"] not in ("upload_wait", "upload_refill")
+                    or not re.fullmatch(r"TG-[0-9a-f]{24}", row["verification_name"] or "")
+                    or not connection.execute("""SELECT 1 FROM qianchuan_upload_events
+                        WHERE job_id=? AND stage IN ('upload_wait','upload_refill') AND outcome='needs_review'
+                        AND reason=?""", (row["id"], f"浏览器诊断文件：{diagnostic}")).fetchone()):
+                raise ValueError("原上传任务、预确认阶段或诊断记录不一致")
+            _validate_job_target_snapshot(connection, row)
+        if activate:
+            timestamp = now_text()
+            for row in rows:
+                connection.execute("UPDATE qianchuan_upload_jobs SET status='uploading',started_at=?,updated_at=? WHERE id=?",
+                                   (timestamp, timestamp, row["id"]))
+                _event(connection, row["id"], "upload_resume", "started", "已核对原上传面板，保留已交接的文件")
+            connection.commit()
+        return [_job_payload(row) for row in rows]
+    except Exception:
+        if activate:
+            connection.rollback()
+        raise
+
+
+def reject_batch_video_spec(connection: sqlite3.Connection, job_id: int,
+                            verification_name: str, reason: str) -> None:
+    """记录本轮明确被千川拒绝、且已从待确认列表移除的文件。"""
+    with connection:
+        changed = connection.execute(
+            "UPDATE qianchuan_upload_jobs SET status='rejected_quality', error_code='PLATFORM_VIDEO_SPEC', "
+            "error_message=?, failure_stage='upload_wait', next_retry_at=NULL, completed_at=?, updated_at=? "
+            "WHERE id=? AND status='uploading' AND submit_attempted=1 AND verification_name=? AND remote_material_id=''",
+            (reason, now_text(), now_text(), job_id, verification_name),
+        )
+        if changed.rowcount != 1:
+            raise ValueError(f"被拒素材任务 {job_id} 的上传状态已变化，需核对")
+        _event(connection, job_id, "upload_wait", "rejected_quality", reason,
+               details={"removedFromCurrentBatch": True, "quotaHeld": False})
+
+
+def record_removed_transfer_failure(connection: sqlite3.Connection, job_id: int, verification_name: str,
+                                   reason: str) -> dict[str, Any]:
+    """原确认前失败行已核对并移除。保留同一任务，限制原面板和完整流程各重试一次。"""
+    connection.execute("BEGIN IMMEDIATE")
+    try:
+        job = _job(connection, job_id)
+        if (job["status"] != "uploading" or not job["submit_attempted"] or job["remote_material_id"]
+                or job["verification_name"] != verification_name):
+            raise ValueError("失败素材的任务归属或上传检查点已变化")
+        if _table_exists(connection, "publish_queue") and connection.execute("""SELECT 1 FROM publish_queue
+            WHERE id IN (38,39) AND account_id=? AND product_id=?""", (job["account_id"], job["product_id"])).fetchone():
+            raise ValueError("该历史任务不在重传范围")
+        _validate_job_target_snapshot(connection, job)
+        prior = {e["outcome"] for e in connection.execute("""SELECT outcome FROM qianchuan_upload_events
+            WHERE job_id=? AND stage='upload_transfer_retry'""", (job_id,))}
+        retry_enabled = retry_config(connection)["autoRetryEnabled"]
+        now = datetime.now()
+        timestamp = now.isoformat(timespec="seconds")
+        if retry_enabled and "same_panel" not in prior:
+            outcome = "same_panel"
+        else:
+            outcome = "queued" if retry_enabled and "queued" not in prior else "failed"
+            retry_at = (now + timedelta(minutes=AUTO_RETRY_DELAYS_MINUTES[0])).isoformat(timespec="seconds")
+            connection.execute("""UPDATE qianchuan_upload_jobs SET status=?, error_code='UPLOAD_TRANSFER_FAILED',
+                error_message=?, failure_stage='upload_transfer', submit_attempted=0, started_at=NULL,
+                completed_at=?, next_retry_at=?, auto_retry_count=?, updated_at=? WHERE id=?""",
+                (outcome, reason, timestamp if outcome == "failed" else None,
+                 retry_at if outcome == "queued" else None, int(outcome == "queued"), timestamp, job_id))
+        _event(connection, job_id, "upload_transfer_retry", outcome, reason,
+               details={"removedBeforeConfirmation": True, "quotaHeld": outcome != "failed"})
+        connection.commit()
+        return {"outcome": outcome, "job": _job_payload(_job(connection, job_id))}
+    except Exception:
+        connection.rollback()
+        raise
+
+
+def claim_upload_refills(connection: sqlite3.Connection, anchor_id: int, continuing_ids: tuple[int, ...],
+                         allowed_ids: list[int], used_names: set[str], limit: int) -> list[Dict[str, Any]]:
+    """只从本轮授权的同商品到期任务中领取替补，复用配额与本地质检。"""
+    if not 1 <= limit <= 10:
+        raise ValueError("本次上传面板的替补数量无效")
+    anchor = _job(connection, anchor_id)
+    scope = ("account_id", "product_id", "qianchuan_account_id", "principal_account_id", "advertiser_id", "quota_group_id")
+    target = tuple(anchor[key] for key in scope)
+    for job_id in continuing_ids:
+        current = _job(connection, job_id)
+        if current["status"] != "uploading" or not current["submit_attempted"] or tuple(current[key] for key in scope) != target:
+            raise ValueError("同一千川上传面板的任务状态或归属已变化")
+    timestamp = now_text()
+    rows = connection.execute(
+        "SELECT * FROM qianchuan_upload_jobs WHERE id IN (SELECT value FROM json_each(?)) "
+        "AND status='queued' AND submit_attempted=0 AND remote_material_id='' "
+        "AND scheduled_date<=? AND (next_retry_at IS NULL OR next_retry_at<=?) ORDER BY scheduled_date,id",
+        (json.dumps(allowed_ids), timestamp[:10], timestamp),
+    ).fetchall()
+    candidate_ids = []
+    names = set(used_names)
+    for row in rows:
+        name = Path(row["file_path"]).stem.casefold()
+        if name not in names and tuple(row[key] for key in scope) == target:
+            names.add(name)
+            candidate_ids.append(int(row["id"]))
+    for offset in range(0, len(candidate_ids), limit):
+        chunk = candidate_ids[offset:offset + limit]
+        checks = preflight_video_specs(connection, chunk)["checkedFiles"]
+        approved = [job_id for job_id in chunk if str(job_id) in checks]
+        if len(approved) == 1:
+            result = claim(connection, approved[0], track_handoff=True, checked_files=checks, continuing_ids=continuing_ids)
+            if result["ok"]:
+                return [result["job"]]
+        elif approved:
+            result = claim_batch(connection, approved, track_handoff=True, checked_files=checks, continuing_ids=continuing_ids)
+            if result["ok"]:
+                return result["jobs"]
+    return []
 
 
 def signal_replacement_candidates(connection: sqlite3.Connection) -> Dict[str, Any]:
@@ -1658,12 +2028,16 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--qianchuan-account-id", type=int)
     add.add_argument("--principal-account-id", type=int)
     add.add_argument("--advertiser-id")
+    specs = commands.add_parser("preflight-video-specs", help="在浏览器启动前检查本地素材规格")
+    specs.add_argument("--ids", required=True, help="逗号分隔的任务 ID")
     lock = commands.add_parser("claim", help="原子锁定单条到期任务；禁止重复上传")
     lock.add_argument("--id", type=int, required=True)
     lock.add_argument("--track-handoff", action="store_true")
+    lock.add_argument("--checked-files", type=json.loads)
     batch_lock = commands.add_parser("claim-batch", help="原子锁定同账号同商品 2–10 条到期任务")
     batch_lock.add_argument("--ids", required=True, help="逗号分隔的任务 ID")
     batch_lock.add_argument("--track-handoff", action="store_true")
+    batch_lock.add_argument("--checked-files", type=json.loads)
     one = commands.add_parser("job", help="只读查询单条任务，供浏览器前置检查")
     one.add_argument("--id", type=int, required=True)
     done = commands.add_parser("complete", help="远端 ID 回读后标记成功")
@@ -1742,11 +2116,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 ids = [int(value.strip()) for value in args.asset_ids.split(",") if value.strip()]
                 result = enqueue(connection, args.account_id, ids, args.qianchuan_account_id,
                                  principal_account_id=args.principal_account_id, advertiser_id=args.advertiser_id)
+            elif args.command == "preflight-video-specs":
+                result = preflight_video_specs(connection, [int(part.strip()) for part in args.ids.split(",")])
             elif args.command == "claim":
-                result = claim(connection, args.id, track_handoff=args.track_handoff)
+                result = claim(connection, args.id, track_handoff=args.track_handoff, checked_files=args.checked_files)
             elif args.command == "claim-batch":
                 result = claim_batch(connection, [int(part.strip()) for part in args.ids.split(",")],
-                                     track_handoff=args.track_handoff)
+                                     track_handoff=args.track_handoff, checked_files=args.checked_files)
             elif args.command == "job":
                 row = _job(connection, args.id)
                 _check_upload_existing_plan(connection, row)

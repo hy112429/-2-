@@ -5,16 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect, sync_playwright, TimeoutError as PlaywrightTimeoutError
 
-from db import connect
 from qianchuan_plan import (
-    COST_MODE, SCALE_MODE, SMART_SOURCE, UPLOAD_SOURCES, _job_parameters,
-    duplicate_material_ids, plan_materials,
+    COST_MODE, SCALE_MODE, SMART_SOURCE, UPLOAD_SOURCES, _account_target_snapshot,
+    _job_parameters, _profile, _schedule_problem, _settings, _validate_plan_target_snapshot,
+    duplicate_material_ids, plan_materials, plan_release_wait,
 )
 from qianchuan_browser import (
     PLAN_CREATE_PATH, PLAN_LIST_PATH, UploadStopped,
@@ -35,32 +37,47 @@ def plan_id_in_list_text(body: str, plan_name: str, budget: int,
         return ""
     index = matches[0]
     segment = lines[index:index + 18]
+    id_pattern = r"ID[：:]\s*(\d{8,20})"
+    next_plan_id = next((offset for offset, line in enumerate(segment[2:], 2)
+                         if re.fullmatch(id_pattern, line)), len(segment) + 1)
+    segment = segment[:next_plan_id - 1]
     if len(segment) < 12:
         return ""
-    found = re.fullmatch(r"ID[：:]\s*(\d{8,20})", segment[1])
+    found = re.fullmatch(id_pattern, segment[1])
     if not found or delivery_mode not in segment:
         return ""
-    if not any(re.fullmatch(rf"{budget}\s*元", line) for line in segment):
+    if not any(re.fullmatch(r"每日预算|投放日预算|日预算", label) and re.fullmatch(rf"{budget}\s*元", value)
+               for label, value in zip(segment, segment[1:])):
         return ""
     return found.group(1)
 
 
-def verify_created_plan(context, job: dict, budget: int, workbench=None, *, delivery_mode: str = COST_MODE) -> str:
-    """创建回执不带 ID 时，只读回查千川计划列表，不重新提交。"""
+def verify_created_plan(context, job: dict, budget: int, workbench=None, *, delivery_mode: str = COST_MODE,
+                        allow_missing: bool = False) -> str:
+    """只读回查当前广告主的唯一计划。"""
     advertiser = str(job["advertiser_id"])
-    reuse = workbench is not None
-    list_page = _claim_task_page(context, advertiser, PLAN_LIST_PATH, reuse=reuse)
+    list_page = _claim_task_page(context, advertiser, PLAN_LIST_PATH, reuse=False)
     try:
         _load_task_page(list_page, advertiser, PLAN_LIST_PATH, workbench)
-        list_page.get_by_text(str(job["plan_name"]), exact=True).first.wait_for(
-            state="visible", timeout=20_000)
+        name = str(job["plan_name"])
+        try:
+            list_page.get_by_text(name, exact=True).first.wait_for(state="visible", timeout=20_000)
+        except PlaywrightTimeoutError:
+            if not allow_missing:
+                raise
         check_qianchuan_task_page(list_page, advertiser, workbench)
         if urlparse(list_page.url).path != PLAN_LIST_PATH:
-            return ""
-        return plan_id_in_list_text(list_page.locator("body").inner_text(),
-                                    str(job["plan_name"]), budget, delivery_mode)
+            raise ValueError("未进入目标广告主的计划列表")
+        body = list_page.locator("body").inner_text()
+        receipt = plan_id_in_list_text(body, name, budget, delivery_mode)
+        if allow_missing and not receipt:
+            if name in {line.strip() for line in body.splitlines()}:
+                raise ValueError("列表出现同名计划，无法唯一核对计划 ID、投放方式及日预算")
+            if not re.search(r"^ID[：:]\s*\d{8,20}\s*$|^暂无数据\s*$", body, re.M):
+                raise ValueError("千川计划列表还未读到有效内容，请稍后核查")
+        return receipt
     finally:
-        _finish_task_page(list_page, advertiser, PLAN_LIST_PATH, reuse=reuse, submitted=False)
+        _finish_task_page(list_page, advertiser, PLAN_LIST_PATH, reuse=False, submitted=False)
 
 
 def one(locator, label: str):
@@ -81,32 +98,48 @@ def exact(page, label: str):
         return one(content, label)
 
 
-def form_job(db_path: Path, job_id: int):
-    with connect(db_path) as db:
+def form_job(db_path: Path, job_id: int, *, single_product: bool = False, dry_run: bool = False):
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=15)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("BEGIN")
         job = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=?", (job_id,)).fetchone()
-        if not job or job["status"] != "submitting":
+        if not job or (job["status"] != "submitting" and not (dry_run and job["status"] == "ready")):
             raise UploadStopped("本机计划任务未取得执行锁", stage="input")
-        settings = db.execute("SELECT * FROM qianchuan_plan_settings WHERE qianchuan_account_id=?",
-                              (job["qianchuan_account_id"],)).fetchone()
-        if (not settings or int(job["daily_budget_yuan"] or 0) < 50 or
-                (not settings["enabled"] and str(job["creation_source"] or "auto") != "manual")):
+        account_id, qc_id, product_id = int(job["account_id"]), int(job["qianchuan_account_id"]), str(job["product_id"])
+        principal, advertiser = _validate_plan_target_snapshot(db, job)
+        if _account_target_snapshot(db, account_id, qc_id, advertiser) != (principal, advertiser):
+            raise UploadStopped("投放主体绑定已变化，请重新核对", stage="target_snapshot")
+        if not dry_run:
+            wait = plan_release_wait(db, job, single_product=single_product)
+            if wait:
+                raise UploadStopped(wait, stage="plan_release")
+            if job["schedule_state"] == "scheduled":
+                problem = _schedule_problem(db, job)
+                if problem:
+                    raise UploadStopped(problem, stage="settings")
+        live = _settings(db, qc_id)
+        automatic = str(job["creation_source"] or "auto") != "manual"
+        if int(job["daily_budget_yuan"] or 0) < 50 or (automatic and not live["enabled"]):
             raise UploadStopped("千川账户未启用自动计划，或未配置至少 50 元日预算", stage="input")
         rows = db.execute("""SELECT DISTINCT remote_material_id,material_name
             FROM qianchuan_upload_jobs WHERE account_id=? AND qianchuan_account_id=?
-            AND product_id=? AND status='succeeded' AND remote_material_id<>''""",
-            (job["account_id"], job["qianchuan_account_id"], job["product_id"])).fetchall()
+            AND product_id=? AND principal_account_id=? AND advertiser_id=?
+            AND status='succeeded' AND remote_material_id<>''""",
+            (account_id, qc_id, product_id, principal, advertiser)).fetchall()
         requested = json.loads(job["material_ids_json"])
-        settings = _job_parameters(job, dict(settings))
+        settings = _job_parameters(job, live)
+        if automatic and not dry_run and _profile(live) != _profile(settings):
+            raise UploadStopped("自动投放配置已变化，请重新确认", stage="settings")
         if (settings["daily_budget_yuan"] != int(job["daily_budget_yuan"])
                 or settings["roi_target"] != float(job["roi_target"])):
             raise UploadStopped("千川计划任务快照与已锁定参数不一致", stage="input")
-        if settings.get("review_before_publish"):
-            account_id, qc_id, product_id = int(job["account_id"]), int(job["qianchuan_account_id"]), str(job["product_id"])
+        if not dry_run and settings["video_source"] in UPLOAD_SOURCES:
             if duplicate_material_ids(db, account_id, qc_id, product_id):
                 raise UploadStopped("目标广告主存在重复远端素材 ID，请先核对归属", stage="material_review")
             approved, reason, _ = plan_materials(
                 db, account_id, qc_id, product_id, settings)
-            if settings["video_source"] != "uploaded" or not requested or not set(requested).issubset(approved):
+            if not requested or not set(requested).issubset(approved):
                 raise UploadStopped(reason or "部分素材的审核或商品归属已变化，请重新核对", stage="material_review")
             names = {str(row["remote_material_id"]): str(row["material_name"]) for row in rows}
             if not set(requested).issubset(names):
@@ -260,7 +293,7 @@ def _release_product_authorization(page, item, product_id: str, advertiser: str)
     return True
 
 
-def select_product(page, product_id: str, *, advertiser: str = ""):
+def select_product(page, product_id: str, *, advertiser: str = "", dry_run: bool = False):
     exact(page, "添加商品").click(timeout=8_000)
     guide_skipped = _skip_product_drawer_guide(page)
     filter_cleared = False
@@ -289,6 +322,13 @@ def select_product(page, product_id: str, *, advertiser: str = ""):
             guide_skipped = True
     item = one(marker, "商品 ID")
     _check_existing_product_plan(item, product_id)
+    if dry_run:
+        area = _product_authorization_area(item)
+        if area is not None:
+            raise UploadStopped("目标商品存在投放授权冲突，请在千川核对", stage="product_authorization", manual=True)
+        if not nearest_checkbox(item, "商品选择框").is_enabled():
+            raise UploadStopped("目标商品当前不可选", stage="product")
+        return
     if _release_product_authorization(page, item, product_id, advertiser):
         try:
             search = one(search_fields, "解除授权后的商品搜索框")
@@ -589,8 +629,13 @@ def add_title(page, title: str):
 
 def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                 diagnostics_dir: Path, douyin_account_id: int = 0,
-                dry_run: bool = False) -> dict:
-    job, settings, materials = form_job(db_path, job_id)
+                dry_run: bool = False, single_product: bool = False) -> dict:
+    try:
+        job, settings, materials = form_job(db_path, job_id, dry_run=dry_run, single_product=single_product)
+    except Exception as error:
+        waiting = isinstance(error, UploadStopped) and error.stage == "plan_release"
+        return {"ok": True, "status": "waiting_release" if waiting else "blocked",
+                "submitAttempted": False, "reason": str(error)}
     advertiser = str(job["advertiser_id"])
     if douyin_account_id and douyin_account_id != int(job["account_id"]):
         raise UploadStopped("抖音浏览器与计划任务账号不一致", stage="profile")
@@ -605,7 +650,6 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
     page = None
     submitted = confirmed = False
     reuse = False
-    responses: list[str] = []
     submission_errors: list[str] = []
     api_events: list[dict[str, str | int]] = []
     playwright = None
@@ -629,7 +673,9 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         exact(page, "添加商品").wait_for(state="visible", timeout=10_000)
         page.get_by_text("投放日预算", exact=True).first.wait_for(state="visible", timeout=10_000)
         stage = "product"
-        select_product(page, str(job["product_id"]), advertiser=advertiser)
+        select_product(page, str(job["product_id"]), advertiser=advertiser, dry_run=dry_run)
+        if dry_run:
+            return {"ok": True, "status": "product_verified", "submitAttempted": False}
         stage = "budget"
         delivery_mode = settings["delivery_mode"]
         if delivery_mode not in {COST_MODE, SCALE_MODE}:
@@ -702,7 +748,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         page.wait_for_timeout(2_000)
         if name_input.input_value() != job["plan_name"]:
             raise UploadStopped("计划名称回显不一致", stage=stage)
-        if str(job["product_id"]) not in page.locator("body").inner_text():
+        if not re.search(rf"(?<!\d){re.escape(str(job['product_id']))}(?!\d)", page.locator("body").inner_text()):
             raise UploadStopped("提交前商品 ID 不在计划页", stage=stage)
         stage = "submit"
         # 平台介绍提示可能浮在表单上；先关闭一次性提示，
@@ -712,15 +758,9 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
             acknowledgement.first.click(timeout=8_000)
         publish = exact(page, "发布计划")
         check_qianchuan_task_page(page, advertiser, workbench)
-        if settings.get("review_before_publish"):
-            form_job(db_path, job_id)
+        form_job(db_path, job_id, single_product=single_product)
         if not publish.is_enabled():
             raise UploadStopped("千川发布计划按钮不可用，请检查素材、标题和预算", stage="submit")
-        if dry_run:
-            return {"ok": True, "status": "ready_to_publish", "submitAttempted": False,
-                    "selectedUploadedVideos": uploaded_count,
-                    "selectedMaterialIds": selected_material_ids,
-                    "skippedMaterialIds": skipped_material_ids}
         def capture(response):
             request = response.request
             parsed = urlparse(response.url)
@@ -734,15 +774,9 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                                            "code": str(payload.get("code", ""))[:40] if isinstance(payload, dict) else "",
                                            "message": str(payload.get("msg") or payload.get("message") or "")[:160]
                                            if isinstance(payload, dict) else ""})
-                    if isinstance(payload, dict) and payload.get("code") in (0, "0"):
-                        data = payload.get("data") or {}
-                        found = (data.get("ad_id") or data.get("adId") or data.get("plan_id")
-                                 or data.get("promotion_id") or data.get("promotionId")) if isinstance(data, dict) else None
-                        if ((re.search(r"create|publish|promotion|plan", path, re.I)
-                             or str(job["product_id"]) in (request.post_data or ""))
-                                and re.fullmatch(r"\d{8,20}", str(found or ""))):
-                            responses.append(str(found))
-                    elif isinstance(payload, dict):
+                    if isinstance(payload, dict) and payload.get("code") not in (0, "0") and re.search(
+                        r"create|publish|submit", path, re.I
+                    ):
                         message = str(payload.get("msg") or payload.get("message") or "")[:160]
                         if message and message.lower() not in {"ok", "success"}:
                             submission_errors.append(f"{path}: {message}")
@@ -762,6 +796,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
             # 对应全域投放，再点最终按钮；仍按一次不确定提交处理。
             if workbench is not None:
                 check_qianchuan_task_page(page, advertiser, workbench)
+            form_job(db_path, job_id, single_product=single_product)
             exact(page, "确认发布").click(timeout=8_000)
         page.wait_for_timeout(12_000)
         # 点击后若平台才展示介绍，关闭它以便截图能看清表单和校验结果；
@@ -773,28 +808,25 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         (diagnostics_dir / f"plan-{job_id}-events.json").write_text(
             json.dumps(api_events, ensure_ascii=False, indent=2), encoding="utf-8")
         page.screenshot(path=str(screenshot), full_page=True)
-        unique = set(responses)
-        if not unique:
-            try:
-                verified = verify_created_plan(browser.contexts[0], job,
-                                               int(settings["daily_budget_yuan"]), workbench, delivery_mode=delivery_mode)
-                if verified:
-                    unique.add(verified)
-            except Exception:
-                # 列表暂未同步时保留待核查，绝不再次点击发布。
-                pass
+        verified = ""
+        try:
+            verified = verify_created_plan(browser.contexts[0], job, int(settings["daily_budget_yuan"]),
+                                           workbench, delivery_mode=delivery_mode)
+        except Exception:
+            # 列表暂未同步时留待核查，不能重新点击发布。
+            pass
         material_note = (f"；本次选中 {selected_count} 条视频，其中已上传素材 {uploaded_count} 条，另有 "
                          f"{len(skipped_material_ids)} 条平台暂不可选：{','.join(skipped_material_ids)}"
                          if skipped_material_ids else
                          f"；本次选中 {selected_count} 条视频，其中已上传素材 {uploaded_count} 条")
         if not custom:
             material_note = "；本次使用仅智能优选素材"
-        if len(unique) == 1:
+        if verified:
             confirmed = True
-            return {"ok": True, "status": "published", "remotePlanId": unique.pop(),
+            return {"ok": True, "status": "published", "remotePlanId": verified,
                     "submitAttempted": True, "screenshotPath": str(screenshot),
                     "selectedMaterialIds": selected_material_ids,
-                    "reason": "平台创建回执含明确计划 ID" + material_note}
+                    "reason": "已在目标广告主计划列表回读唯一计划 ID" + material_note}
         feedback = ("；平台提示：" + "；".join(dict.fromkeys(submission_errors))[:450]
                     if submission_errors else "")
         if not any(re.search(r"create|publish|submit", str(event.get("path")), re.I)
@@ -809,6 +841,8 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                 page.screenshot(path=str(screenshot), full_page=True, timeout=8_000)
             except Exception:
                 pass
+        if not submitted and isinstance(error, UploadStopped) and error.stage == "plan_release":
+            return {"ok": True, "status": "waiting_release", "submitAttempted": False, "reason": str(error)}
         return {"ok": True, "status": "needs_review" if submitted else "blocked",
                 "remotePlanId": "", "submitAttempted": submitted,
                 "screenshotPath": str(screenshot) if screenshot.exists() else "",
@@ -820,6 +854,29 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
             playwright.stop()
 
 
+def read_plan_receipt(db_path: Path, job_id: int, profile_path: Path, port: int) -> str:
+    uri = db_path.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=15)) as db:
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE id=? AND status='needs_review'", (job_id,)).fetchone()
+        if row is None:
+            raise ValueError("计划已经处理或不在待核查状态")
+        principal, advertiser = _validate_plan_target_snapshot(db, row)
+        qc_id = int(row["qianchuan_account_id"])
+        job = dict(row)
+        params = _job_parameters(row, _settings(db, qc_id))
+    read_verified_port(profile_path, port, qc_id, 0, principal)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        if len(browser.contexts) != 1:
+            raise ValueError("千川浏览器上下文不唯一")
+        context = browser.contexts[0]
+        workbench = (require_confirmed_qianchuan_workbench(context, advertiser)
+                     if is_managed_qianchuan_profile(profile_path) else None)
+        return verify_created_plan(context, job, int(params["daily_budget_yuan"]),
+                                   workbench, delivery_mode=params["delivery_mode"], allow_missing=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, required=True)
@@ -827,12 +884,22 @@ def main() -> int:
     parser.add_argument("--profile-path", type=Path, required=True)
     parser.add_argument("--cdp-port", type=int, required=True)
     parser.add_argument("--douyin-account-id", type=int, default=0)
-    parser.add_argument("--diagnostics-dir", type=Path, required=True)
-    parser.add_argument("--dry-run", action="store_true", help="检查草稿但不点击发布计划")
+    parser.add_argument("--diagnostics-dir", type=Path)
+    parser.add_argument("--dry-run", action="store_true", help="只读检查目标商品")
+    parser.add_argument("--single-product", action="store_true")
+    parser.add_argument("--read-receipt", action="store_true")
     args = parser.parse_args()
-    print(json.dumps(create_plan(args.db, args.job_id, args.profile_path, args.cdp_port,
-                                 args.diagnostics_dir, args.douyin_account_id, args.dry_run),
-                     ensure_ascii=False), flush=True)
+    if args.read_receipt:
+        try:
+            result = {"ok": True, "remotePlanId": read_plan_receipt(args.db, args.job_id, args.profile_path, args.cdp_port)}
+        except Exception as error:
+            result = {"ok": False, "reason": str(error)}
+    else:
+        if args.diagnostics_dir is None:
+            parser.error("执行计划需要 --diagnostics-dir")
+        result = create_plan(args.db, args.job_id, args.profile_path, args.cdp_port,
+                             args.diagnostics_dir, args.douyin_account_id, args.dry_run, args.single_product)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
     return 0
 
 

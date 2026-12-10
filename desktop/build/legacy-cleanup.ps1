@@ -5,11 +5,13 @@ param(
     [Parameter(Mandatory = $true)][string]$Manifest,
     [AllowEmptyString()][string]$OldUserDir = '',
     [AllowEmptyString()][string]$OldMachineDir = '',
-    [AllowEmptyString()][string]$PortableDir = ''
+    [AllowEmptyString()][string]$PortableDir = '',
+    [AllowEmptyString()][string]$ErrorFile = ''
 )
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$failureExitCode = 1
 $appDataDir = Join-Path $env:APPDATA 'touguang-client-client-data-v1'
 $documents = @('client-data', 'data', 'downloads', 'browser-profiles', 'session-data', 'Partitions',
     'Local State', 'Preferences', 'app-settings.json', 'selection-schedule.json', 'Local Storage', 'Network')
@@ -93,14 +95,14 @@ function Save-UserData([string]$Source, [string]$Backup, [string]$Label) {
     return @{ original = $sourceFull; snapshot = $destination; kind = $Label }
 }
 
-function Confirm-Closed([string[]]$Roots) {
+function Get-UpgradeBlocker([string[]]$Roots) {
     $running = Get-CimInstance Win32_Process -Filter "Name='touguang-client.exe' OR Name='chrome.exe' OR Name='msedge.exe'"
     foreach ($process in $running) {
-        if ($process.Name -eq 'touguang-client.exe') { throw '旧客户端仍在运行，请退出后重试。' }
+        if ($process.Name -eq 'touguang-client.exe') { return '旧客户端仍在运行，请退出后重试。' }
         if (($process.CommandLine -as [string]) -match '(?i)--user-data-dir') {
             foreach ($root in $Roots) {
                 if ($root -and $process.CommandLine.IndexOf($root, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-                    throw '客户端专属浏览器仍在运行，请关闭该窗口后重试。'
+                    return '客户端专属浏览器仍在运行，请关闭该窗口后重试。'
                 }
             }
         }
@@ -170,7 +172,11 @@ try {
                 if ((Test-InPath $root $path) -or (Test-InPath $path $root)) { throw "旧程序与业务数据目录重叠：$path" }
             }
         }
-        Confirm-Closed ($protectedRoots + $oldPaths + @($portable))
+        $blocker = Get-UpgradeBlocker ($protectedRoots + $oldPaths + @($portable))
+        if ($blocker) {
+            $failureExitCode = 20
+            throw $blocker
+        }
         $backup = Reserve-BackupRoot
         $sources = @()
         $sources += @(Save-UserData $appDataDir $backup 'current-userdata')
@@ -208,6 +214,15 @@ try {
         Write-Output "升级备份：$($plan.backup)"
     }
 } catch {
-    Write-Output $_.Exception.Message
-    exit 1
+    $failureMessage = $_.Exception.Message
+    if ($ErrorFile) {
+        try {
+            # NSIS 按 UTF-16LE 读取临时文件，避免 nsExec 捕获 UTF-8 时依赖系统代码页。
+            [IO.File]::WriteAllText($ErrorFile, $failureMessage, [Text.UnicodeEncoding]::new($false, $false))
+        } catch {
+            Write-Output $_.Exception.Message
+        }
+    }
+    Write-Output $failureMessage
+    exit $failureExitCode
 }

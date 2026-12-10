@@ -3,7 +3,7 @@ import type { Cookie } from 'electron'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { attachProbe } from './probe'
-import { closeAutomationLaunchedBrowser, closeManagedAccountBrowser, commandManagedBrowser, inspectManagedBrowserPages, openManagedBrowser, validateManagedProfilePath, type ManagedBrowserProgress } from './external_browser'
+import { closeAutomationLaunchedBrowser, closeManagedAccountBrowser, commandManagedBrowser, inspectManagedBrowserPages, openManagedBrowser, validateManagedProfilePath, withManagedCollectorBrowser, type ManagedBrowserProgress } from './external_browser'
 import { getClientPaths } from './app-dirs'
 import {
   beginRegistryReservation,
@@ -827,16 +827,15 @@ export function registerLoginIpc(): void {
       }
     }
     const runManagedSelection = async (data: Record<string, unknown>): Promise<Record<string, unknown>> => {
-      const result = await commandManagedBrowser('run-selection', data, browserOptions, onProgress)
-      if (params.closeAfterAutomation === true) {
-        try {
-          await closeAutomationLaunchedBrowser(browserOptions)
-        } catch (error) {
-          // 不用浏览器清理失败覆盖已完成的加车结果；下次账号切换时可继续复用该 profile。
-          console.warn(`[自动选品] 账号 ${params.accountId} 的浏览器未能自动关闭：${String(error)}`)
-        }
+      const run = (): Promise<Record<string, unknown>> =>
+        commandManagedBrowser('run-selection', data, browserOptions, onProgress)
+      if (params.closeAfterAutomation !== true) return run()
+
+      const profilePath = validateManagedProfilePath(browserOptions.profileKey, browserOptions.profilePath)
+      if (!existsSync(join(profilePath, 'Default')) && !existsSync(join(profilePath, 'Local State'))) {
+        return run()
       }
-      return result
+      return withManagedCollectorBrowser(browserOptions, run)
     }
     if (params.previewOnly === true) {
       return runManagedSelection(params)

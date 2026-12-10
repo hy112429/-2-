@@ -1,5 +1,5 @@
 import { clipboard, ipcMain, type WebContents } from 'electron'
-import { randomUUID } from 'node:crypto'
+import { randomInt, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { onProductCaptured } from './probe'
@@ -57,6 +57,7 @@ interface BaiyingCaptureAccount {
   profilePath?: string
   downloadPath?: string
   status: string
+  settingsUnavailable?: boolean
 }
 
 /** 解析输入行 */
@@ -273,20 +274,28 @@ async function runBatch(
   })
 }
 
-async function loadBaiyingCaptureAccounts(): Promise<BaiyingCaptureAccount[]> {
+async function loadBaiyingCaptureAccounts({ forMaterials = false, ownerAccountId = 0 } = {}): Promise<BaiyingCaptureAccount[]> {
   const listed = await runScript('account_manager.py', { args: ['account-list'], onEvent: () => undefined }).promise
   if (!listed.ok || !listed.result) throw new Error(listed.error ?? '读取账号列表失败')
   const rows = (listed.result as { accounts?: Array<Record<string, unknown>> }).accounts ?? []
-  const activeRows = rows.filter((row) => row.status === 'active' && Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0)
+  const usableRows = rows.filter((row) => (row.status === 'active' || Number(row.id) === ownerAccountId) &&
+    Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0)
   const accounts: BaiyingCaptureAccount[] = []
-  for (const row of activeRows) {
+  for (const row of usableRows) {
     const id = Number(row.id)
+    const account = { id, name: String(row.name ?? `账号-${id}`), status: String(row.status ?? '') }
     const settingsReply = await runScript('selection_settings.py', {
       args: ['get', '--account-id', String(id)],
       onEvent: () => undefined
-    }).promise
+    }).promise.catch((error: unknown): ScriptOutcome => ({
+      ok: false, error: error instanceof Error ? error.message : String(error)
+    }))
     if (!settingsReply.ok || !settingsReply.result) {
-      throw new Error(`读取账号“${String(row.name ?? id)}”的百应浏览器路径失败：${settingsReply.error ?? '未知错误'}`)
+      const reason = `读取账号“${String(row.name ?? id)}”的百应浏览器路径失败：${settingsReply.error ?? '未知错误'}`
+      if (!forMaterials) throw new Error(reason)
+      console.warn(`[百应素材] ${reason}`)
+      accounts.push({ ...account, settingsUnavailable: true })
+      continue
     }
     const settings = (settingsReply.result as {
       settings?: { account?: { browserProfilePath?: unknown; downloadPath?: unknown } }
@@ -294,9 +303,7 @@ async function loadBaiyingCaptureAccounts(): Promise<BaiyingCaptureAccount[]> {
     const configuredPath = typeof settings?.browserProfilePath === 'string' ? settings.browserProfilePath.trim() : ''
     const downloadPath = typeof settings?.downloadPath === 'string' ? settings.downloadPath.trim() : ''
     accounts.push({
-      id,
-      name: String(row.name ?? `账号-${id}`),
-      status: String(row.status ?? ''),
+      ...account,
       ...(configuredPath ? { profilePath: configuredPath } : {}),
       ...(downloadPath ? { downloadPath } : {})
     })
@@ -320,57 +327,20 @@ async function readPromotionOwner(productId: string): Promise<StoredPromotionOwn
   return stored.result as StoredPromotionOwner
 }
 
-async function resolvePromotionOwner(productId: string, accounts: BaiyingCaptureAccount[], allowUnowned = false): Promise<{
+function resolvePromotionOwner(resolved: StoredPromotionOwner, accounts: BaiyingCaptureAccount[]): {
   account: BaiyingCaptureAccount
   commodityId: string
   source: string
-} | null> {
-  const resolved = await readPromotionOwner(productId)
-  if (resolved.found) {
-    const account = accounts.find((row) => row.id === resolved.accountId)
-    if (account) {
-      return { account, commodityId: String(resolved.commodityId ?? ''), source: String(resolved.accountSource ?? '选品记录') }
-    }
-    // 浏览缓存只表明过去由哪个账号看过商品，不代表已经用该账号加车。
-    // 明确的加车、选品登记或发布记录仍须严格归属原账号。
-    if (resolved.accountSource !== '百应浏览缓存') {
-      throw new Error(`该商品的${resolved.accountSource ?? '选品'}账号 ${resolved.accountId ?? '未知'} 已停用或不存在；请启用原账号后重试`)
-    }
+} | null {
+  if (!resolved.found) return null
+  const account = accounts.find((row) => row.id === resolved.accountId)
+  if (account) {
+    const commodityId = String(resolved.commodityId ?? '')
+    return { account, commodityId: /^\d{8,20}$/.test(commodityId) ? commodityId : '',
+      source: String(resolved.accountSource ?? '选品记录') }
   }
-
-  // 未有有效归属，或仅有停用账号的旧浏览缓存时，优先匹配现有账号浏览器中的商品页。
-  const matches: Array<{ account: BaiyingCaptureAccount; commodityId: string }> = []
-  for (const account of accounts) {
-    let profilePath: string
-    try {
-      profilePath = validateManagedProfilePath(`account-${account.id}`, account.profilePath)
-    } catch {
-      continue
-    }
-    const probe = await runScript('baiying_promotion_videos.py', {
-      args: ['--find-open-product', '--product-id', productId, '--profile-path', profilePath],
-      onEvent: () => undefined
-    }).promise
-    const found = probe.result as { found?: boolean; commodityId?: string } | undefined
-    if (probe.ok && found?.found && /^\d{8,20}$/.test(String(found.commodityId ?? ''))) {
-      matches.push({ account, commodityId: String(found.commodityId) })
-    }
-  }
-  if (matches.length > 1) throw new Error('多个账号浏览器都打开了该商品，无法确定选品账号；请先通过软件选品记录归属')
-  if (matches.length === 1) return { ...matches[0], source: '已打开的百应商品页' }
-
-  // 仅有一个启用账号时，旧缓存的推广 ID 可用作打开商品页的线索；
-  // 是否有权限读取带货内容仍由该账号自己的百应登录态和页面响应验证。
-  const cachedCommodityId = String(resolved.commodityId ?? '')
-  if (resolved.accountSource === '百应浏览缓存' && /^\d{8,20}$/.test(cachedCommodityId) && accounts.length === 1) {
-    return { account: accounts[0], commodityId: cachedCommodityId, source: '唯一启用账号（旧浏览缓存仅供定位商品）' }
-  }
-  if (resolved.accountSource === '百应浏览缓存' && accounts.length > 1) {
-    if (allowUnowned) return null
-    throw new Error('旧浏览缓存对应账号已停用，当前有多个启用账号；无法自动确定下载账号。请先在目标账号专属百应浏览器打开该商品页')
-  }
-  if (allowUnowned) return null
-  throw new Error('未找到可用的选品账号记录，也没有启用账号的专属百应浏览器打开该商品页')
+  if (resolved.accountSource === '百应浏览缓存') return null
+  throw new Error(`找不到素材归属账号 ${resolved.accountId ?? '未知'}，无法确认下载归属。`)
 }
 
 const CART_DOWNLOAD_ACTIVE = new Set<string>()
@@ -436,41 +406,78 @@ function withCartCollector<T>(work: () => Promise<T>): Promise<T> {
   return result
 }
 
-async function findCartCollectors(accounts: BaiyingCaptureAccount[]) {
-  const collectors = []
+const CART_DOWNLOAD_PLATFORM_STOP = /限流|频控|冷却|访问频繁|请求频繁|操作频繁|环境存在风险|验证码|扫码|安全验证|HTTP\s*429|too many requests/i
+const CART_DOWNLOAD_ACCOUNT_STOP = /登录态|请先登录|登录百应|未授权|无权限|HTTP\s*(401|403)/i
+const CART_COLLECTOR_ERROR = /^采集账号 \d+（(?:使用已存推广 ID|由采集会话定位)）：/
+
+function shouldStopMaterialCollection(reason: string): boolean {
+  return /\b11001\b|风控/i.test(reason) || CART_DOWNLOAD_PLATFORM_STOP.test(reason)
+}
+
+export function cartDownloadRequiresManualAction(error: unknown): boolean {
+  const reason = String(error ?? '')
+  return CART_DOWNLOAD_PLATFORM_STOP.test(reason) ||
+    (CART_DOWNLOAD_ACCOUNT_STOP.test(reason) && !CART_COLLECTOR_ERROR.test(reason))
+}
+
+async function findMaterialCollectors(accounts: BaiyingCaptureAccount[]) {
+  const collectors: Array<{
+    account: BaiyingCaptureAccount
+    options: { profileKey: string; profilePath?: string }
+    profilePath: string
+    inspectable: boolean
+    baiyingOpen: boolean
+  }> = []
   const profileErrors: string[] = []
   for (const account of accounts) {
+    if (account.status !== 'active' || account.settingsUnavailable) continue
     const options = { profileKey: `account-${account.id}`, profilePath: account.profilePath }
     try {
       const profilePath = validateManagedProfilePath(options.profileKey, options.profilePath)
       const { inspectable, baiyingOpen } = await inspectManagedBrowserPages(options)
-      collectors.push({ accountId: account.id, options, profilePath, inspectable, baiyingOpen })
+      collectors.push({ account, options, profilePath, inspectable, baiyingOpen })
     } catch (error) {
       const reason = `采集账号 ${account.id}：${error instanceof Error ? error.message : String(error)}`
       profileErrors.push(reason)
-      console.warn(`[加车后视频] ${reason}`)
+      console.warn(`[百应素材] ${reason}`)
     }
   }
   if (!collectors.length) throw new Error(profileErrors.join('；') || '没有可用的已配置百应采集账号')
+  for (let index = collectors.length - 1; index > 0; index--) {
+    const other = randomInt(index + 1)
+    const collector = collectors[index]
+    collectors[index] = collectors[other]
+    collectors[other] = collector
+  }
+  // 优先复用已有的百应标签，连接条件相同的账号按随机顺序逐个使用。
   return collectors.sort((a, b) => Number(b.baiyingOpen) - Number(a.baiyingOpen)
     || Number(b.inspectable) - Number(a.inspectable))
 }
 
+interface CartDownloadRetryCheckpoint {
+  completedCount: number
+  targetCount: number
+}
+
 /** 加车成功后采集同款作品，按原账号记录下载和去重，失败不回滚加车。 */
-async function runCartVideoDownload(accountId: number, productId: string, commodityId: string, minimumUniqueCount = 0): Promise<void> {
+async function runCartVideoDownload(
+  accountId: number, productId: string, commodityId: string, minimumUniqueCount = 0, retry?: CartDownloadRetryCheckpoint
+): Promise<void> {
   if (!Number.isSafeInteger(accountId) || accountId < 1 || !/^\d{8,20}$/.test(productId)) {
     throw new Error('加车下载的账号或商品 ID 无效')
   }
   const downloadId = `cart:${accountId}:${productId}`
   updateMaterialDownload(downloadId, { status: 'preparing' })
   const dbPath = getClientPaths().databasePath
-  const quota = await getPromotionVideoQuota(accountId)
-  const target = Math.min(500, Math.max(quota, minimumUniqueCount))
-  const validCommodityId = /^\d{8,20}$/.test(commodityId) ? commodityId : ''
-  await cartState('schedule', accountId, productId,
-    ['--commodity-id', validCommodityId, '--target-count', String(target)])
+  let target = retry?.targetCount ?? Math.min(500, Math.max(await getPromotionVideoQuota(accountId), minimumUniqueCount))
+  if (!retry) {
+    const validCommodityId = /^\d{8,20}$/.test(commodityId) ? commodityId : ''
+    await cartState('schedule', accountId, productId,
+      ['--commodity-id', validCommodityId, '--target-count', String(target)])
+  }
   const claim = await cartState('start', accountId, productId)
   const job = claim['job'] as { attemptCount?: number; commodityId?: string; uniqueCount?: number; targetCount?: number; status?: string } | undefined
+  if (retry && job?.targetCount !== undefined) target = job.targetCount
   updateMaterialDownload(downloadId, { targetCount: job?.targetCount ?? target, completedCount: Number(job?.uniqueCount ?? 0) })
   if (claim['started'] !== true) {
     updateMaterialDownload(downloadId, job?.status === 'completed'
@@ -485,9 +492,9 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
   let sourceExhausted = false
   const paginationIssues: string[] = []
   try {
-    const accounts = (await loadBaiyingCaptureAccounts()).sort((a, b) => a.id - b.id)
+    const accounts = await loadBaiyingCaptureAccounts({ forMaterials: true, ownerAccountId: accountId })
     const owner = accounts.find((row) => row.id === accountId)
-    if (!owner) throw new Error(`素材归属账号 ${accountId} 已停用或不存在`)
+    if (!owner) throw new Error(`找不到素材归属账号 ${accountId}，无法确认下载归属。`)
     updateMaterialDownload(downloadId, { accountName: owner.name })
     const existing = await existingCartVideos(dbPath, accountId, productId)
     const downloadedIds = new Set(existing.videoIds)
@@ -538,7 +545,7 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
           console.warn(`[加车后视频] 归属账号 ${accountId} 商品 ${productId}：读取已存推广 ID 失败，继续用采集会话定位。${reason}`)
         }
       }
-      const collectors = await withCartCollector(() => findCartCollectors(accounts))
+      const collectors = await withCartCollector(() => findMaterialCollectors(accounts))
       const candidateIds = new Set<string>()
       const accountRoot = owner.downloadPath || join(getDownloadDir(), safePathSegment(owner.name, `账号-${accountId}`))
       const folder = join(accountRoot, cartDownloadDate(), productId)
@@ -546,12 +553,14 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
       sourceExhausted = true
       for (const collector of collectors) {
         if (uniqueCount >= target) break
-        const collectorId = collector.accountId
+        const collectorId = collector.account.id
         const args = ['--db', dbPath, '--account-id', String(accountId), '--product-id', productId,
-          '--profile-path', collector.profilePath, '--candidate-limit', String(candidateLimit)]
-        // 归属账号可复用已保存的推广 ID，其他采集账号由自己的百应会话定位商品。
+          '--profile-path', collector.profilePath, '--candidate-limit', String(candidateLimit),
+          '--collector-account-id', String(collectorId)]
+        // 原账号可直接复用其推广 ID，换号时只把它用作普通搜索失败后的线索。
         const useOwnerCommodity = collectorId === accountId && ownerCommodityId !== ''
         if (useOwnerCommodity) args.push('--commodity-id', ownerCommodityId)
+        else if (ownerCommodityId) args.push('--fallback-commodity-id', ownerCommodityId)
         const lookupMode = useOwnerCommodity ? '使用已存推广 ID' : '由采集会话定位'
         const outcome = await withCartCollector(() => withManagedCollectorBrowser(collector.options, () =>
           runScript('baiying_promotion_videos.py', {
@@ -563,6 +572,7 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
         const found = outcome.result as {
           ok?: boolean; productId?: string; available?: number
           sourceExhausted?: boolean; paginationIssue?: string
+          detailFallback?: string
           videos?: Array<{ videoId: string; url: string; publishTime?: number }>
         } | undefined
         if (!outcome.ok || found?.ok !== true || found.productId !== productId || !Array.isArray(found.videos)) {
@@ -571,7 +581,11 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
           discoveryErrors.push(accountError)
           sourceExhausted = false
           console.warn(`[加车后视频] 归属账号 ${accountId} 商品 ${productId}：${accountError}`)
-          if (/11001|限流|频控|冷却|验证码|扫码|安全验证|too many requests/i.test(reason)) break
+          if (shouldStopMaterialCollection(reason)) {
+            // Keep the stop reason visible even when the stored error is truncated.
+            failure = [accountError, ...discoveryErrors.slice(0, -1)].join('；')
+            break
+          }
           continue
         }
         const videos = found.videos
@@ -584,7 +598,7 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
         if (found.sourceExhausted !== true) {
           paginationIssues.push(`采集账号 ${collectorId}：${found.paginationIssue || '未确认候选已查完'}`)
         }
-        console.info(`[加车后视频] 归属账号 ${accountId} 商品 ${productId}：采集账号 ${collectorId}（${lookupMode}）返回 ${videos.length} 条同款视频`)
+        console.info(`[加车后视频] 归属账号 ${accountId} 商品 ${productId}：采集账号 ${collectorId}（${found.detailFallback ? '搜索失败后直达详情' : lookupMode}）返回 ${videos.length} 条同款视频`)
         for (const [index, video] of videos.entries()) {
           if (uniqueCount >= target) break
           if (!/^\d{8,25}$/.test(video.videoId) || !/^https:\/\//.test(video.url) || downloadedIds.has(video.videoId)) continue
@@ -663,18 +677,21 @@ async function runCartVideoDownload(accountId: number, productId: string, commod
 }
 
 /** 选品回调只负责触发，视频下载与后续选品、图转视频和发布并行。 */
-export function fireCartVideoDownload(accountId: number, productId: string, commodityId = '', minimumUniqueCount = 0): void {
+export function fireCartVideoDownload(
+  accountId: number, productId: string, commodityId = '', minimumUniqueCount = 0, retry?: CartDownloadRetryCheckpoint
+): boolean {
   const key = `${accountId}:${productId}`
   sessionCartDownloads.set(key, { accountId, productId })
-  if (CART_DOWNLOAD_ACTIVE.has(key)) return
+  if (CART_DOWNLOAD_ACTIVE.has(key)) return false
   CART_DOWNLOAD_ACTIVE.add(key)
   const downloadId = `cart:${key}`
   if (Number.isSafeInteger(accountId) && accountId > 0 && /^\d{8,20}$/.test(productId)) {
     startMaterialDownload({ id: downloadId, source: 'cart', accountId, productId, status: 'queued' })
+    if (retry) updateMaterialDownload(downloadId, retry)
   }
   const previous = CART_DOWNLOAD_TAILS.get(accountId) ?? Promise.resolve()
   const current = previous.then(() => withCartDownloadSlot(
-    () => runCartVideoDownload(accountId, productId, commodityId, minimumUniqueCount)))
+    () => runCartVideoDownload(accountId, productId, commodityId, minimumUniqueCount, retry)))
     .catch((error) => {
       const reason = error instanceof Error ? error.message : String(error)
       failActiveMaterialDownload(downloadId, reason)
@@ -685,6 +702,7 @@ export function fireCartVideoDownload(accountId: number, productId: string, comm
       if (CART_DOWNLOAD_TAILS.get(accountId) === current) CART_DOWNLOAD_TAILS.delete(accountId)
     })
   CART_DOWNLOAD_TAILS.set(accountId, current)
+  return true
 }
 
 async function cartDownloadSchedulerTick(): Promise<void> {
@@ -736,6 +754,74 @@ export async function getCartVideoDownloadStatus(accountId: number, productId: s
   return (result['job'] as Record<string, unknown> | null) ?? null
 }
 
+export interface CartDownloadRetryTarget {
+  accountId: number
+  productId: string
+}
+
+export interface CartDownloadRetryResult extends CartDownloadRetryTarget {
+  status: 'queued' | 'waiting' | 'skipped'
+  reason?: string
+}
+
+async function retryCartDownloads(targets: unknown): Promise<{ ok: boolean; items: CartDownloadRetryResult[]; error?: string }> {
+  if (!Array.isArray(targets) || !targets.length) {
+    return { ok: false, items: [], error: '请选择要重试下载的商品。' }
+  }
+  const items: CartDownloadRetryResult[] = []
+  const seen = new Set<string>()
+  for (const target of targets as Array<Partial<CartDownloadRetryTarget> | null>) {
+    const accountId = target?.accountId
+    const productId = target?.productId
+    if (typeof accountId !== 'number' || !Number.isSafeInteger(accountId) || accountId < 1 ||
+        typeof productId !== 'string' || !/^\d{8,20}$/.test(productId)) {
+      items.push({ accountId: 0, productId: '', status: 'skipped', reason: '账号或商品 ID 无效。' })
+      continue
+    }
+    const key = `${accountId}:${productId}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    const result: CartDownloadRetryResult = { accountId, productId, status: 'skipped' }
+    items.push(result)
+    try {
+      const job = await getCartVideoDownloadStatus(accountId, productId)
+      if (!job) {
+        result.reason = '找不到原下载任务。'
+        continue
+      }
+      if (CART_DOWNLOAD_ACTIVE.has(key) || job['status'] === 'queued' || job['status'] === 'running') {
+        result.reason = '任务已在队列中或正在下载。'
+        continue
+      }
+      if (job['status'] !== 'failed' && job['status'] !== 'partial') {
+        result.reason = job['status'] === 'completed' ? '素材已下载完成。' : '当前状态无需重试下载。'
+        continue
+      }
+      const retryAt = String(job['nextRetryAt'] ?? '')
+      if (Date.parse(retryAt) > Date.now()) {
+        result.status = 'waiting'
+        result.reason = `下次可重试时间 ${retryAt.replace('T', ' ')}。`
+        continue
+      }
+      if (cartDownloadRequiresManualAction(job['error'])) {
+        result.reason = '原任务记录了平台限制或验证，等待原任务恢复。'
+        continue
+      }
+      const checkpoint = { completedCount: Number(job['uniqueCount']), targetCount: Number(job['targetCount']) }
+      if (!Number.isSafeInteger(checkpoint.completedCount) || checkpoint.completedCount < 0 ||
+          !Number.isSafeInteger(checkpoint.targetCount) || checkpoint.targetCount < 10 || checkpoint.targetCount > 500) {
+        result.reason = '原下载任务的素材数量无法核对。'
+        continue
+      }
+      if (fireCartVideoDownload(accountId, productId, '', 0, checkpoint)) result.status = 'queued'
+      else result.reason = '任务已在队列中或正在下载。'
+    } catch {
+      result.reason = '读取下载任务失败，请刷新后重试。'
+    }
+  }
+  return { ok: true, items }
+}
+
 /** 发布后入千川沿用该选品账号的同款作品下载额度。 */
 export async function getPromotionVideoQuota(accountId: number): Promise<number> {
   const outcome = await runScript('baiying_promotion_videos.py', {
@@ -753,6 +839,7 @@ export async function getPromotionVideoQuota(accountId: number): Promise<number>
 // ---------------------------------------------------------------- IPC 注册
 
 export function registerBaiyingBatchIpc(): void {
+  ipcMain.handle('assets:retryCartDownloads', (_event, targets: unknown) => retryCartDownloads(targets))
   ipcMain.handle('baiying:cartDownloadStatus', async (_event, accountId: number, productId: string) => {
     try {
       return await cartState('get', accountId, productId)
@@ -801,50 +888,59 @@ export function registerBaiyingBatchIpc(): void {
     let failedStage = 'resolve_account'
     appendProductDownloadLog(logContext, { stage: 'product_search_started' })
     try {
-      const accounts = (await loadBaiyingCaptureAccounts()).sort((a, b) => a.id - b.id)
-      if (accounts.length === 0) throw new Error('没有启用的百应账号，请先启用并登录账号')
-      const owner = await resolvePromotionOwner(productId, accounts, true)
-      const candidates = owner ? [owner.account] : accounts
+      const stored = await readPromotionOwner(productId)
+      const accounts = await loadBaiyingCaptureAccounts({ forMaterials: true, ownerAccountId: stored.accountId })
+      const owner = resolvePromotionOwner(stored, accounts)
+      const candidates = await withCartCollector(() => findMaterialCollectors(accounts))
       appendProductDownloadLog(logContext, {
         stage: 'account_candidates', candidateCount: candidates.length, hasOwner: !!owner
       })
       failedStage = 'read_sale_list'
       const failures: string[] = []
-      for (const account of candidates) {
+      for (const collector of candidates) {
+        const { account, options, profilePath } = collector
         const accountId = account.id
+        const downloadAccount = owner?.account ?? account
+        const sameAccount = downloadAccount.id === accountId
+        const savedPromotionId = sameAccount ? owner?.commodityId : undefined
         const accountLog = { ...logContext, accountId }
         const attemptStartedAt = Date.now()
         appendProductDownloadLog(accountLog, {
-          stage: 'account_lookup_started', accountName: account.name, hasSavedPromotionId: !!owner?.commodityId
+          stage: 'account_lookup_started', accountName: account.name, hasSavedPromotionId: Boolean(savedPromotionId),
+          downloadAccountId: downloadAccount.id
         })
         try {
-          const options = { profileKey: `account-${accountId}`, profilePath: account.profilePath }
-          // 下载只连接已运行的专属 Chrome；登录预检会自动启动可见浏览器窗口。
-          // Python 在账号自己的后台标签中校验百应登录与商品身份。
-          const profilePath = validateManagedProfilePath(options.profileKey, options.profilePath)
-          const args = ['--account-id', String(accountId), '--product-id', productId, '--profile-path', profilePath, '--diagnostics']
-          if (owner?.commodityId) args.push('--commodity-id', owner.commodityId)
-          const outcome = await runScript('baiying_promotion_videos.py', {
-            args,
-            onEvent: (event) => {
-              if (event.type === 'product_video_diagnostic' && event.data && typeof event.data === 'object') {
-                appendProductDownloadLog(accountLog, event.data as Record<string, unknown>)
+          // 素材目标与数量按归属账号处理，页面查询使用本次候选账号的专属会话。
+          const args = ['--account-id', String(downloadAccount.id), '--product-id', productId, '--profile-path', profilePath,
+            '--collector-account-id', String(accountId), '--diagnostics']
+          if (savedPromotionId) args.push('--commodity-id', savedPromotionId)
+          else if (owner?.commodityId) args.push('--fallback-commodity-id', owner.commodityId)
+          const outcome = await withCartCollector(() => withManagedCollectorBrowser(options, () =>
+            runScript('baiying_promotion_videos.py', {
+              args,
+              onEvent: (event) => {
+                if (event.type === 'product_video_diagnostic' && event.data && typeof event.data === 'object') {
+                  appendProductDownloadLog(accountLog, event.data as Record<string, unknown>)
+                }
               }
-            }
-          }).promise
+            }).promise
+          ))
           if (!outcome.ok || !outcome.result) throw new Error(outcome.error ?? '读取百应同款带货作品失败')
-          const result = outcome.result as { commodityId?: string; videos?: unknown[]; available?: number }
-          const videoCount = Array.isArray(result.videos) ? result.videos.length : 0
+          const result = outcome.result as { ok?: boolean; productId?: string; commodityId?: string; videos?: unknown[]; available?: number }
+          if (result.ok !== true || result.productId !== productId || !Array.isArray(result.videos)) {
+            throw new Error('百应未确认目标商品的同款视频响应')
+          }
+          const videoCount = result.videos.length
           appendProductDownloadLog(accountLog, {
             stage: 'account_lookup_finished', result: videoCount ? 'found' : 'empty',
             videoCount, available: result.available, elapsedMs: Date.now() - attemptStartedAt
           })
-          if (!owner && videoCount === 0) {
+          if (videoCount === 0) {
             failures.push(`账号-${accountId}：已找到商品但百应未返回同款视频`)
             continue
           }
           let cacheWarning = ''
-          if (result.commodityId && /^\d{8,20}$/.test(result.commodityId)) {
+          if (sameAccount && result.commodityId && /^\d{8,20}$/.test(result.commodityId)) {
             const saved = await runScript('baiying_cache.py', {
               args: [
                 'set-commodity', '--product-id', productId,
@@ -862,9 +958,10 @@ export function registerBaiyingBatchIpc(): void {
             videoCount, elapsedMs: Date.now() - startedAt
           })
           return {
-            ...(outcome.result as Record<string, unknown>), accountId, accountName: account.name,
-            downloadPath: account.downloadPath ?? '', diagnosticId,
-            accountSource: owner?.source ?? '按账号顺序在百应核验',
+            ...result, commodityId: sameAccount ? result.commodityId : owner?.commodityId || undefined,
+            accountId: downloadAccount.id, accountName: downloadAccount.name,
+            downloadPath: downloadAccount.downloadPath ?? '', diagnosticId,
+            accountSource: owner?.source ?? '实际采集账号',
             ...(cacheWarning ? { cacheWarning } : {})
           }
         } catch (error) {
@@ -876,7 +973,7 @@ export function registerBaiyingBatchIpc(): void {
               : /登录态|登录百应/.test(reason) ? '登录会话不可用'
               : /权限/.test(reason) ? '权限或页面不可用' : '未核验到可用列表'
           })
-          if (owner || /11001|限流|验证码|安全验证|风控/i.test(reason)) {
+          if (shouldStopMaterialCollection(reason)) {
             throw new Error(`账号“${account.name}”：${reason}`)
           }
           failures.push(`账号-${accountId}：${reason}`)

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import json
+import os
+import sqlite3
 import tempfile
 import types
 import unittest
+from contextlib import closing
 from io import StringIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import qianchuan_browser as qc
 
@@ -32,7 +36,148 @@ class FakePlaywrightContext:
         return False
 
 
+class FakeTaskPage:
+    def __init__(self, tab_id, path="", advertiser="123456789", context=None):
+        self.tab_id = tab_id
+        self.url = f"https://{qc.QIANCHUAN_HOST}{path}?aavid={advertiser}" if path else "about:blank"
+        self.context = context
+        self.marker = None
+        self.closed = False
+        self.active_advertiser = ""
+        self.idle = True
+
+    def is_closed(self):
+        return self.closed
+
+    def close(self):
+        self.closed = True
+
+    def goto(self, url, **_kwargs):
+        self.url = url
+
+    def reload(self, **_kwargs):
+        pass
+
+    def wait_for_timeout(self, _milliseconds):
+        pass
+
+    def evaluate(self, expression, value=None):
+        if "sessionStorage.setItem" in expression:
+            self.marker = value[1]
+            return None
+        if "sessionStorage.getItem" in expression:
+            return self.marker
+        if "__touguangQianchuanAccount" in expression:
+            return self.active_advertiser
+        raise AssertionError(expression)
+
+
 class QianchuanBrowserTests(unittest.TestCase):
+    def test_serial_jobs_share_one_tab_across_advertisers(self):
+        context = types.SimpleNamespace(pages=[])
+        anchor = FakeTaskPage("home", "/home")
+        manual = FakeTaskPage("manual", qc.PLAN_CREATE_PATH)
+        context.pages.extend([anchor, manual])
+
+        def new_page():
+            page = FakeTaskPage("worker", context=context)
+            context.pages.append(page)
+            return page
+
+        context.new_page = MagicMock(side_effect=new_page)
+        with patch.object(qc, "_browser_tab_id", side_effect=lambda page: page.tab_id), \
+             patch.object(qc, "_check_page_gate"), patch.object(qc, "_auth_control_issue", return_value=None), \
+             patch.object(qc, "_is_account_picker", return_value=False), patch.object(qc, "check_qianchuan_task_page"):
+            for index, advertiser in enumerate(["123456789", "123456789", "234567890", "123456789", "234567890"]):
+                with self.subTest(index=index):
+                    page = qc._claim_task_page(context, advertiser, qc.PLAN_CREATE_PATH, reuse=True)
+                    qc._load_task_page(page, advertiser, qc.PLAN_CREATE_PATH, anchor)
+                    qc._finish_task_page(page, advertiser, qc.PLAN_CREATE_PATH, reuse=True, submitted=False)
+                    self.assertTrue(json.loads(page.marker)[3])
+        self.assertEqual(len(context.pages), 3)
+        context.new_page.assert_called_once()
+        self.assertFalse(manual.closed)
+        self.assertFalse(anchor.closed)
+
+    def test_workflow_switch_reuses_confirmed_workbench(self):
+        anchor = FakeTaskPage("existing", "/home")
+        anchor.active_advertiser = "123456789"
+        context = types.SimpleNamespace(pages=[anchor, FakeTaskPage("manual", qc.PLAN_CREATE_PATH)], new_page=MagicMock())
+        with patch.object(qc, "_is_account_picker", return_value=False):
+            self.assertIs(qc._workflow_page(context, "", False, "234567890"), anchor)
+        context.new_page.assert_not_called()
+
+    def test_saved_upload_cleanup_requires_every_receipt_and_an_idle_owned_tab(self):
+        with tempfile.TemporaryDirectory() as temp, closing(sqlite3.connect(":memory:")) as connection:
+            root = Path(temp)
+            db_path = root / "ad_client.db"
+            diagnostics = root / "diagnostics" / "qianchuan-upload"
+            diagnostics.mkdir(parents=True)
+            diagnostic = diagnostics / "upload.json"
+            diagnostic.write_text("{}", encoding="utf-8")
+            connection.executescript("""
+                CREATE TABLE qianchuan_upload_jobs(id,principal_account_id,advertiser_id,submit_attempted,
+                                                   status,remote_material_id);
+                CREATE TABLE qianchuan_upload_events(id INTEGER PRIMARY KEY,job_id,reason,stage,outcome);
+                INSERT INTO qianchuan_upload_jobs VALUES
+                    (11,1,'123456789',1,'needs_review',''),(12,1,'123456789',1,'uploading','');
+            """)
+            connection.executemany("INSERT INTO qianchuan_upload_events(job_id,reason) VALUES (?,?)",
+                                   [(11, f"浏览器诊断文件：{diagnostic}"), (12, f"浏览器诊断文件：{diagnostic}")])
+            options = qc.UploadOptions(root / "qianchuan-principal-1", 51040, 1, root / "clip.mp4", "clip",
+                                       diagnostics, advertiser_id="123456789", principal_account_id=1)
+            active = FakeTaskPage("task", qc.PLAN_CREATE_PATH)
+            manual = FakeTaskPage("manual", qc.PLAN_CREATE_PATH)
+            copied = FakeTaskPage("copy", qc.PLAN_CREATE_PATH)
+            legacy = FakeTaskPage("legacy", qc.PLAN_CREATE_PATH)
+            legacy.marker = json.dumps(["legacy", "123456789", qc.PLAN_CREATE_PATH, False])
+            context = types.SimpleNamespace(pages=[manual, copied, active, legacy])
+            with patch.object(qc, "_browser_tab_id", side_effect=lambda page: page.tab_id), \
+                 patch.object(qc, "_check_page_gate") as gate, \
+                 patch.object(qc, "_upload_task_page_idle", side_effect=lambda page, **_kwargs: page.idle) as idle:
+                qc._mark_upload_task_page(active, options, [11, 12], str(diagnostic), stage="upload_wait")
+                copied.marker = active.marker  # copied sessionStorage cannot transfer ownership to another CDP tab.
+                check = lambda: qc._release_saved_upload_task_pages(context, connection, db_path, 1)
+                self.assertEqual(check(), {"ok": True, "released": 0, "waiting": 1})
+                idle.assert_not_called()
+                connection.execute("UPDATE qianchuan_upload_jobs SET status='needs_review' WHERE id=12")
+                active.idle = False
+                self.assertEqual(check()["waiting"], 1)
+                active.idle = True
+                gate.side_effect = qc.UploadStopped("验证", stage="connect", manual=True)
+                self.assertEqual(check()["waiting"], 1)
+                gate.side_effect = None
+                self.assertEqual(check(), {"ok": True, "released": 1, "waiting": 0})
+                self.assertEqual(connection.execute("SELECT status FROM qianchuan_upload_jobs").fetchall(),
+                                 [("needs_review",), ("needs_review",)])
+                self.assertIs(qc._claim_task_page(context, "234567890", qc.PLAN_CREATE_PATH, reuse=True), active)
+                # 已由人工确认远端不存在并重排时，仍能回收上一次上传的闲置页。
+                connection.execute("UPDATE qianchuan_upload_jobs SET status='queued',submit_attempted=0 WHERE id=12")
+                qc._mark_upload_task_page(active, options, [11, 12], str(diagnostic), stage="upload_wait")
+                self.assertEqual(check()["waiting"], 1)
+                connection.execute("INSERT INTO qianchuan_upload_events(job_id,stage,outcome) VALUES (12,'manual_review','queued')")
+                self.assertEqual(check()["released"], 1)
+            self.assertFalse(manual.closed)
+            self.assertFalse(copied.closed)
+            self.assertFalse(legacy.closed)
+
+    def test_plan_result_check_closes_its_temporary_list_tab(self):
+        import qianchuan_plan_browser as plan
+
+        page = MagicMock(url=f"https://{qc.QIANCHUAN_HOST}{qc.PLAN_LIST_PATH}?aavid=123456789")
+        context = types.SimpleNamespace(new_page=MagicMock(return_value=page))
+        anchor = MagicMock()
+        with patch.object(plan, "_load_task_page"), patch.object(plan, "check_qianchuan_task_page"), \
+             patch.object(plan, "plan_id_in_list_text", return_value="987654321"), \
+             patch.object(qc, "_is_account_picker", return_value=False), patch.object(qc, "_auth_control_issue", return_value=None):
+            page.is_closed.return_value = False
+            result = plan.verify_created_plan(context, {"advertiser_id": "123456789", "plan_name": "测试计划"}, 100, anchor)
+        self.assertEqual(result, "987654321")
+        context.new_page.assert_called_once()
+        page.close.assert_called_once()
+        anchor.close.assert_not_called()
+
+
     def test_login_and_workbench_hosts_are_distinct(self):
         self.assertTrue(qc.is_login_page("https://business.oceanengine.com/login?appKey=80"))
         self.assertFalse(qc.is_qianchuan_page("https://business.oceanengine.com/login?appKey=80"))
@@ -489,6 +634,109 @@ class QianchuanBrowserTests(unittest.TestCase):
             result = qc._save_evidence(Page(), options, qc._result("failed", "未找到入口", "navigate", False))
             self.assertTrue(Path(result["screenshotPath"]).is_file())
             self.assertTrue(Path(result["diagnosticPath"]).is_file())
+
+
+class QianchuanNoticeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+
+        playwright = cls.enterClassContext(sync_playwright())
+        installed = [
+            Path(root) / "Google/Chrome/Application/chrome.exe"
+            for name in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")
+            if (root := os.environ.get(name))
+        ]
+        chrome = next((path for path in [Path(playwright.chromium.executable_path), *installed] if path.is_file()), None)
+        if chrome is None:
+            raise unittest.SkipTest("未找到本机 Chromium 或 Chrome")
+        cls.browser = playwright.chromium.launch(
+            executable_path=str(chrome), args=["--disable-background-networking"],
+        )
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        context = self.browser.new_context()
+        self.addCleanup(context.close)
+        context.route("**/*", lambda route: route.abort())
+        self.page = context.new_page()
+
+    def show_notice(self, *, title="低效计划清理通知", role='role="dialog"',
+                    cross='<button class="upper-right" aria-label="关闭">×</button>',
+                    close_removes=True):
+        self.page.set_content(f"""
+          <style>
+            .fixture-modal {{ position: absolute; top: 30px; left: 40px; width: 600px; height: 260px; }}
+            .upper-right {{ position: absolute; right: 18px; top: 16px; width: 26px; height: 26px; cursor: pointer; }}
+            .footer {{ position: absolute; right: 18px; bottom: 18px; }}
+          </style>
+          <button id="continue">继续任务</button>
+          <div id="notification" {role} class="fixture-modal">
+            <h2>{title}</h2>
+            {cross}
+            <div class="footer"><button id="delete">去删除</button><button id="other-close">关闭</button></div>
+          </div>
+          <script>
+            document.querySelector(".upper-right")?.addEventListener("click", () => {{
+              document.body.dataset.action = "closed";
+              {"document.querySelector('#notification').remove();" if close_removes else ""}
+            }});
+            for (const id of ["continue", "delete", "other-close"]) {{
+              document.getElementById(id).onclick = () => {{ document.body.dataset[id === "continue" ? "continued" : "action"] = id; }};
+            }}
+          </script>
+        """)
+
+    def run_page_gate(self, stage="navigate"):
+        with patch.object(qc, "is_qianchuan_page", return_value=True):
+            qc._check_page_gate(self.page, stage)
+
+    def test_page_gate_closes_notice_then_continues(self):
+        self.show_notice()
+        self.run_page_gate()
+        self.assertFalse(self.page.locator("#notification").count())
+        self.assertEqual(self.page.locator("body").get_attribute("data-action"), "closed")
+        self.page.locator("#continue").click()
+        self.assertEqual(self.page.locator("body").get_attribute("data-continued"), "continue")
+
+    def test_legacy_task_page_closes_unlabeled_dialog_icon(self):
+        self.show_notice(
+            role="",
+            cross='<span class="upper-right arco-modal-close"><span class="arco-modal-close-icon">×</span></span>',
+        )
+        with patch.object(qc, "_check_upload_account") as verify:
+            qc.check_qianchuan_task_page(self.page, "123456789")
+        verify.assert_called_once_with(self.page, "123456789")
+        self.assertFalse(self.page.locator("#notification").count())
+        self.assertEqual(self.page.locator("body").get_attribute("data-action"), "closed")
+
+    def test_other_notification_is_ignored(self):
+        self.show_notice(title="其他通知")
+        self.run_page_gate()
+        self.assertTrue(self.page.locator("#notification").is_visible())
+        self.assertIsNone(self.page.locator("body").get_attribute("data-action"))
+
+    def test_missing_corner_close_never_clicks_footer_buttons(self):
+        self.show_notice(cross="")
+        with self.assertRaisesRegex(qc.UploadStopped, "未能安全关闭") as error:
+            self.run_page_gate()
+        self.assertTrue(error.exception.manual)
+        self.assertIsNone(self.page.locator("body").get_attribute("data-action"))
+
+    def test_page_gate_waits_for_notice_to_close(self):
+        self.show_notice(close_removes=False)
+        with self.assertRaisesRegex(qc.UploadStopped, "未能安全关闭"):
+            self.run_page_gate("upload_wait")
+        self.assertTrue(self.page.locator("#notification").is_visible())
+        self.assertEqual(self.page.locator("body").get_attribute("data-action"), "closed")
+
+    def test_verification_is_checked_before_dismissing_notice(self):
+        self.show_notice()
+        self.page.evaluate("document.body.insertAdjacentHTML('beforeend', '<p>请完成验证</p>')")
+        with self.assertRaisesRegex(qc.UploadStopped, "要求人工完成验证"):
+            self.run_page_gate()
+        self.assertTrue(self.page.locator("#notification").is_visible())
+        self.assertIsNone(self.page.locator("body").get_attribute("data-action"))
 
 
 if __name__ == "__main__":

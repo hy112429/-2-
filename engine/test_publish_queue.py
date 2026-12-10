@@ -8,7 +8,7 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -194,6 +194,64 @@ class PublishQueueTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不能直接取消"):
             publish_queue.cancel_task(self.connection, added["id"])
         self.assertTrue(publish_queue.mark_published(self.connection, added["id"])["alreadyMarked"])
+
+    def test_cart_row_retry_waits_behind_other_account_and_consumes_original_task_once(self) -> None:
+        first = publish_queue.add_generated_task(self.connection, 1, "product-a", str(self.video_a))["id"]
+        other = publish_queue.add_generated_task(self.connection, 2, "product-b", str(self.video_b))["id"]
+        publish_queue.start_upload(self.connection, first)
+        held = publish_queue.finish_upload(
+            self.connection, first, "needs_review", "目标商品行变化，未上传", defer_cart_row_retry=True,
+        )
+        self.connection.commit()
+        self.assertTrue(held["cartRowRetryPending"])
+        locks = publish_queue.product_publish_locks(self.connection, 1, ["product-a"])["locks"][0]
+        self.assertEqual(locks["taskIds"], [first])
+        self.assertEqual(locks["cartRowRetryPending"], [True])
+        self.assertEqual(publish_queue.next_auto_publish_task(self.connection)["task"]["id"], other)
+        with self.assertRaisesRegex(ValueError, "避免重复上传"):
+            publish_queue.start_upload(self.connection, first)
+
+        publish_queue.start_upload(self.connection, other)
+        publish_queue.finish_upload(self.connection, other, "published")
+        self.connection.commit()
+        self.assertIsNone(publish_queue.next_auto_publish_task(self.connection)["task"])
+        self.assertEqual(publish_queue.next_auto_publish_task(self.connection, first)["task"]["id"], first)
+
+        # A separate connection, such as after restarting the client, claims the same task.
+        with closing(self.open_connection()) as resumed:
+            retry = publish_queue.start_upload(resumed, first, cart_row_retry=True)
+            self.assertEqual((retry["id"], retry["accountId"], retry["productId"]), (first, 1, "product-a"))
+        with self.assertRaisesRegex(ValueError, "没有可领取"):
+            publish_queue.start_upload(self.connection, first, cart_row_retry=True)
+        failed = publish_queue.finish_upload(
+            self.connection, first, "needs_review", "再次未找到原商品行", defer_cart_row_retry=True,
+        )
+        self.connection.commit()
+        self.assertNotIn("cartRowRetryPending", failed)
+        locks = publish_queue.product_publish_locks(self.connection, 1, ["product-a"])["locks"][0]
+        self.assertEqual(locks["cartRowRetryPending"], [False])
+        self.assertEqual(locks["cartRowRetryFailed"], [True])
+        self.assertEqual(locks["platformStatuses"], ["needs_review"])
+        self.assertIsNone(publish_queue.next_auto_publish_task(self.connection, first)["task"])
+        outcomes = [row[0] for row in self.connection.execute(
+            "SELECT outcome FROM publish_queue_events WHERE task_id=? ORDER BY id", (first,),
+        )]
+        self.assertEqual(outcomes, ["started", "cart_row_retry_pending", "cart_row_retry_started", "cart_row_retry_failed"])
+
+    def test_other_review_failures_and_submission_uncertainty_cannot_claim_cart_row_retry(self) -> None:
+        first = publish_queue.add_generated_task(self.connection, 1, "product-a", str(self.video_a))["id"]
+        other = publish_queue.add_generated_task(self.connection, 2, "product-b", str(self.video_b))["id"]
+        publish_queue.start_upload(self.connection, first)
+        publish_queue.finish_upload(self.connection, first, "needs_review", "普通待核查")
+        publish_queue.start_upload(self.connection, other)
+        publish_queue.finish_upload(
+            self.connection, other, "submission_uncertain", "提交结果未知", defer_cart_row_retry=True,
+        )
+        self.connection.commit()
+        for task_id in (first, other):
+            self.assertIsNone(publish_queue.next_auto_publish_task(self.connection, task_id)["task"])
+            with self.assertRaisesRegex(ValueError, "没有可领取"):
+                publish_queue.start_upload(self.connection, task_id, cart_row_retry=True)
 
     def test_automatic_publish_result_is_persisted_once(self) -> None:
         added = publish_queue.add_task(

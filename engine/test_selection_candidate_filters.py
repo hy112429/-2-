@@ -4,9 +4,13 @@
 from __future__ import annotations
 
 import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
 import browser_cdp
+import selection_recovery
 
 
 def promotion_row(
@@ -24,6 +28,225 @@ def promotion_row(
         "shop_info": {"experience_score": experience} if experience is not None else {},
     }
     return {"product_id": product_id, "promotion_id": f"promo-{product_id}", "base_model": base}
+
+
+class SharedPoolQualificationTests(unittest.TestCase):
+    settings = {
+        "filters": {
+            "delivery": {"月销": "≥500", "浏览量": "≥500", "带货达人数": "≥500"},
+            "product": {"流量助推": ["自动投千川", "商家投千川"], "商家体验分": "80分以上", "好评率": "≥80%"},
+            "features": [],
+        },
+        "thresholds": {"commissionRate": 10, "commissionRateMax": 50},
+        "_candidatePoolCollectOnly": True,
+    }
+
+    def test_low_monthly_sales_is_rejected_even_with_verified_page_filter(self):
+        row = promotion_row("3856971732535607580", None, 18, 92)
+        row["base_model"]["product_info"]["month_sale"] = 21
+        row["_verifiedPlatformFilters"] = selection_recovery.configured_pool_platform_filters(self.settings)
+        accepted, _, rejected = browser_cdp._candidate_rows(
+            {"data": {"summary_promotions": [row]}}, self.settings, 5,
+        )
+        self.assertEqual(accepted, [])
+        self.assertIn("月销 21 不符合设定 ≥500", rejected[0]["thresholdReasons"])
+
+    def test_missing_metrics_and_unverified_options_require_evidence(self):
+        candidate = {
+            "dataMetrics": {"monthlySales": 1200, "views": 1000, "experienceScore": 92, "commissionRate": 18},
+            "verifiedPlatformFilters": {"流量助推": ["平台补贴"]},
+        }
+        failed, missing = selection_recovery.match_candidate_pool_filters(candidate, self.settings)
+        self.assertEqual(failed, [])
+        self.assertEqual(len(missing), 3)
+        self.assertTrue(all(any(label in reason for reason in missing)
+                            for label in ("带货达人数", "流量助推", "好评率")))
+
+    def test_all_configured_fields_can_use_matched_response_or_measured_values(self):
+        row = promotion_row("3856971732535607580", None, 18, 92)
+        row["base_model"]["product_info"].update({"month_sale": "1.2万", "creator_count": 500})
+        row["_verifiedPlatformFilters"] = {
+            "浏览量": ["≥500"], "流量助推": ["商家投千川"], "好评率": ["≥80%"],
+        }
+        rows, _, rejected = browser_cdp._candidate_rows(
+            {"data": {"summary_promotions": [row]}}, self.settings, 5,
+        )
+        self.assertEqual(rejected, [])
+        self.assertEqual(rows[0]["dataMetrics"]["monthlySales"], 12000)
+        self.assertEqual(selection_recovery.match_candidate_pool_filters(rows[0], self.settings), ([], []))
+
+    def test_low_sales_saved_candidate_does_not_open_browser_or_attempt_cart(self):
+        candidate = {
+            "productId": "3856971732535607580", "title": "吹风机", "cardIndex": 0,
+            "dataMetrics": {"monthlySales": 21}, "capturedAt": datetime.now(timezone.utc).isoformat(),
+        }
+        with patch.object(browser_cdp, "_create_background_page") as open_page:
+            completed, untouched, _ = browser_cdp._execute_pool_consumer_candidates(
+                MagicMock(), [candidate], [0], "", self.settings, 1, None,
+            )
+        open_page.assert_not_called()
+        self.assertFalse(completed[0]["cartAttempted"])
+        self.assertEqual(untouched, [candidate["productId"]])
+
+    def test_pool_save_requires_full_filter_evidence(self):
+        product_id = "3856971732535607580"
+        settings = {**self.settings, "candidateCollectorAccountIds": [4], "candidatePoolTarget": 1}
+        candidate = {
+            "productId": product_id, "commodityId": product_id, "title": "吹风机",
+            "sourceCategoryIds": ["1"], "categoryStatus": "source_level", "sourceKey": "selectionSquare",
+            "dataMetrics": {"monthlySales": 21, "commissionRate": 18},
+            "verifiedPlatformFilters": selection_recovery.configured_pool_platform_filters(settings),
+        }
+        with TemporaryDirectory() as folder:
+            connection = selection_recovery.connect(Path(folder) / "selection.db")
+            try:
+                selection_recovery.create_batch(connection, "batch", {
+                    "accounts": [{"id": 4, "name": "用y"}], "settingsSnapshot": settings,
+                })
+                pool = {
+                    "target": 1, "collectorAccountIds": [4], "collectorAccountId": 4, "filterFingerprint": "v2:rules",
+                    "capturedAt": datetime.now(timezone.utc).isoformat(), "sourceState": {}, "rows": [candidate],
+                }
+                with self.assertRaisesRegex(ValueError, "月销 21 不符合设定 ≥500"):
+                    selection_recovery.save_candidate_pool(connection, "batch", pool)
+                candidate["dataMetrics"]["monthlySales"] = 500
+                saved = selection_recovery.save_candidate_pool(connection, "batch", pool)
+                self.assertEqual(saved["count"], 1)
+            finally:
+                connection.close()
+
+    def test_legacy_manual_pool_only_imports_ids_for_revalidation(self):
+        product_id = "3856971732535607580"
+        settings = {**self.settings, "candidateCollectorAccountIds": [4], "candidatePoolTarget": 1}
+        candidate = {"productId": product_id, "commodityId": product_id, "title": "吹风机",
+                     "capturedAt": datetime.now(timezone.utc).isoformat()}
+        with TemporaryDirectory() as folder:
+            connection = selection_recovery.connect(Path(folder) / "selection.db")
+            try:
+                selection_recovery.create_batch(connection, "previous", {
+                    "accounts": [{"id": 4, "name": "用y"}],
+                    "settingsSnapshot": settings, "candidatePool": {
+                        "status": "ready", "filterFingerprint": "rules", "rows": [candidate],
+                    },
+                })
+                selection_recovery.update_batch(connection, "previous", "completed")
+                selection_recovery.create_batch(connection, "current", {
+                    "accounts": [{"id": 4, "name": "用y"}],
+                    "settingsSnapshot": settings,
+                })
+                result = selection_recovery.reuse_candidate_pool(connection, "current", "v2:rules", "previous")
+                self.assertEqual(result["count"], 0)
+                self.assertEqual(result["recheckCount"], 1)
+                saved = connection.execute("SELECT * FROM selection_run_batches WHERE batch_id='current'").fetchone()
+                batch = selection_recovery.batch_dict(connection, saved)
+                self.assertEqual(batch["payload"]["candidatePoolReuseHints"], [product_id])
+            finally:
+                connection.close()
+
+
+class HotspotCategoryListTests(unittest.TestCase):
+    def test_switch_waits_for_cards_after_transient_empty_list(self):
+        page = MagicMock()
+        before = {"present": True, "signature": "old", "productNodes": 1}
+        blank = {"present": True, "signature": "", "productNodes": 0}
+        rendered = {"present": True, "signature": "new", "productNodes": 2}
+        with (
+            patch.object(browser_cdp, "_hotspot_visible_list_state",
+                         side_effect=[blank, {**rendered, "loading": True}, rendered]),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+        ):
+            result = browser_cdp._wait_for_hotspot_category_list(page, before, [], "15")
+        self.assertEqual(result, rendered)
+        self.assertEqual(page.wait_for_timeout.call_count, 2)
+
+    def test_unchanged_old_cards_are_not_used_for_the_new_category(self):
+        page = MagicMock()
+        before = {"present": True, "signature": "old", "productNodes": 2}
+        with (
+            patch.object(browser_cdp, "BAIYING_PRIORITY_READY_TIMEOUT_MS", 0),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", return_value=before),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            self.assertRaisesRegex(browser_cdp.RecoverablePrioritySourceReadError, "等待列表刷新超时"),
+        ):
+            browser_cdp._wait_for_hotspot_category_list(page, before, [], "15")
+
+    def test_bare_empty_scroll_region_is_not_an_explicit_empty_result(self):
+        page = MagicMock()
+        before = {"present": True, "signature": "old", "productNodes": 1}
+        blank = {"present": True, "signature": "", "productNodes": 0}
+        with (
+            patch.object(browser_cdp, "BAIYING_PRIORITY_READY_TIMEOUT_MS", 0),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", return_value=blank),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            self.assertRaisesRegex(browser_cdp.RecoverablePrioritySourceReadError, "明确空状态 False"),
+        ):
+            browser_cdp._wait_for_hotspot_category_list(page, before, [], "15")
+
+    def test_platform_cooldown_and_manual_verification_take_priority(self):
+        page = MagicMock()
+        rendered = {"present": True, "signature": "new", "productNodes": 2}
+        with patch.object(browser_cdp, "_hotspot_visible_list_state", return_value=rendered):
+            with self.assertRaisesRegex(RuntimeError, "百应限流"):
+                browser_cdp._wait_for_hotspot_category_list(page, None, ["百应限流"], "15")
+            with (
+                patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("manual_verification", "安全验证")),
+                self.assertRaisesRegex(RuntimeError, "验证码或安全验证"),
+            ):
+                browser_cdp._wait_for_hotspot_category_list(page, None, [], "15")
+
+    def test_confirmed_empty_category_finishes_without_parsing_product_ids(self):
+        page = MagicMock()
+        source_page = MagicMock()
+        source_page.url = browser_cdp.BAIYING_PRIORITY_SOURCES["hotSpot"][1]
+        source_page.goto.return_value.status = 200
+        tab = {
+            "index": 1, "name": "图书教育", "categoryId": "15", "categoryIds": ["15"],
+            "selected": False, "level": 1,
+        }
+        before = {"present": True, "signature": "old", "productNodes": 1}
+        explicit_empty = {"present": True, "signature": "empty", "productNodes": 0, "explicitEmpty": True}
+        with (
+            patch.object(browser_cdp, "_create_selection_work_page", return_value=source_page),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            patch.object(browser_cdp, "_source_category_tabs", side_effect=[[tab], [{**tab, "selected": True}]]),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", side_effect=[before, explicit_empty]),
+        ):
+            ids, rows, evidence = browser_cdp._read_priority_source_product_ids_once(
+                page, "hotSpot", [{"id": "15", "name": "图书教育"}], category_tab=tab,
+            )
+        self.assertEqual((ids, rows), (set(), []))
+        self.assertTrue(evidence["hotSpotCategoryVerification"]["explicitEmpty"])
+        source_page.locator.return_value.nth.return_value.click.assert_called_once()
+        source_page.evaluate.assert_not_called()
+        source_page.close.assert_called_once()
+
+    def test_selected_category_reads_product_ids_once_after_list_ready(self):
+        page = MagicMock()
+        source_page = MagicMock()
+        source_page.url = browser_cdp.BAIYING_PRIORITY_SOURCES["hotSpot"][1]
+        source_page.goto.return_value.status = 200
+        source_page.evaluate.return_value = {
+            "ids": ["123456"], "rows": [{"product_id": "123456"}], "visibleProductNodeCount": 1,
+        }
+        tab = {
+            "index": 1, "name": "图书教育", "categoryId": "15", "categoryIds": ["15"],
+            "selected": True, "level": 1,
+        }
+        rendered = {"present": True, "signature": "ready", "productNodes": 1}
+        with (
+            patch.object(browser_cdp, "_create_selection_work_page", return_value=source_page),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            patch.object(browser_cdp, "_source_category_tabs", return_value=[tab]),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", return_value=rendered),
+        ):
+            ids, rows, evidence = browser_cdp._read_priority_source_product_ids_once(
+                page, "hotSpot", [{"id": "15", "name": "图书教育"}], category_tab=tab,
+            )
+        self.assertEqual(ids, {"123456"})
+        self.assertEqual(rows[0]["_sourceCategory"]["id"], "15")
+        self.assertTrue(evidence["hotSpotCategoryVerification"]["alreadySelected"])
+        source_page.locator.return_value.nth.return_value.click.assert_not_called()
+        source_page.evaluate.assert_called_once()
 
 
 class SelectionCandidateFilterTests(unittest.TestCase):

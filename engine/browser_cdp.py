@@ -18,7 +18,8 @@ import sys
 import threading
 import time
 import math
-from datetime import datetime
+from contextlib import ExitStack
+from datetime import datetime, timedelta, timezone
 from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Sequence, TypeVar
@@ -36,8 +37,10 @@ except ImportError:
 
 try:
     from selection_settings import DEFAULT_BANNED_WORDS, SUPERSTITION_BANNED_WORDS
+    from selection_recovery import POOL_FILTER_METRICS, configured_pool_platform_filters, match_candidate_pool_filters
 except ImportError:  # 支持以 engine.browser_cdp 形式从项目根目录导入
     from .selection_settings import DEFAULT_BANNED_WORDS, SUPERSTITION_BANNED_WORDS
+    from .selection_recovery import POOL_FILTER_METRICS, configured_pool_platform_filters, match_candidate_pool_filters
 
 try:
     from image_to_video import build_product_cover, resolve_ffmpeg
@@ -306,6 +309,12 @@ _PROFILE_RATE_LIMIT_UNTIL = 0.0
 
 class RecoverablePrioritySourceReadError(RuntimeError):
     """来源页未能读到列表结构；按本轮候选策略安全跳过该来源。"""
+
+
+class HotspotCategoryListTimeout(RecoverablePrioritySourceReadError):
+    """热点类目已选中，但列表未能确认就绪。"""
+
+    page_to_refresh: Optional[Page] = None
 
 
 class BaiyingCollectorPageBlocked(RuntimeError):
@@ -1744,6 +1753,20 @@ def _baiying_content_menu_is_open(page: Page, label: str) -> bool:
     })""") is True
 
 
+# 快速核对当前节点和公开行标识，避免每次点击前重新遍历行内 React 数据。
+_BAIYING_CART_ROW_PIN = r"""(node, saved) => {
+    const selector = 'a[href], [data-product-id], [data-commodity-id], [data-promotion-id]';
+    const attrs = el => ['data-row-key', 'data-product-id', 'data-commodity-id', 'data-promotion-id', 'href']
+        .map(name => el.getAttribute(name));
+    const identity = JSON.stringify([
+        attrs(node),
+        Array.from(node.querySelectorAll(selector)).slice(0, 16).map(attrs),
+        (node.innerText || '').trim().slice(0, 160)
+    ]);
+    return saved ? node.isConnected && saved.node === node && saved.identity === identity : {node, identity};
+}"""
+
+
 def _open_baiying_product_content_menu(
     page: Page, row: Any, row_diagnostics: str, *, product_id: str = "", product_title: str = "",
     before_click: Optional[Callable[[], None]] = None, verified_promotion_id: str = "",
@@ -1793,14 +1816,25 @@ def _open_baiying_product_content_menu(
     last_count = 0
     last_probe_error = ""
     hover_limit = 2 if product_id else 1
+    row_changed = False
     for attempt in range(1, hover_limit + 1):
         if attempt == 2:
-            row, row_diagnostics = _locate_baiying_product_row(
-                page, product_id, product_title, require_exact_product_id=True,
-                verified_promotion_id=verified_promotion_id,
-            )
+            try:
+                row, row_diagnostics = _locate_baiying_product_row(
+                    page, product_id, product_title, require_exact_product_id=True,
+                    verified_promotion_id=verified_promotion_id,
+                )
+            except RuntimeError as error:
+                if not row_changed or (isinstance(error, CandidateCartSkip)
+                                       and not isinstance(error, WrongBaiyingProductRow)):
+                    raise
+                _check_baiying_publish_cart_page(page)
+                raise BaiyingPublishRowChanged() from error
             actions = _visible_exact_text(row, "去带货")
             if len(actions) != 1:
+                if row_changed:
+                    _check_baiying_publish_cart_page(page)
+                    raise BaiyingPublishRowChanged()
                 raise RuntimeError("重新核对商品行后未找到唯一“去带货”；未继续投稿或上传视频")
 
         # 先确认上一轮菜单已收起，随后才接受本次悬停展开的选项。
@@ -1812,64 +1846,76 @@ def _open_baiying_product_content_menu(
                     raise RuntimeError("百应上一个带货菜单仍可见，无法核对本次菜单归属；未继续投稿或上传视频")
                 page.wait_for_timeout(100)
 
-        try:
-            last_count = 0
-            actions[0].hover(timeout=5_000)
-        except PlaywrightTimeoutError as error:
-            last_probe_error = "悬停“去带货”超时：" + _safe_diagnostic_text(error, 220)
-            continue
-
-        deadline = time.monotonic() + 4
-        last_probe_error = ""
-        while time.monotonic() < deadline:
-            menu_items = _visible_exact_text(page, label)
-            last_count = len(menu_items)
-            if last_count != 1:
-                page.wait_for_timeout(100)
-                continue
-            menu_item = menu_items[0]
-            clickable_ancestor = menu_item.locator(
-                "xpath=ancestor-or-self::*[self::button or self::a or @role='menuitem' or @role='button']"
-                "[normalize-space(.)='短视频/图文带货'][1]"
-            )
-            target = clickable_ancestor if clickable_ancestor.count() == 1 else menu_item
+        with ExitStack() as handles:
             try:
-                checked = target.element_handle(timeout=700)
-                if checked is None:
-                    last_probe_error = "菜单项已移除"
-                    continue
-                try:
-                    # trial 只检查稳定、可见及鼠标命中条件，不触发复制。
-                    checked.click(trial=True, timeout=900)
-                    if target.evaluate("(node, checked) => node !== checked", checked, timeout=500) is True:
-                        last_probe_error = "可点击检查后菜单项已替换"
-                        continue
-                finally:
-                    checked.dispose()
+                pin = row.evaluate_handle(_BAIYING_CART_ROW_PIN, None, timeout=500) if product_id else None
+            except PlaywrightTimeoutError:
+                row_changed = True
+                continue
+            if pin is not None:
+                handles.callback(pin.dispose)
+            try:
+                last_count = 0
+                actions[0].hover(timeout=5_000)
             except PlaywrightTimeoutError as error:
-                last_probe_error = _safe_diagnostic_text(error, 220)
-                continue
-            except PlaywrightError as error:
-                # 试点期间菜单卸载是可恢复的。浏览器连接失败等其他错误交给原检查点。
-                if "not attached" not in str(error).lower():
-                    raise
-                last_probe_error = "可点击检查时菜单项已移除"
+                last_probe_error = "悬停“去带货”超时：" + _safe_diagnostic_text(error, 220)
                 continue
 
-            if product_id:
-                metadata = row.evaluate(BAIYING_ROW_METADATA_SCRIPT, {
-                    "productId": product_id, "productTitle": product_title,
-                }, timeout=1_000)
-                if not _baiying_cart_verified_row_matches(metadata, product_id, verified_promotion_id):
-                    raise RuntimeError("点击带货菜单前，所在行已无法确认目标商品 ID；未继续投稿")
-            if before_click is not None:
-                before_click()
-            try:
-                target.click(timeout=5_000)
-                return ""
-            except PlaywrightError as error:
-                return _safe_diagnostic_text(error, 320)
+            deadline = time.monotonic() + 4
+            last_probe_error = ""
+            while time.monotonic() < deadline:
+                menu_items = _visible_exact_text(page, label)
+                last_count = len(menu_items)
+                if last_count != 1:
+                    page.wait_for_timeout(100)
+                    continue
+                menu_item = menu_items[0]
+                clickable_ancestor = menu_item.locator(
+                    "xpath=ancestor-or-self::*[self::button or self::a or @role='menuitem' or @role='button']"
+                    "[normalize-space(.)='短视频/图文带货'][1]"
+                )
+                target = clickable_ancestor if clickable_ancestor.count() == 1 else menu_item
+                with ExitStack() as menu_handles:
+                    try:
+                        checked = target.element_handle(timeout=700)
+                        if checked is None:
+                            last_probe_error = "菜单项已移除"
+                            continue
+                        menu_handles.callback(checked.dispose)
+                        # trial 只检查是否可点，不触发复制。
+                        checked.click(trial=True, timeout=900)
+                        if target.evaluate("(node, checked) => node !== checked", checked, timeout=500) is True:
+                            last_probe_error = "可点击检查后菜单项已替换"
+                            continue
+                    except PlaywrightTimeoutError as error:
+                        last_probe_error = _safe_diagnostic_text(error, 220)
+                        continue
+                    except PlaywrightError as error:
+                        if "not attached" not in str(error).lower():
+                            raise
+                        last_probe_error = "可点击检查时菜单项已移除"
+                        continue
 
+                    if pin is not None:
+                        try:
+                            same_row = row.evaluate(_BAIYING_CART_ROW_PIN, pin, timeout=500)
+                        except PlaywrightTimeoutError:
+                            same_row = False
+                        if same_row is not True:
+                            row_changed = True
+                            break
+                    if before_click is not None:
+                        before_click()
+                    try:
+                        # 固定通过试点检查的菜单节点，避免 Locator 在点击时指向替换节点。
+                        (checked if pin is not None else target).click(timeout=5_000)
+                        return ""
+                    except PlaywrightError as error:
+                        return _safe_diagnostic_text(error, 320)
+
+    if row_changed:
+        _check_baiying_publish_cart_page(page)
+        raise BaiyingPublishRowChanged()
     detail = f"；最后检查：{last_probe_error}" if last_probe_error else ""
     raise RuntimeError(
         f"目标商品行（{row_diagnostics}）的“{label}”未通过可点击检查"
@@ -2895,14 +2941,22 @@ def _open_creator_from_baiying(
                 entry_diagnostic["source"] = "百应创作中间页转通用投稿地址"
             return _open_creator_directly(context, creator_intermediate[0])
         if decision_transition_seen or new_pages or changed_pages or not dialog_still_visible:
-            observed = [urlparse(page.url).path[:80] for page in [*new_pages, *changed_pages]]
-            raise RuntimeError(
-                "点击百应创作入口后页面状态已变化，但未确认本次投稿页；"
-                f"新增页 {len(new_pages)}，跳转页 {len(changed_pages)}，路径 {observed[:3]}"
-                + (f"；点击异常：{click_error}" if click_error else "")
-                + "；未上传视频，请核查当前浏览器页面。"
-            )
-        fallback_reason = "百应创作入口未触发跳转"
+            new_urls = [page.url for page in new_pages]
+            # 两张官方标签可能直到最后一次回读才到位。直接开干净投稿页，不再点击百应创作。
+            if (len(new_urls) == 2 and not changed_pages
+                    and any(_is_baiying_product_decision_page(url) for url in new_urls)
+                    and any(_baiying_popup_creator_path(url) for url in new_urls)):
+                fallback_reason = "百应同时打开商品决策页和创作页，但未确认投稿页"
+            else:
+                observed = [urlparse(page.url).path[:80] for page in [*new_pages, *changed_pages]]
+                raise RuntimeError(
+                    "点击百应创作入口后页面状态已变化，但未确认本次投稿页；"
+                    f"新增页 {len(new_pages)}，跳转页 {len(changed_pages)}，路径 {observed[:3]}"
+                    + (f"；点击异常：{click_error}" if click_error else "")
+                    + "；未上传视频，请核查当前浏览器页面。"
+                )
+        else:
+            fallback_reason = "百应创作入口未触发跳转"
     else:
         fallback_reason = "百应弹窗创作入口未稳定出现"
     if entry_diagnostic is not None:
@@ -3231,6 +3285,15 @@ class PublishSubmissionError(RuntimeError):
     def __init__(self, message: str, submission_attempted: bool) -> None:
         super().__init__(message)
         self.submission_attempted = submission_attempted
+
+
+class BaiyingPublishRowChanged(PublishSubmissionError):
+    """商品行变化且重定位失败，尚未点击带货菜单或上传。"""
+
+    classification = "BAIYING_PUBLISH_ROW_CHANGED"
+
+    def __init__(self) -> None:
+        super().__init__("百应商品行在点击带货菜单前发生变化，重新定位仍未确认原商品；未上传视频", False)
 
 
 class CreatorVideoIdentityUnknown(PublishSubmissionError):
@@ -5958,6 +6021,25 @@ def run_watch(profile_path: Path) -> int:
                                     except PlaywrightError:
                                         pass
                                 emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
+                    elif action == "open-account-url":
+                        page = None
+                        try:
+                            url = str(command.get("url", ""))
+                            parsed = urlparse(url)
+                            if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+                                raise ValueError("网址必须是普通的 HTTP 或 HTTPS 网页")
+                            page = context.new_page()
+                            page._touguang_skip_baiying_capture = True
+                            page.bring_to_front()
+                            page.goto(url, wait_until="commit", timeout=20_000)
+                            emit({"type": "result", "id": command_id, "ok": True})
+                        except Exception:
+                            if page is not None:
+                                try:
+                                    page.close()
+                                except PlaywrightError:
+                                    pass
+                            emit({"type": "result", "id": command_id, "ok": False, "error": "打开网页失败"})
                     elif action == "inspect":
                         emit({"type": "result", "id": command_id, "ok": True, "pages": page_snapshot(context)})
                     elif action == "inspect-selection":
@@ -6038,6 +6120,7 @@ def run_watch(profile_path: Path) -> int:
                                 page = find_selection_page(
                                     context, attached, browser=browser, progress=report_progress,
                                     collector_preflight=isinstance(settings, dict) and settings.get("_candidatePoolCollectOnly") is True,
+                                    keep_account_action_page=True,
                                 )
                                 if page is None:
                                     raise RuntimeError(
@@ -6051,18 +6134,21 @@ def run_watch(profile_path: Path) -> int:
                             )
                             completed_rows = result.get("completed")
                             close_selection_page = result.get("ok") is True and not any(
-                                isinstance(item, dict) and item.get("manualAction")
+                                _selection_item_requires_browser(item)
                                 for item in (completed_rows if isinstance(completed_rows, list) else [])
                             )
-                            emit({"type": "result", "id": command_id, **result})
                         except Exception as error:
-                            emit({"type": "result", "id": command_id, "ok": False, "error": str(error)})
+                            result = {"ok": False, "error": str(error)}
+                            close_selection_page = (
+                                command.get("previewOnly") is True and not _selection_error_requires_pause(error)
+                            )
                         finally:
                             if page is not None and close_selection_page:
                                 try:
                                     page.close()
                                 except Exception:
                                     pass
+                        emit({"type": "result", "id": command_id, **result})
                     elif action == "prepare-douyin-publish":
                         try:
                             report_progress = lambda payload: emit({"type": "progress", "id": command_id, **payload})
@@ -6099,6 +6185,7 @@ def run_watch(profile_path: Path) -> int:
                                 **({"classification": error.classification}
                                    if isinstance(error, CreatorProductAssociationError) and error.classification else {}),
                                 **({"classification": error.retry_reason} if isinstance(error, CreatorLayoutBlocked) else {}),
+                                **({"classification": error.classification} if isinstance(error, BaiyingPublishRowChanged) else {}),
                             })
                     elif action == "submit-douyin-publish":
                         try:
@@ -7208,6 +7295,7 @@ def find_selection_page(
     browser: Optional[Browser] = None,
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
     collector_preflight: bool = False,
+    keep_account_action_page: bool = False,
 ) -> Optional[Page]:
     # 自动化只使用新版专用后台页，绝不接管用户正在手动操作的百应标签。
     managed_pages: list[Page] = []
@@ -7335,6 +7423,7 @@ def find_selection_page(
     setattr(target, "_touguang_background_selection_page", True)
 
     ready = False
+    needs_account_action = False
     try:
         if attached is not None:
             attach_page(target, attached)
@@ -7372,12 +7461,15 @@ def find_selection_page(
         target.evaluate("() => { window.__touguangManagedSelectionPage = true; window.__touguangBackgroundSelectionPage = true; window.name = '__touguangBackgroundSelectionPage' }")
         ready = True
         return target
-    except BaiyingCollectorPageBlocked:
+    except BaiyingCollectorPageBlocked as error:
+        needs_account_action = keep_account_action_page and _baiying_account_stop_code(error) in (
+            "ACCOUNT_SWITCH_LOGIN", "ACCOUNT_SWITCH_CAPTCHA",
+        )
         raise
     except Exception:
         return None
     finally:
-        if not ready:
+        if not ready and not needs_account_action:
             try:
                 target.close()
             except Exception:
@@ -7769,6 +7861,8 @@ def _apply_configured_filter_field_once(
             if warning not in warnings:
                 warnings.append(warning)
         multiple = "aurora-select-dropdown-multiple" in (menu.get_attribute("class") or "")
+        if len(selected) > 1 and not multiple:
+            raise RuntimeError(f"百应筛选项「{label}」当前只支持单选，无法应用配置的多个选项")
         if reopen_traffic_boost:
             dual_selection = len(selected) > 1
             if dual_selection and not multiple:
@@ -8749,22 +8843,25 @@ def _source_count(value: Any) -> Optional[float]:
     return float(match.group(1).replace(",", "")) * {"": 1, "千": 1_000, "万": 10_000, "亿": 100_000_000}[match.group(2)]
 
 
-def _find_metric(value: Any, keys: Sequence[str], depth: int = 0) -> Optional[float]:
+def _find_metric(
+    value: Any, keys: Sequence[str], depth: int = 0,
+    *, parse: Callable[[Any], Optional[float]] = _number,
+) -> Optional[float]:
     if depth > 8 or not isinstance(value, (dict, list)):
         return None
     if isinstance(value, dict):
         for key in keys:
             if key in value:
-                found = _number(value[key])
+                found = parse(value[key])
                 if found is not None:
                     return found
         for child in value.values():
-            found = _find_metric(child, keys, depth + 1)
+            found = _find_metric(child, keys, depth + 1, parse=parse)
             if found is not None:
                 return found
     else:
         for child in value:
-            found = _find_metric(child, keys, depth + 1)
+            found = _find_metric(child, keys, depth + 1, parse=parse)
             if found is not None:
                 return found
     return None
@@ -9026,6 +9123,36 @@ def _screen_candidate_titles(
     return eligible, rejected
 
 
+def _pool_filter_detail_metrics(sources: Any) -> Dict[str, Optional[float]]:
+    return {
+        "monthlySales": _find_metric(sources, ("month_sale", "month_sales", "monthly_sales"), parse=_source_count),
+        "creatorCount": _find_metric(sources, ("creator_count", "author_count", "promotion_author_count"), parse=_source_count),
+        "positiveReviewRate": _find_metric(sources, ("positive_review_rate", "good_comment_rate", "positive_rate")),
+    }
+
+
+def _pool_selection_tags(sources: Any) -> list[str]:
+    tags: set[str] = set()
+
+    def read(value: Any, inside_tags: bool = False, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(value, list):
+            for item in value:
+                read(item, inside_tags, depth + 1)
+        elif isinstance(value, dict):
+            for key, item in value.items():
+                if inside_tags and key in {"name", "tag_name", "text", "label"} and isinstance(item, str):
+                    tags.add(item.strip())
+                elif key in {"tag_info", "tag_list", "tags", "label_list"} or isinstance(item, (dict, list)):
+                    read(item, inside_tags or key in {"tag_info", "tag_list", "tags", "label_list"}, depth + 1)
+        elif inside_tags and isinstance(value, str):
+            tags.add(value.strip())
+
+    read(sources)
+    return sorted(tag for tag in tags if 0 < len(tag) <= 120)[:64]
+
+
 def _candidate_rows(
     payload: Any,
     settings: Dict[str, Any],
@@ -9076,7 +9203,7 @@ def _candidate_rows(
         # “sales_volume”语义可能是销量而非金额，不映射为销售额，避免单位混淆造成错误筛选。
         sale_amount = _find_metric(row, ("sale_amount", "sales_amount", "month_gmv", "gmv", "total_sales_amount"))
         conversion = _find_metric(row, ("conversion_rate", "convert_rate", "conversion_ratio"))
-        views = _find_metric(row, ("view_count", "views", "browse_count", "browse_num"))
+        views = _find_metric(row, ("view_count", "views", "browse_count", "browse_num"), parse=_source_count)
         cos_info = promotion.get("cos_info") if isinstance(promotion.get("cos_info"), dict) else {}
         cos_ratio = _find_metric(
             [cos_info, promotion, row], ("cos_ratio_text", "commission_rate", "commission_ratio", "cos_ratio")
@@ -9095,6 +9222,7 @@ def _candidate_rows(
             "views": views,
             "commissionRate": cos_ratio,
             "experienceScore": shop_score,
+            **_pool_filter_detail_metrics([info, shop, row]),
         }
         metric_labels = {
             "salesAmount": "销售额",
@@ -9206,6 +9334,13 @@ def _candidate_rows(
                 "inCart": bool((base.get("extend_info") or {}).get("is_in_cart")) if isinstance(base.get("extend_info"), dict) else False,
                 "selected": False,
             }
+        candidate["verifiedPlatformFilters"] = row.get("_verifiedPlatformFilters", {})
+        candidate["selectionTags"] = sorted(set(_pool_selection_tags(base)) | set(row.get("_selectionTags") or []))
+        if settings.get("_candidatePoolCollectOnly") is True:
+            failed_filters, missing_filters = match_candidate_pool_filters(candidate, settings)
+            known_rejection_reasons.extend(
+                reason for reason in [*failed_filters, *missing_filters] if reason not in known_rejection_reasons
+            )
         if known_rejection_reasons:
             candidate["eligible"] = False
             rejected.append(candidate)
@@ -9369,9 +9504,10 @@ def _promotion_row_metric_values(row: Dict[str, Any]) -> Dict[str, Optional[floa
         "salesAmount": _find_metric(row, ("sale_amount", "sales_amount", "month_gmv", "gmv", "total_sales_amount")),
         "salesCount": _find_metric([info, row], ("month_sale", "month_sales", "sales_count", "sale_count", "total_sales_count")),
         "conversionRate": _find_metric(row, ("conversion_rate", "convert_rate", "conversion_ratio")),
-        "views": _find_metric(row, ("view_count", "views", "browse_count", "browse_num")),
+        "views": _find_metric(row, ("view_count", "views", "browse_count", "browse_num"), parse=_source_count),
         "commissionRate": _find_metric([cos_info, promotion, row], ("cos_ratio_text", "commission_rate", "commission_ratio", "cos_ratio")),
         "experienceScore": _find_metric(shop, ("experience_score", "experienceScore", "shop_score", "shopScore", "score")),
+        **_pool_filter_detail_metrics([info, shop, row]),
     }
 
 
@@ -9396,6 +9532,7 @@ def _merge_detail_metrics_into_promotion_row(
         row["_detailMetricError"] = str(detail.get("error") or "详情商品 ID 未能核对")
         return row
     metrics = detail.get("metrics") if isinstance(detail.get("metrics"), dict) else {}
+    row["_selectionTags"] = detail.get("selectionTags", [])
     base = row.setdefault("base_model", {})
     if not isinstance(base, dict):
         base = {}
@@ -9418,7 +9555,10 @@ def _merge_detail_metrics_into_promotion_row(
         base["shop_info"] = shop
     field_map: Dict[str, tuple[Dict[str, Any], str]] = {
         "salesAmount": (row, "sale_amount"),
-        "salesCount": (info, "month_sale"),
+        "salesCount": (info, "sales_count"),
+        "monthlySales": (info, "month_sale"),
+        "creatorCount": (info, "creator_count"),
+        "positiveReviewRate": (info, "positive_review_rate"),
         "conversionRate": (row, "conversion_rate"),
         "views": (row, "view_count"),
         "commissionRate": (cos_info, "cos_ratio_text"),
@@ -9595,6 +9735,7 @@ def _selection_filter_signature(settings: Dict[str, Any]) -> str:
         "filters": filters,
         "commissionRateBounds": _commission_rate_bounds(settings),
         "searchKeyword": str(settings.get("searchKeyword") or "").strip(),
+        "strictPoolFilters": settings.get("_candidatePoolCollectOnly") is True,
     }
     return json.dumps(desired_settings, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -9905,6 +10046,7 @@ def _can_reuse_applied_non_category_filters(applied_signature: str, settings: Di
         applied_filters == current_filters
         and applied.get("commissionRateBounds") == list(_commission_rate_bounds(settings))
         and applied_keyword == current_keyword
+        and (applied.get("strictPoolFilters") is True) == (settings.get("_candidatePoolCollectOnly") is True)
     )
 
 
@@ -10395,80 +10537,87 @@ def _scroll_position_top(value: Any) -> Optional[int]:
         return None
 
 
-def _hotspot_request_category_ids(request: Any) -> set[str]:
-    """只提取百应热点列表请求中的显式类目 ID，不保留 URL 或请求正文。"""
-    try:
-        parsed = urlparse(str(request.url))
-        if parsed.hostname != "buyin.jinritemai.com" or str(request.resource_type) not in {"xhr", "fetch"}:
-            return set()
-        keys = {
-            "cate_id", "cateId", "category_id", "categoryId",
-            "first_cate_id", "firstCateId", "first_category_id", "root_cate_id", "top_cate_id",
-        }
-        found: set[str] = set()
-
-        def collect(value: Any, depth: int = 0) -> None:
-            if depth > 3:
-                return
-            if isinstance(value, dict):
-                for key, child in value.items():
-                    if key in keys:
-                        candidates = child if isinstance(child, list) else [child]
-                        for candidate in candidates:
-                            category_id = _category_id_scalar(candidate)
-                            if category_id and category_id.isdigit() and int(category_id) > 0:
-                                found.add(category_id)
-                    elif isinstance(child, (dict, list)):
-                        collect(child, depth + 1)
-            elif isinstance(value, list):
-                for child in value[:30]:
-                    collect(child, depth + 1)
-
-        collect(parse_qs(parsed.query))
-        try:
-            payload = request.post_data_json
-        except Exception:
-            payload = None
-        if isinstance(payload, (dict, list)):
-            collect(payload)
-        else:
-            data = request.post_data
-            if isinstance(data, str):
-                collect(parse_qs(data))
-        return found
-    except Exception:
-        return set()
-
-
 def _hotspot_visible_list_state(page: Page) -> Dict[str, Any]:
-    """只回读热点商品滚动区的可见状态与摘要指纹，不保存商品文本。"""
-    state = page.evaluate("""(selector) => {
+    """回读热点滚动区是否加载完成，不解析卡片中的商品 ID。"""
+    state = page.evaluate("""({ listSelector, loadingSelector, emptyPattern }) => {
       const visible = node => {
         const rect = node.getBoundingClientRect();
         const style = getComputedStyle(node);
         return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
       };
-      const list = Array.from(document.querySelectorAll(selector)).filter(visible)
-        .sort((left, right) => right.querySelectorAll('.kol-product-card').length -
-          left.querySelectorAll('.kol-product-card').length)[0];
-      if (!list) return { present: false, signature: '', productNodes: 0 };
-      const cards = Array.from(list.querySelectorAll('.kol-product-card')).filter(visible);
-      const text = cards.map(card => String(card.innerText || '').trim()).join('\\n').slice(0, 60000);
+      const regions = Array.from(document.querySelectorAll('[class*="hotSpotList"]')).filter(visible);
+      const lists = Array.from(document.querySelectorAll(listSelector)).filter(visible);
+      const cardNodes = new Set(lists.flatMap(list =>
+        Array.from(list.querySelectorAll('.kol-product-card')).filter(visible)));
+      const cards = Array.from(cardNodes, card => String(card.innerText || '').trim()).filter(Boolean);
+      const text = cards.join('\\n').slice(0, 60000);
+      const emptyMatcher = new RegExp(emptyPattern);
+      const explicitEmpty = cardNodes.size === 0 && regions.some(region =>
+        emptyMatcher.test(region.innerText || '') && Array.from(region.querySelectorAll('*')).some(node => {
+          if (!visible(node)) return false;
+          const label = String(node.innerText || '').trim();
+          return label.length <= 80 && emptyMatcher.test(label) &&
+            Array.from(node.children).every(child => !emptyMatcher.test(child.innerText || ''));
+        }));
+      const loading = regions.some(region => region.matches(loadingSelector) ||
+        Array.from(region.querySelectorAll(loadingSelector)).some(visible) ||
+        /正在加载|加载中/.test(region.innerText || ''));
       let hash = 2166136261;
       for (let index = 0; index < text.length; index += 1) {
         hash ^= text.charCodeAt(index);
         hash = Math.imul(hash, 16777619);
       }
-      return { present: true, signature: `${cards.length}:${text.length}:${hash >>> 0}`,
-        productNodes: cards.length };
-    }""", BAIYING_PRIORITY_SOURCE_LIST_SELECTORS["hotSpot"])
-    return state if isinstance(state, dict) else {"present": False, "signature": "", "productNodes": 0}
+      const signature = cards.length > 0 ? [cards.length, text.length, hash >>> 0].join(':') : (explicitEmpty ? 'empty' : '');
+      return { present: lists.length > 0 || explicitEmpty, loading, explicitEmpty, signature, productNodes: cards.length };
+    }""", {
+        "listSelector": BAIYING_PRIORITY_SOURCE_LIST_SELECTORS["hotSpot"],
+        "loadingSelector": BAIYING_PRIORITY_ACTIVE_LOADING_SELECTOR,
+        "emptyPattern": BAIYING_PRIORITY_EMPTY_PATTERN,
+    })
+    return state if isinstance(state, dict) else {}
+
+
+def _wait_for_hotspot_category_list(
+    page: Page,
+    previous_list: Optional[Dict[str, Any]],
+    rate_limit_errors: list[str],
+    category_id: str,
+) -> Dict[str, Any]:
+    """等待切换后的热点列表；加载、暂时清空和未变化的旧结果都不算就绪。"""
+    deadline = time.monotonic() + BAIYING_PRIORITY_READY_TIMEOUT_MS / 1000
+    while True:
+        state = _hotspot_visible_list_state(page)
+        if rate_limit_errors:
+            raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
+        ready = (
+            state.get("present") and not state.get("loading")
+            and (state.get("productNodes") or state.get("explicitEmpty"))
+            and (previous_list is None or state.get("signature") != previous_list.get("signature"))
+        )
+        if ready or time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(500)
+    prompt_kind, prompt_text = _visible_baiying_prompt(page)
+    if rate_limit_errors:
+        raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
+    if prompt_kind == "manual_verification":
+        raise RuntimeError("百应要求验证码或安全验证，已停止当前账号")
+    if prompt_kind:
+        raise RuntimeError(f"百应来源页面存在待处理提示，商品身份无法唯一确认：{prompt_text[:160]}")
+    if ready:
+        return state
+    raise HotspotCategoryListTimeout(
+        f"选品热点类目 {category_id} 已选中，但等待列表刷新超时；"
+        f"可见商品卡片 {int(state.get('productNodes') or 0)} 张，"
+        f"仍在加载 {bool(state.get('loading'))}，明确空状态 {bool(state.get('explicitEmpty'))}"
+    )
 
 
 def _read_priority_source_product_ids_once(
     page: Page, source_key: str, category_tree: Sequence[Any] = (),
     category_tab: Optional[Dict[str, Any]] = None,
     settings: Optional[Dict[str, Any]] = None,
+    page_to_refresh: Optional[Page] = None,
 ) -> tuple[set[str], list[Dict[str, Any]], Dict[str, Any]]:
     """只读取热点/榜单当前可见行的商品数据；不搜索、加车或翻页。"""
     source = BAIYING_PRIORITY_SOURCES.get(source_key)
@@ -10487,84 +10636,20 @@ def _read_priority_source_product_ids_once(
     rate_limit_errors: list[str] = []
     rank_requests: list[Dict[str, Any]] = []
     rank_root_catalog: Dict[str, set[str]] = {}
-    hot_category_requests: list[set[str]] = []
     hot_category_request_paths: list[str] = []
-    hot_category_request_fields: set[str] = set()
-    hot_list_responses: list[Dict[str, Any]] = []
-    hot_list_response_counter = 0
     source_product_request_ids: set[int] = set()
-    hot_request_start = 0
-    hot_response_start = 0
-    hotspot_list_before: Dict[str, Any] = {}
-    hotspot_clicked = False
-    hotspot_selection_confirmation_pending = False
+    hotspot_list_before: Optional[Dict[str, Any]] = None
     hotspot_expected_id = ""
 
     def observe_hot_category_request(request: Any) -> None:
-        if source_key != "hotSpot":
-            return
         try:
             parsed = urlparse(str(request.url))
             if parsed.hostname == "buyin.jinritemai.com" and str(request.resource_type) in {"xhr", "fetch"}:
                 source_product_request_ids.add(id(request))
                 hot_category_request_paths.append(parsed.path[:160])
                 del hot_category_request_paths[:-60]
-                field_names = set(parse_qs(parsed.query))
-                try:
-                    payload = request.post_data_json
-                except Exception:
-                    payload = None
-                pending = [(payload, 0)]
-                while pending:
-                    value, depth = pending.pop()
-                    if depth > 3:
-                        continue
-                    if isinstance(value, dict):
-                        field_names.update(str(key) for key in value)
-                        pending.extend((child, depth + 1) for child in value.values()
-                                       if isinstance(child, (dict, list)))
-                    elif isinstance(value, list):
-                        pending.extend((child, depth + 1) for child in value[:20]
-                                       if isinstance(child, (dict, list)))
-                hot_category_request_fields.update(
-                    key[:50] for key in field_names
-                    if re.search(r"cate|category|industry", key, re.IGNORECASE)
-                )
         except Exception:
             pass
-        ids = _hotspot_request_category_ids(request)
-        if ids:
-            hot_category_requests.append(ids)
-            source_product_request_ids.add(id(request))
-
-    def observe_hot_list_response(response: Any) -> None:
-        nonlocal hot_list_response_counter
-        if source_key != "hotSpot":
-            return
-        try:
-            parsed = urlparse(str(response.url))
-            if parsed.hostname != "buyin.jinritemai.com" or re.search(
-                r"cart|notice|popup|message", parsed.path, re.IGNORECASE
-            ):
-                return
-            request = response.request
-            if str(request.resource_type) not in {"xhr", "fetch"} or response.status != 200:
-                return
-            payload = response.json()
-            if not isinstance(payload, (dict, list)) or (
-                isinstance(payload, dict) and payload.get("code") not in (None, 0, "0")
-            ):
-                return
-            product_ids = set(_detail_diagnostic_product_ids(payload))
-            if product_ids:
-                hot_list_response_counter += 1
-                hot_list_responses.append({
-                    "sequence": hot_list_response_counter,
-                    "path": parsed.path[:160], "productIds": product_ids,
-                })
-                del hot_list_responses[:-30]
-        except Exception:
-            return
 
     def observe_rank_request(request: Any) -> None:
         if source_key != "allianceRank" or "/pc/leaderboard_26/board_pmt" not in str(request.url):
@@ -10625,16 +10710,18 @@ def _read_priority_source_product_ids_once(
             return
 
     try:
-        source_page = _create_selection_work_page(page.context)
+        source_page = page_to_refresh if page_to_refresh is not None else _create_selection_work_page(page.context)
         source_page.on("response", observe_rate_limit)
         if source_key == "hotSpot":
             source_page.on("request", observe_hot_category_request)
-            source_page.on("response", observe_hot_list_response)
         if source_key == "allianceRank":
             source_page.on("response", observe_rank_catalog)
             source_page.on("request", observe_rank_request)
         # SPA 页面可能迟迟不触发 DOMContentLoaded；先等首个响应提交，再按真实列表/空状态判断就绪。
-        response = source_page.goto(url, wait_until="commit", timeout=45_000)
+        if page_to_refresh is not None:
+            response = source_page.reload(wait_until="commit", timeout=45_000)
+        else:
+            response = source_page.goto(url, wait_until="commit", timeout=45_000)
         if rate_limit_errors:
             raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
         parsed = urlparse(source_page.url)
@@ -10738,11 +10825,8 @@ def _read_priority_source_product_ids_once(
             selected_tab = next((item for item in tabs if item["index"] == expected_index), None)
             if not expected_id or selected_tab is None or selected_tab["categoryId"] != expected_id:
                 raise RecoverablePrioritySourceReadError(f"{label}来源分类控件已变化，无法按稳定 ID 选中分类")
-            if source_key == "hotSpot":
-                hotspot_clicked = not selected_tab.get("selected")
+            if source_key == "hotSpot" and not selected_tab.get("selected"):
                 hotspot_list_before = _hotspot_visible_list_state(source_page)
-                hot_response_start = 0 if not hotspot_clicked else hot_list_response_counter
-                hot_request_start = 0 if not hotspot_clicked else len(hot_category_requests)
             tab_selector = ('div[class*="subCategoryGroup"] > div[class*="box"]'
                             if source_key == "allianceRank" else 'div[class*="cateFilterMain"] > div[class*="box"]')
             if source_key == "allianceRank":
@@ -10809,22 +10893,7 @@ def _read_priority_source_product_ids_once(
                                       and len(item["categoryIds"]) == 1]
                     if len(selected_roots) != 1 or selected_roots[0].get("index") != expected_index:
                         raise RecoverablePrioritySourceReadError("选品热点一级分类选中状态不唯一；未采集当前列表")
-                    hotspot_selection_confirmation_pending = True
                     hotspot_expected_id = expected_id
-                    if hotspot_clicked:
-                        refresh_deadline = time.monotonic() + 8
-                        while time.monotonic() < refresh_deadline:
-                            list_state = _hotspot_visible_list_state(source_page)
-                            changed = (list_state.get("present") and
-                                       list_state.get("signature") != hotspot_list_before.get("signature"))
-                            response_seen = any(
-                                item.get("sequence", 0) > hot_response_start for item in hot_list_responses
-                            )
-                            if changed or response_seen or rate_limit_errors:
-                                break
-                            source_page.wait_for_timeout(200)
-                        if rate_limit_errors:
-                            raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求")
         else:
             if source_key == "allianceRank" and rank_selection.get("categoryIds"):
                 selected_tab = {
@@ -10841,9 +10910,9 @@ def _read_priority_source_product_ids_once(
         readiness_reached = False
         readiness_wait_started = time.monotonic()
         readiness_wait_ms = 0
+        hotspot_category_verification: Dict[str, Any] = {}
         try:
-            source_page.wait_for_function(
-                """({ selector, listContainerSelector, loadingSelector, emptyPattern, sourceKey }) => {
+            readiness_script = """({ selector, listContainerSelector, loadingSelector, emptyPattern, sourceKey }) => {
                   const visible = (element) => {
                     const rect = element.getBoundingClientRect();
                     const style = getComputedStyle(element);
@@ -10947,19 +11016,36 @@ def _read_priority_source_product_ids_once(
                     return !stillLoading && (ids.size > 0 || hasVisibleProductRoots);
                   }
                   return !stillLoading && (hasExplicitEmptyState || ids.size > 0);
-                }""",
-                arg={
-                    "selector": candidate_selector,
-                    "listContainerSelector": list_container_selector,
-                    "loadingSelector": BAIYING_PRIORITY_ACTIVE_LOADING_SELECTOR,
-                    "emptyPattern": BAIYING_PRIORITY_EMPTY_PATTERN,
-                    "sourceKey": source_key,
-                },
-                timeout=BAIYING_PRIORITY_READY_TIMEOUT_MS,
-                polling=500,
-            )
+                }"""
+            if hotspot_expected_id:
+                state = _wait_for_hotspot_category_list(
+                    source_page, hotspot_list_before, rate_limit_errors, hotspot_expected_id
+                )
+                selected_tab = {**selected_tab, "status": "mapped", "idSource": "platform_selection_list"}
+                hotspot_category_verification = {
+                    "method": "platform_selection_list", "categoryId": hotspot_expected_id,
+                    "alreadySelected": hotspot_list_before is None,
+                    "visibleProductCount": state.get("productNodes", 0),
+                    "explicitEmpty": state.get("explicitEmpty") is True,
+                    "requestPaths": hot_category_request_paths[-10:],
+                }
+            else:
+                source_page.wait_for_function(
+                    readiness_script,
+                    arg={
+                        "selector": candidate_selector,
+                        "listContainerSelector": list_container_selector,
+                        "loadingSelector": BAIYING_PRIORITY_ACTIVE_LOADING_SELECTOR,
+                        "emptyPattern": BAIYING_PRIORITY_EMPTY_PATTERN,
+                        "sourceKey": source_key,
+                    },
+                    timeout=BAIYING_PRIORITY_READY_TIMEOUT_MS,
+                    polling=500,
+                )
             readiness_reached = True
         except PlaywrightTimeoutError:
+            if hotspot_expected_id:
+                raise
             # 占位节点不算就绪；下方会再检查一次真实商品 ID 和明确空状态。
             prompt_kind, prompt_text = _visible_baiying_prompt(source_page)
             if prompt_kind == "manual_verification":
@@ -11121,6 +11207,7 @@ def _read_priority_source_product_ids_once(
                       product_info: safeJson(productInfo),
                       promotion_info: safeJson(promotionInfo),
                       shop_info: safeJson(base.shop_info || base.shopInfo || {}),
+                      tag_info: safeJson(base.tag_info || base.tagInfo || value.tag_info || value.tagInfo || {}),
                       marketing_info: safeJson(base.marketing_info || base.marketingInfo || {}),
                       extend_info: safeJson(base.extend_info || base.extendInfo || {})
                     },
@@ -11301,50 +11388,15 @@ def _read_priority_source_product_ids_once(
             "emptyPattern": BAIYING_PRIORITY_EMPTY_PATTERN,
             "sourceKey": source_key,
         }
-        hotspot_category_verification: Dict[str, Any] = {}
-        if source_key == "hotSpot" and hotspot_selection_confirmation_pending:
-            # 必须在恢复滚动位置前确认列表属于刚选中的类目；滚动本身也会改变列表指纹。
-            initial_snapshot = source_page.evaluate(snapshot_script, snapshot_args)
-            if not isinstance(initial_snapshot, dict):
-                raise RecoverablePrioritySourceReadError("选品热点类目已选中，但列表状态无法回读；检查点保留在当前类目")
-            initial_ids = {str(value).strip() for value in initial_snapshot.get("ids", [])
-                           if str(value).strip()}
-            list_after = _hotspot_visible_list_state(source_page)
-            list_changed = bool(
-                list_after.get("present") and
-                list_after.get("signature") != hotspot_list_before.get("signature")
-            )
-            matching_responses = [
-                item for item in hot_list_responses
-                if item.get("sequence", 0) > hot_response_start
-                and bool(initial_ids.intersection(item.get("productIds", set())))
-            ]
-            response_matched = bool(matching_responses)
-            request_id_matched = any(
-                hotspot_expected_id in request_ids
-                for request_ids in hot_category_requests[hot_request_start:]
-            )
-            if not list_after.get("present") or (
-                not initial_ids and initial_snapshot.get("emptyState") is not True
-            ) or (hotspot_clicked and not (list_changed or response_matched)):
-                raise RecoverablePrioritySourceReadError(
-                    f"选品热点类目 {hotspot_expected_id} 已选中，但商品列表更新未确认；"
-                    f"点击后列表变化 {list_changed}、列表响应匹配 {response_matched}、"
-                    f"列表商品 {len(initial_ids)} 件；响应路径 "
-                    f"{[item['path'] for item in hot_list_responses if item.get('sequence', 0) > hot_response_start][-5:]}；"
-                    f"请求路径 {hot_category_request_paths[-5:]}；"
-                    "检查点保留在当前类目"
-                )
-            selected_tab = {**selected_tab, "status": "mapped", "idSource": "platform_selection_list"}
-            hotspot_category_verification = {
-                "method": "platform_selection_list", "categoryId": hotspot_expected_id,
-                "alreadySelected": not hotspot_clicked,
-                "listChanged": list_changed, "responseProductIdsMatched": response_matched,
-                "requestCategoryIdMatched": request_id_matched,
-                "visibleProductCount": len(initial_ids),
-                "responsePaths": [item["path"] for item in matching_responses[-5:]],
-                "requestPaths": hot_category_request_paths[-10:],
-                "categoryFieldNames": sorted(hot_category_request_fields)[:20],
+        if hotspot_category_verification.get("explicitEmpty"):
+            outcome = "百应热点列表明确显示没有商品"
+            return set(), [], {
+                "candidateNodeCount": 0, "productNodeCount": 0,
+                "sourceOutcome": outcome, "detail": outcome,
+                "sourceCategoryTabs": tabs, "selectedSourceCategory": selected_tab,
+                "hotSpotCategoryVerification": hotspot_category_verification,
+                "readAt": datetime.now().astimezone().isoformat(timespec="milliseconds"),
+                "pagePath": urlparse(source_page.url).path,
             }
         scroll_positions = settings.get("_candidatePoolScrollPositions") if isinstance(settings, dict) else None
         scroll_checkpoint_key = _candidate_source_scroll_checkpoint_key(settings, source_key)
@@ -11654,6 +11706,13 @@ def _read_priority_source_product_ids_once(
             f"百应{label}来源页面等待后仍未取得商品 ID；{diagnostic['页面列表判定']}；DOM证据 JSON：{evidence.get('jsonPath', '未能保存')}；HTML：{evidence.get('htmlPath', '未能保存')}；诊断："
             f"{json.dumps(diagnostic, ensure_ascii=False)}"
         )
+    except HotspotCategoryListTimeout as error:
+        if source_page is not None and (settings or {}).get("_keepHotspotPageForNextCategory") is True:
+            source_page.remove_listener("request", observe_hot_category_request)
+            source_page.remove_listener("response", observe_rate_limit)
+            error.page_to_refresh = source_page
+            source_page = None
+        raise
     finally:
         if source_page is not None:
             try:
@@ -11690,11 +11749,13 @@ def _read_priority_source_product_ids(
     page: Page, source_key: str, category_tree: Sequence[Any] = (),
     category_tab: Optional[Dict[str, Any]] = None,
     settings: Optional[Dict[str, Any]] = None,
+    page_to_refresh: Optional[Page] = None,
 ) -> tuple[set[str], list[Dict[str, Any]], Dict[str, Any]]:
-    """热点分类临时页意外关闭时，在同账号上下文中重建页面并重试当前稳定类目一次。"""
+    """读取类目；热点临时页失效时在同一账号上下文内重建一次。"""
     try:
         return _read_priority_source_product_ids_once(
-            page, source_key, category_tree, category_tab=category_tab, settings=settings
+            page, source_key, category_tree, category_tab=category_tab, settings=settings,
+            page_to_refresh=page_to_refresh,
         )
     except Exception as error:
         if (source_key != "hotSpot" or not _is_closed_priority_source_page_error(error) or
@@ -11890,22 +11951,33 @@ def _collect_priority_source_ids(
                     hot_offset = 0
                 if hot_offset >= len(visible_hot_paths):
                     hot_offset = 0
-                hot_batch = visible_hot_paths[hot_offset:hot_offset + tab_read_budget]
+                can_defer_timeout = not quota_path_for_source and len(visible_hot_paths) > 1
+                # Reserve one additional category so a timeout at the batch boundary can reuse its page.
+                hot_batch = visible_hot_paths[hot_offset:hot_offset + tab_read_budget + int(can_defer_timeout)]
                 hot_ids: set[str] = set()
                 hot_rows_by_product: Dict[str, Dict[str, Any]] = {}
                 hot_reads: list[Dict[str, Any]] = []
-                hot_read_errors: list[str] = []
-                hot_completed = 0
-                for category_path in hot_batch:
+                deferred_categories: list[Dict[str, Any]] = []
+                failed_category: Optional[Dict[str, Any]] = None
+                next_hot_offset = hot_offset
+                page_to_refresh: Optional[Page] = None
+                for index, category_path in enumerate(hot_batch):
+                    if index == tab_read_budget and page_to_refresh is None:
+                        break
                     category_tab = {
                         **root_tabs[category_path[0]],
                         "categoryIds": list(category_path), "level": 1,
                     }
                     path_settings = copy.deepcopy(settings)
                     path_settings["_sourceCategoryPath"] = list(category_path)
+                    path_settings["_keepHotspotPageForNextCategory"] = (
+                        can_defer_timeout and index + 1 < len(hot_batch)
+                    )
                     try:
+                        recovery_page, page_to_refresh = page_to_refresh, None
                         path_ids, path_rows, path_evidence = _read_priority_source_product_ids(
-                            page, source_key, category_tree, category_tab=category_tab, settings=path_settings
+                            page, source_key, category_tree, category_tab=category_tab, settings=path_settings,
+                            **({"page_to_refresh": recovery_page} if recovery_page is not None else {}),
                         )
                         category_rows: Dict[str, Dict[str, Any]] = {}
                         for row in path_rows:
@@ -11931,37 +12003,46 @@ def _collect_priority_source_ids(
                             "scrollKey": _candidate_source_scroll_checkpoint_key(path_settings, source_key),
                             "scrollPosition": path_evidence.get("scrollPosition"),
                             "readAt": path_evidence.get("readAt"), "pagePath": path_evidence.get("pagePath"),
+                            "refreshedAfterTimeout": recovery_page is not None,
                         })
                         hot_rows_by_product = merged_hot_rows
-                        hot_completed += 1
+                        next_hot_offset = hot_offset + index + 1
+                    except HotspotCategoryListTimeout as error:
+                        failure = {"categoryIds": list(category_path), "reason": _safe_diagnostic_text(error, 360)}
+                        if not can_defer_timeout:
+                            failed_category = failure
+                            break
+                        page_to_refresh = error.page_to_refresh
+                        deferred_categories.append(failure)
+                        next_hot_offset = hot_offset + index + 1
+                        warnings.append(f"{label}类目 {'/'.join(category_path)} 列表超时，暂缓读取：{failure['reason']}")
                     except Exception as error:
                         if _selection_error_requires_pause(error):
                             raise
-                        hot_read_errors.append(_safe_diagnostic_text(error, 360))
+                        failed_category = {"categoryIds": list(category_path), "reason": _safe_diagnostic_text(error, 360)}
                         warnings.append(
                             f"{label}类目 {'/'.join(category_path)} 读取失败；检查点停留在该类目，等待重试："
                             f"{_safe_diagnostic_text(error, 180)}"
                         )
-                        # 分类按顺序保存游标。失败类目及其后的类目不能被记作已读。
                         break
                 product_ids = hot_ids
                 product_rows = list(hot_rows_by_product.values())
                 source_candidates[source_key] = product_rows
                 membership[source_key] = product_ids
-                next_hot_offset = hot_offset + hot_completed
                 source_results.append({
                     "sourceKey": source_key, "label": label,
-                    "status": "read" if product_ids else ("skipped" if hot_read_errors else "empty"),
+                    "status": "read" if product_ids or deferred_categories else ("skipped" if failed_category else "empty"),
                     "productCount": len(product_ids), "parsedCandidateCount": len(product_rows),
                     "categoryTabReads": hot_reads,
                     "categoryTabNextOffset": next_hot_offset,
                     "categoryTabTotal": len(visible_hot_paths),
                     "categoryTabReadLimitReached": next_hot_offset < len(visible_hot_paths),
                     "sourceCategoryPaths": [item["categoryIds"] for item in hot_reads],
+                    "deferredCategories": deferred_categories,
                     **({
-                        "failedCategoryPath": list(hot_batch[hot_completed]),
-                        "readError": hot_read_errors[-1],
-                    } if hot_read_errors and hot_completed < len(hot_batch) else {}),
+                        "failedCategoryPath": failed_category["categoryIds"],
+                        "readError": failed_category["reason"],
+                    } if failed_category else {}),
                     "sourceCategoryTabs": [
                         {key: tab.get(key) for key in ("name", "categoryId", "selected", "categoryIds", "level", "status", "idSource")}
                         for tab in tabs_for_paths if isinstance(tab, dict)
@@ -12368,7 +12449,10 @@ def _candidate_as_promotion_row(candidate: Dict[str, Any]) -> Dict[str, Any]:
         "base_model": {
             "product_info": {
                 "name": str(candidate.get("title") or ""),
-                "month_sale": metrics.get("salesCount"),
+                "month_sale": metrics.get("monthlySales"),
+                "sales_count": metrics.get("salesCount"),
+                "creator_count": metrics.get("creatorCount"),
+                "positive_review_rate": metrics.get("positiveReviewRate"),
                 "sale_amount": metrics.get("salesAmount"),
                 "conversion_rate": metrics.get("conversionRate"),
                 "view_count": metrics.get("views"),
@@ -12837,6 +12921,11 @@ def _collect_selection_square_rows_impl(
         )
         scroll_limit_reached = scroll_limit_reached or query_scroll_limited
         raw_rows.extend(more_rows)
+        if _page_applied_filter_signature(page) == _selection_filter_signature(query_settings):
+            verified_filters = configured_pool_platform_filters(query_settings)
+            for row in raw_rows:
+                if row.get("_categorySourceHint") != "react_card":
+                    row["_verifiedPlatformFilters"] = verified_filters
         page_reads.extend({"query": index, "scrollKey": query_scroll_key, **entry} for entry in scroll_reads)
         observed_rows += len(raw_rows)
         selection = query_selection
@@ -13232,6 +13321,7 @@ def _visible_source_candidate_result(
     # 用于发现冲突，但不能成为已确认来源筛选后的额外入池前置条件。
     category_gate_enabled = True
     threshold_names = _enabled_threshold_names(settings)
+    platform_filters = configured_pool_platform_filters(settings)
     category_tree = settings.get("categoryTree", []) if isinstance(settings.get("categoryTree"), list) else []
     detail_skip_ids = {
         str(value) for value in settings.get("_categoryDetailSkipIds", [])
@@ -13551,6 +13641,12 @@ def _visible_source_candidate_result(
             metric for metric in threshold_names
             if existing_metrics.get(metric) is None
         ]
+        if settings.get("_candidatePoolCollectOnly") is True:
+            verified_filters = row.get("_verifiedPlatformFilters", {})
+            missing_metrics.extend(
+                metric for label, metric in POOL_FILTER_METRICS.items()
+                if label in platform_filters and label not in verified_filters and existing_metrics.get(metric) is None
+            )
         source_category_sufficient = source_category_satisfies_general_exclusions(product_id) and not source_level_excluded and not category_ambiguous
         needs_category_detail = (
             category_gate_enabled and settings.get("_candidatePoolCollectOnly") is not True
@@ -15448,7 +15544,7 @@ def apply_filter_settings(
     values = _effective_selection_filters(settings)
     warnings: list[str] = []
     group_values: Dict[str, Any] = {}
-    for value in values.values() if isinstance(values, dict) else []:
+    for value in (values.get("delivery"), values.get("product")):
         if isinstance(value, dict):
             group_values.update(value)
     configured_fields = {
@@ -15531,8 +15627,8 @@ def apply_filter_settings(
         if _selection_error_requires_pause(error):
             raise
         warnings.append(f"选品广场佣金区间未确认应用；将按商品实际佣金率在客户端核验：{_safe_diagnostic_text(error, 180)}")
-    if feature_catalog:
-        states = page.evaluate("""(labels) => {
+    if feature_catalog or selected_features:
+        read_feature_states = """(labels) => {
           const clean = (value) => (value || '').replace(/\\s+/g, ' ').trim();
           const exactLeaf = (label) => Array.from(document.querySelectorAll('body *')).find((node) => {
             if (clean(node.innerText) !== label || node.children.length > 0) return false;
@@ -15552,11 +15648,13 @@ def apply_filter_settings(
             for (let parent = node, i = 0; parent && i < 5; parent = parent.parentElement, i++) {
               const cls = String(parent.className || '').toLowerCase();
               active = active || parent.getAttribute('aria-checked') === 'true' || parent.getAttribute('aria-pressed') === 'true' ||
-                parent.getAttribute('data-selected') === 'true' || /active|selected|checked/.test(cls);
+                parent.getAttribute('data-selected') === 'true' || /(?:^|[ _-])(?:active|selected|checked)(?:$|[ _-])/.test(cls) &&
+                !/(?:^|[ _-])(?:inactive|unselected|unchecked|not-selected)(?:$|[ _-])/.test(cls);
             }
             return { label, found: true, active, x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
           });
-        }""", feature_catalog)
+        }"""
+        states = page.evaluate(read_feature_states, list(dict.fromkeys([*feature_catalog, *sorted(selected_features)])))
         for state in states if isinstance(states, list) else []:
             if not isinstance(state, dict) or not state.get("found"):
                 warnings.append(f"百应特色货品筛选项「{state.get('label', '')}」当前不可用。")
@@ -15565,6 +15663,12 @@ def apply_filter_settings(
             if should_select and not bool(state.get("active")):
                 page.mouse.click(float(state["x"]), float(state["y"]))
                 page.wait_for_timeout(100)
+        if settings.get("_candidatePoolCollectOnly") is True and selected_features:
+            confirmed = page.evaluate(read_feature_states, sorted(selected_features))
+            selected = {state["label"] for state in confirmed if isinstance(state, dict)
+                        and state.get("found") and state.get("active")} if isinstance(confirmed, list) else set()
+            if selected_features - selected:
+                raise RuntimeError(f"百应特色货品筛选未确认：{'、'.join(sorted(selected_features - selected))}")
 
     # 先完成佣金、体验分、带货情况等平台筛选，再逐个应用类目。
     # 百应类目级联会触发一次新的 material_list 请求；把类目放在最后，
@@ -15984,6 +16088,18 @@ def _baiying_account_stop_code(reason: Any) -> str:
     )):
         return "ACCOUNT_SWITCH_DISCONNECT"
     return ""
+
+
+def _selection_item_requires_browser(item: Any) -> bool:
+    return isinstance(item, dict) and bool(
+        item.get("manualAction")
+        or item.get("accountStopCode") in ("ACCOUNT_SWITCH_LOGIN", "ACCOUNT_SWITCH_CAPTCHA")
+        or (
+            item.get("cartAttempted") is True
+            and item.get("cartAdded") is not True
+            and item.get("confirmedCartRejection") is not True
+        )
+    )
 
 
 def _selection_error_requires_pause(error: BaseException) -> bool:
@@ -16501,7 +16617,9 @@ def _open_baiying_decision_page(
                 marker in str(error).casefold()
                 for marker in ("target page", "target closed", "page has been closed")
             ):
-                keep_page = not created_page
+                keep_page = not created_page or _baiying_account_stop_code(error) in (
+                    "ACCOUNT_SWITCH_LOGIN", "ACCOUNT_SWITCH_CAPTCHA",
+                )
                 raise
             failures.append("商品决策标签页已关闭")
         finally:
@@ -17268,17 +17386,19 @@ def _detail_metrics(payload: Any, expected_product_id: str) -> Dict[str, Any]:
         "salesAmount": _find_metric(sources, ("sale_amount", "sales_amount", "month_gmv", "gmv", "total_sales_amount")),
         "salesCount": _find_metric(sources, ("month_sale", "month_sales", "sales_count", "sale_count", "total_sales_count")),
         "conversionRate": _find_metric(sources, ("conversion_rate", "convert_rate", "conversion_ratio")),
-        "views": _find_metric(sources, ("view_count", "views", "browse_count", "browse_num")),
+        "views": _find_metric(sources, ("view_count", "views", "browse_count", "browse_num"), parse=_source_count),
         # 百应 pack_detail 的 product_cos.cos_label.cos.cos_ratio 是百分数（例如 25 表示 25%）。
         "commissionRate": _find_metric(
             sources, ("cos_ratio_text", "commission_rate", "commission_ratio", "cos_ratio")
         ),
         "experienceScore": _find_metric(sources, ("experience_score", "experienceScore", "shop_score", "shopScore", "score")),
+        **_pool_filter_detail_metrics(sources),
     }
     trend = _trend_analysis(product_info)
     return {
         "productId": product_id,
         "metrics": metrics,
+        "selectionTags": _pool_selection_tags(sources),
         "trend": trend,
         "error": "",
     }
@@ -17732,6 +17852,7 @@ def _apply_detail_metrics(candidate: Dict[str, Any], payload: Optional[Dict[str,
         if detail.get("error"):
             error = str(detail["error"])
         elif detail.get("productId") == product_id:
+            candidate["selectionTags"] = sorted(set(candidate.get("selectionTags") or []) | set(detail.get("selectionTags") or []))
             for key, value in (detail.get("metrics") or {}).items():
                 if value is not None:
                     data_metrics[key] = value
@@ -18033,6 +18154,15 @@ def _is_cart_control_failure_error(error: BaseException) -> bool:
     ))
 
 
+def _pool_candidate_evidence_is_current(candidate: Dict[str, Any]) -> bool:
+    try:
+        captured = datetime.fromisoformat(str(candidate.get("capturedAt") or "")).astimezone(timezone.utc)
+    except ValueError:
+        return False
+    now = datetime.now(timezone.utc)
+    return now - timedelta(hours=24) <= captured <= now
+
+
 def execute_selected_candidates(
     page: Page,
     context: BrowserContext,
@@ -18124,26 +18254,14 @@ def execute_selected_candidates(
             )
             if position > 1:
                 page.wait_for_timeout(DETAIL_ANALYSIS_INTERVAL_MS)
-            manual_source_id = settings.get("_manualSavedPoolBatchId")
-            if manual_source_id and candidate.get("reusedFromBatchId") == manual_source_id:
-                # 手选历史池保留来源路径，动态指标和商品详情类目必须重新从本次回执读取。
-                for field in (
-                    "dataMetrics", "metricSources", "categoryIds", "leafCategoryId",
-                    "trendKnown", "trendStatus", "trendRising", "trendSlope", "trendPoints",
-                ):
-                    candidate.pop(field, None)
-            elif settings.get("_poolConsumerOnly") is True and candidate.get("_directDecision") is True:
-                thresholds = settings.get("thresholds")
-                required_metrics = {
-                    key for key, value in thresholds.items() if value is not None and value != ""
-                } if isinstance(thresholds, dict) else set()
-                if any(bound is not None for bound in _commission_rate_bounds(settings)):
-                    required_metrics.add("commissionRate")
-                # 必填阈值使用当前消费账号读取的详情，不能由采集时的候选指标补足。
+            if settings.get("_poolConsumerOnly") is True:
+                if not _pool_candidate_evidence_is_current(candidate):
+                    for field in ("dataMetrics", "metricSources", "verifiedPlatformFilters", "selectionTags"):
+                        candidate.pop(field, None)
+                # 推广佣金随当前账号与推广计划变化，不能沿用采集账号的值。
                 for field in ("dataMetrics", "metricSources"):
-                    previous = candidate.get(field)
-                    if isinstance(previous, dict):
-                        candidate[field] = {key: value for key, value in previous.items() if key not in required_metrics}
+                    if isinstance(candidate.get(field), dict):
+                        candidate[field] = {key: value for key, value in candidate[field].items() if key != "commissionRate"}
             try:
                 payload, detail_error = _capture_candidate_detail(
                     page, context, candidate, settings, progress
@@ -18240,8 +18358,13 @@ def execute_selected_candidates(
                     product_title=title,
                 )
                 continue
-            reasons = _evaluate_candidate_thresholds(candidate, settings)
             if settings.get("_poolConsumerOnly") is True:
+                failed_filters, missing_filters = match_candidate_pool_filters(candidate, settings)
+                reasons = [*failed_filters, *missing_filters]
+                shared_settings = settings.get("_poolSharedSettings")
+                if isinstance(shared_settings, dict):
+                    failed_shared, missing_shared = match_candidate_pool_filters(candidate, shared_settings)
+                    reasons = list(dict.fromkeys([*reasons, *failed_shared, *missing_shared]))
                 if candidate.pop("_poolDetailVerified", False) is not True:
                     reasons.append("当前账号商品详情未成功打开并核对；不能加车")
                 category_ids = candidate.get("categoryIds") if isinstance(candidate.get("categoryIds"), list) else []
@@ -18261,6 +18384,8 @@ def execute_selected_candidates(
                         reasons.append("商品不属于当前账号手动选择的类目范围")
                 candidate["thresholdReasons"] = reasons
                 candidate["eligible"] = not reasons
+            else:
+                reasons = _evaluate_candidate_thresholds(candidate, settings)
             if reasons:
                 candidate["analysisRejected"] = True
                 candidate["thresholdReasons"] = reasons
@@ -20003,7 +20128,7 @@ def remap_selected_candidate_indexes(
 
 
 def _search_pool_product_on_account(page: Page, product_id: str) -> tuple[str, str]:
-    """提交一次精确 ID 搜索，返回已核验推广 ID 或转详情的原因。"""
+    """提交一次精确商品 ID 搜索，返回已核验的推广 ID 或失败原因。"""
     _require_baiying_collector_access(page)
     field = page.locator('.searchInput__input input[role="combobox"]')
     try:
@@ -20121,7 +20246,6 @@ def _execute_pool_consumer_candidates(
             return "BAIYING_NETWORK_ERROR"
         return ""
     page: Optional[Page] = None
-    search_page: Optional[Page] = None
     try:
         for position, snapshot_row in enumerate(selected, start=1):
             candidate = dict(snapshot_row)
@@ -20132,50 +20256,52 @@ def _execute_pool_consumer_candidates(
                 break
             product_id = str(candidate.get("productId") or "")
             cart_execution_started = False
-            search_failure = ""
             pool_timings: Dict[str, int] = {}
             first_result = len(completed)
             try:
                 if not re.fullmatch(r"\d{8,20}", product_id):
                     raise CandidateCartSkip(product_id, "候选商品缺少有效商品 ID")
-                if candidate.get("cartAdded") is not True and candidate.get("cartAttempted") is not True:
+                new_cart_candidate = candidate.get("cartAdded") is not True and candidate.get("cartAttempted") is not True
+                if new_cart_candidate:
+                    if _pool_candidate_evidence_is_current(candidate):
+                        failed, _ = match_candidate_pool_filters(candidate, settings, use_commission=False)
+                        if failed:
+                            completed.append({
+                                **candidate, "analysisRejected": True, "thresholdReasons": failed,
+                                "skipped": True, "cartAdded": False, "cartAttempted": False,
+                                "status": "详情核验前筛选未通过：" + "；".join(failed),
+                            })
+                            untouched_product_ids.append(product_id)
+                            continue
+                promotion_id = str(candidate.get("commodityId") or "").strip()
+                if new_cart_candidate and not re.fullmatch(r"\d{8,20}", promotion_id):
                     search_started = time.monotonic()
                     _report_operation_progress(
                         progress, "按商品 ID 搜索候选", index=position, total=len(selected), product_id=product_id,
+                        message="候选缺少有效推广 ID，按商品 ID 搜索",
                     )
-                    if search_page is None or search_page.is_closed():
+                    if page is None or page.is_closed():
                         browser = context.browser
                         if browser is None or not browser.is_connected():
                             raise RuntimeError("ACCOUNT_SWITCH_DISCONNECT：百应浏览器已断开")
-                        search_page = _create_background_page(context, browser)
-                    if not _is_baiying_selection_square(search_page.url):
-                        landed = _navigate_to_baiying_selection_library(
-                            search_page, wait_until="commit", timeout_ms=25_000, keep_current_page=True,
+                        page = _create_background_page(context, browser)
+                    if not _is_baiying_selection_square(page.url):
+                        page = _navigate_to_baiying_selection_library(
+                            page, wait_until="commit", timeout_ms=25_000, keep_current_page=True,
                         )
-                        _adopt_baiying_selection_popup(search_page, landed, None)
-                        search_page = landed
-                    promotion_id, search_failure = _search_pool_product_on_account(search_page, product_id)
+                    promotion_id, search_failure = _search_pool_product_on_account(page, product_id)
                     pool_timings["productIdSearchMs"] = round((time.monotonic() - search_started) * 1000)
-                    if promotion_id:
-                        candidate["commodityId"] = promotion_id
+                    if not promotion_id:
+                        raise CandidateCartSkip(product_id, f"{search_failure}；未取得推广 ID")
+                    candidate["commodityId"] = promotion_id
                 _report_operation_progress(
                     progress, "核验商品决策页", index=position, total=len(selected),
-                    message=f"{search_failure}，改用候选的推广 ID 核验详情" if search_failure else "核验当前商品详情",
+                    message="按推广 ID 打开并核验当前商品详情",
                     product_id=product_id,
                 )
                 detail_started = time.monotonic()
                 try:
-                    page, detail_payload = _open_baiying_decision_page(
-                        context, candidate, page, retry=not search_failure,
-                    )
-                except RuntimeError as error:
-                    if search_failure and (isinstance(error, CandidateCartSkip) or (
-                        transient_code(error) == "BAIYING_NETWORK_ERROR" and not _baiying_account_stop_code(error)
-                    )):
-                        raise CandidateCartSkip(
-                            product_id, f"{search_failure}；详情核验失败：{_safe_diagnostic_text(error, 240)}"
-                        ) from error
-                    raise
+                    page, detail_payload = _open_baiying_decision_page(context, candidate, page)
                 finally:
                     pool_timings["decisionDetailMs"] = round((time.monotonic() - detail_started) * 1000)
                 direct_candidate = {
@@ -20214,6 +20340,9 @@ def _execute_pool_consumer_candidates(
                             item["cartAttempted"] = True
                         item["skipped"] = item.get("cartAttempted") is False
                 completed.extend(item_results)
+                if any(_selection_item_requires_browser(item) for item in item_results):
+                    # 保留人工核查所需的标签，后续候选不覆盖这件商品的页面。
+                    page = None
                 if any(item.get("accountStopCode") for item in item_results):
                     untouched_product_ids.extend(
                         str(row.get("productId") or "") for row in selected[position:]
@@ -20253,6 +20382,7 @@ def _execute_pool_consumer_candidates(
             except CandidateCartSkip as error:
                 if cart_execution_started:
                     # 执行器已接手后无法仅凭异常断定加车请求尚未发出。
+                    page = None
                     raise
                 consecutive_transient_code = ""
                 consecutive_transient_products.clear()
@@ -20268,6 +20398,10 @@ def _execute_pool_consumer_candidates(
                     untouched_product_ids.append(product_id)
             except Exception as error:
                 account_stop_code = _baiying_account_stop_code(error)
+                if cart_execution_started or account_stop_code in (
+                    "ACCOUNT_SWITCH_LOGIN", "ACCOUNT_SWITCH_CAPTCHA",
+                ):
+                    page = None
                 browser = context.browser
                 if not account_stop_code and browser is not None and browser.is_connected() is False:
                     account_stop_code = "ACCOUNT_SWITCH_DISCONNECT"
@@ -20321,17 +20455,14 @@ def _execute_pool_consumer_candidates(
                 for item in completed[first_result:]:
                     if str(item.get("productId") or "") == product_id:
                         item["poolTimingsMs"] = dict(pool_timings)
-                        if search_failure:
-                            item["poolSearchFallbackReason"] = search_failure
                         if checkpoint is not None:
                             checkpoint({"phase": "finished", "productId": product_id, "item": item})
     finally:
-        for temporary_page in (search_page, page):
-            if temporary_page is not None and not temporary_page.is_closed():
-                try:
-                    temporary_page.close()
-                except PlaywrightError:
-                    pass
+        if page is not None and not page.is_closed():
+            try:
+                page.close()
+            except PlaywrightError:
+                pass
     return completed, [product_id for product_id in untouched_product_ids if product_id], retryable_11001_reason
 
 
@@ -20465,11 +20596,9 @@ def _can_open_saved_pool_directly(command: Dict[str, Any]) -> bool:
         if type(index) is not int:
             return False
         product_id = str(row.get("productId") or "").strip()
-        promotion_id = str(row.get("commodityId") or "").strip()
         if (
             index in matched_indexes or product_id in product_ids
             or not re.fullmatch(r"\d{8,20}", product_id)
-            or not re.fullmatch(r"\d{8,20}", promotion_id)
             or not str(row.get("title") or "").strip()
         ):
             return False

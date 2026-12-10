@@ -15,6 +15,7 @@ import sqlite3
 import sys
 import time
 from pathlib import Path
+from typing import Callable
 from urllib.parse import parse_qs, urlparse
 from urllib.request import urlopen
 
@@ -76,6 +77,40 @@ def _candidate_pool_commodity_id(connection: sqlite3.Connection, account_id: int
                 if len(matches) > 1:
                     return ""
     return next(iter(matches), "")
+
+
+def _recorded_commodity_id(connection: sqlite3.Connection, tables: set[str], account_id: int, product_id: str) -> str:
+    if "product_list_rows" in tables:
+        row = connection.execute(
+            "SELECT commodity_id FROM product_list_rows WHERE product_id=? AND account_id=? "
+            "AND deleted_at IS NULL ORDER BY selected_at DESC LIMIT 1", (product_id, account_id),
+        ).fetchone()
+        if row and (commodity_id := valid_id(row[0])):
+            return commodity_id
+    if "baiying_products" in tables:
+        row = connection.execute(
+            "SELECT commodity_id FROM baiying_products WHERE product_id=? AND account_id=?", (product_id, account_id),
+        ).fetchone()
+        if row:
+            return valid_id(row[0])
+    return ""
+
+
+def _material_detail_hint(db_path: str, collector_account_id: int, product_id: str,
+                          owner_hint: str) -> tuple[str, str]:
+    database = Path(db_path).resolve()
+    if database.is_file():
+        connection = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        try:
+            tables = {str(row[0]) for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            commodity_id = _recorded_commodity_id(connection, tables, collector_account_id, product_id)
+            if not commodity_id and "selection_run_batches" in tables:
+                commodity_id = _candidate_pool_commodity_id(connection, collector_account_id, product_id)
+            if commodity_id:
+                return commodity_id, "collector_record"
+        finally:
+            connection.close()
+    return (owner_hint, "owner_hint") if owner_hint else ("", "")
 
 
 def resolve_account(db_path: str, product_id: str) -> dict:
@@ -140,22 +175,7 @@ def resolve_account(db_path: str, product_id: str) -> dict:
             if len(account_ids) != 1:
                 raise RuntimeError(f"{source}中同一商品关联多个账号，已停止自动下载以免归错类")
             account_id = next(iter(account_ids))
-            commodity_id = ""
-            if "product_list_rows" in tables:
-                row = connection.execute(
-                    "SELECT commodity_id FROM product_list_rows WHERE product_id=? AND account_id=? "
-                    "AND deleted_at IS NULL ORDER BY selected_at DESC LIMIT 1",
-                    (product_id, account_id),
-                ).fetchone()
-                if row:
-                    commodity_id = valid_id(row[0])
-            if not commodity_id and "baiying_products" in tables:
-                row = connection.execute(
-                    "SELECT commodity_id FROM baiying_products WHERE product_id=? AND account_id=?",
-                    (product_id, account_id),
-                ).fetchone()
-                if row:
-                    commodity_id = valid_id(row[0])
+            commodity_id = _recorded_commodity_id(connection, tables, account_id, product_id)
             if not commodity_id and source != "百应浏览缓存" and "selection_run_batches" in tables:
                 commodity_id = _candidate_pool_commodity_id(connection, account_id, product_id)
             return {
@@ -376,6 +396,14 @@ def background_page(browser, context):
             pass
 
 
+class ProductSearchUnavailable(RuntimeError):
+    """当前商品的常规搜索未完成。"""
+
+
+class SelectionSquareContextMissing(ProductSearchUnavailable):
+    """已进入选品广场，但尚未生成完整的会话导航参数。"""
+
+
 def _open_selection_square_by_platform_navigation(page: Page) -> Page:
     """从百应工作台点击平台导航，进入带当前页面上下文参数的选品广场。"""
     target = urlparse(SELECTION_SQUARE_ROUTE)
@@ -453,6 +481,8 @@ def _open_selection_square_by_platform_navigation(page: Page) -> Page:
         status = getattr(response, "status", None) if response is not None else None
         if status in {401, 403}:
             raise RuntimeError(f"百应工作台返回 HTTP {status}，请先确认该账号已登录且有选品权限")
+        if status == 429:
+            raise RuntimeError("百应工作台返回 HTTP 429，已停止本轮查询")
 
         selected_page, selection_items = wait_for_navigation(12_000, "选品")
         if selected_page is not None:
@@ -466,9 +496,10 @@ def _open_selection_square_by_platform_navigation(page: Page) -> Page:
             selection_items[0].click(timeout=10_000, no_wait_after=True)
         except PlaywrightError:
             selected_page, _ = wait_for_navigation(1_500)
-            if selected_page is None:
+            if selected_page is not None:
+                return selected_page
+            if not missing_params:
                 raise
-            return selected_page
 
         # 顶部「选品」本身可能已打开广场，先确认落地再考虑子菜单。
         selected_page, _ = wait_for_navigation(1_500)
@@ -507,8 +538,22 @@ def _open_selection_square_by_platform_navigation(page: Page) -> Page:
                     return selected_page
                 if missing_params or any(not popup.is_closed() for popup in popups):
                     break
-        if missing_params:
-            raise RuntimeError("百应导航已进入选品广场，但页面上下文参数缺失：" + ", ".join(missing_params))
+        selected_page, _ = wait_for_navigation(0)
+        if selected_page is not None:
+            return selected_page
+        landing_page = next((item for item in (page, *popups)
+                             if not item.is_closed() and is_selection_square(item.url)), None)
+        if landing_page is not None:
+            params = parse_qs(urlparse(landing_page.url).query)
+            missing_params = [key for key in required_params if not params.get(key)]
+            if not missing_params:
+                selected_page = landing_page
+                return selected_page
+            reason = "百应导航已进入选品广场，但页面上下文参数缺失：" + ", ".join(missing_params)
+            issue = _search_unavailable(landing_page, reason)
+            if isinstance(issue, ProductSearchUnavailable):
+                raise SelectionSquareContextMissing(reason)
+            raise issue
         raise RuntimeError("百应导航未确认进入带页面上下文参数的选品广场，未继续商品搜索")
     finally:
         try:
@@ -523,12 +568,37 @@ def _open_selection_square_by_platform_navigation(page: Page) -> Page:
                 pass
 
 
+def _search_unavailable(page: Page, reason: str) -> RuntimeError:
+    current = urlparse(page.url)
+    target = urlparse(SELECTION_SQUARE_ROUTE)
+    if current.scheme != target.scheme or current.hostname != target.hostname or current.path.rstrip("/") != target.path:
+        return RuntimeError("百应搜索页已跳转，无法确认当前账号登录或选品权限")
+    if (page.locator('iframe[src*="captcha"], iframe[src*="verify"]').filter(visible=True).count()
+            or page.get_by_text(re.compile(r"环境存在风险|安全验证|滑动验证|人机验证|验证码"))
+            .filter(visible=True).count()):
+        return RuntimeError("百应页面要求安全验证或提示环境风险，已暂停采集")
+    if page.get_by_text(re.compile(r"请求频繁|访问频繁|操作频繁|频控|限流")).filter(visible=True).count():
+        return RuntimeError("百应页面提示频控，已暂停采集")
+    if (page.locator('input[type="password"]').filter(visible=True).count()
+            or page.get_by_text(re.compile(r"请先登录|登录态已失效|登录后继续|无访问权限|权限不足|当前账号无权"))
+            .filter(visible=True).count()):
+        return RuntimeError("百应页面要求登录或账号权限不足，已停止查询")
+    return ProductSearchUnavailable(reason)
+
+
 def find_commodity_by_product_search(workbench_page: Page, product_id: str) -> str:
     """用账号自己的选品广场搜索；推广 ID 必须来自精确商品 ID 的平台行。"""
     page = workbench_page
     observations: list[str] = []
     try:
-        page = _open_selection_square_by_platform_navigation(workbench_page)
+        try:
+            page = _open_selection_square_by_platform_navigation(workbench_page)
+        except SelectionSquareContextMissing:
+            # 上一次只导航了页面，尚未发出商品搜索请求。沿用原工作标签，从百应菜单重进一次。
+            try:
+                page = _open_selection_square_by_platform_navigation(workbench_page)
+            except SelectionSquareContextMissing as error:
+                raise ProductSearchUnavailable(f"{error}；已从工作台重新进入一次") from error
         current = urlparse(page.url)
         target = urlparse(SELECTION_SQUARE_ROUTE)
         if current.hostname != target.hostname or current.path.rstrip("/") != target.path.rstrip("/"):
@@ -543,14 +613,14 @@ def find_commodity_by_product_search(workbench_page: Page, product_id: str) -> s
                     f"该账号百应选品广场跳转至 {final_page.hostname or '未知域名'}"
                     f"{final_page.path[:120]}；请先确认专属浏览器的百应登录和选品权限"
                 ) from error
-            raise RuntimeError("该账号百应搜索框未出现，请检查登录状态或选品广场权限") from error
+            raise _search_unavailable(page, "该账号百应搜索框未出现，请检查登录状态或选品广场权限") from error
         if search_field.count() != 1:
-            raise RuntimeError("百应选品广场搜索框不唯一，无法安全按商品 ID 检索")
+            raise _search_unavailable(page, "百应选品广场搜索框不唯一，无法安全按商品 ID 检索")
         search_button = page.get_by_text("搜 索", exact=True).first
         if search_button.count() == 0:
             search_button = page.get_by_text("搜索", exact=True).first
         if search_button.count() == 0:
-            raise RuntimeError("百应选品广场未找到搜索按钮")
+            raise _search_unavailable(page, "百应选品广场未找到搜索按钮")
 
         # 平台可能接受纯商品 ID 或商品链接；两种输入都必须回读精确 product_id。
         search_terms = (product_id, f"https://haohuo.jinritemai.com/views/product/item2?id={product_id}")
@@ -620,21 +690,23 @@ def find_commodity_by_product_search(workbench_page: Page, product_id: str) -> s
                     last_response_at[0] = time.monotonic()
 
             page.on("response", on_response)
+            click_timeout = None
             try:
                 search_field.fill(term, timeout=5_000)
                 if search_field.input_value(timeout=2_000).strip() != term:
-                    raise RuntimeError("百应搜索框未保留输入的商品 ID 或商品链接")
+                    raise _search_unavailable(page, "百应搜索框未保留输入的商品 ID 或商品链接")
                 try:
                     search_button.click(timeout=8_000, no_wait_after=True)
                 except PlaywrightTimeoutError as error:
-                    raise RuntimeError("百应商品搜索按钮未能点击，未发起下一种搜索") from error
-                started = time.monotonic()
-                deadline = time.monotonic() + 15
-                while time.monotonic() < deadline:
-                    page.wait_for_timeout(250)
-                    now = time.monotonic()
-                    if results and now - started >= 2 and now - last_response_at[0] >= 1:
-                        break
+                    click_timeout = error
+                else:
+                    started = time.monotonic()
+                    deadline = started + 15
+                    while time.monotonic() < deadline:
+                        page.wait_for_timeout(250)
+                        now = time.monotonic()
+                        if results and now - started >= 2 and now - last_response_at[0] >= 1:
+                            break
             finally:
                 try:
                     page.remove_listener("response", on_response)
@@ -649,12 +721,14 @@ def find_commodity_by_product_search(workbench_page: Page, product_id: str) -> s
                     f"百应商品搜索返回 {blocked['code'] or blocked['httpStatus']}（HTTP "
                     f"{blocked['httpStatus']}）{reason}{original}"
                 )
+            if click_timeout is not None:
+                raise _search_unavailable(page, "百应商品搜索按钮未能点击，未发起下一种搜索") from click_timeout
             if not results:
-                raise RuntimeError("百应商品搜索未收到列表响应；当前请求结果不明，未继续发起另一种搜索")
+                raise _search_unavailable(page, "百应商品搜索未收到列表响应；当前请求结果不明，未继续发起另一种搜索")
             if all(result.get("failed") for result in results):
                 raise RuntimeError("百应商品搜索返回异常，未继续发起另一种搜索")
             if not any(result.get("formatKnown") for result in results):
-                raise RuntimeError("百应商品列表响应格式变化，无法核验商品 ID 和推广 ID")
+                raise _search_unavailable(page, "百应商品列表响应格式变化，无法核验商品 ID 和推广 ID")
             exact_ids = {commodity_id for result in results for commodity_id in result.get("exactIds", [])}
             if len(exact_ids) > 1:
                 raise RuntimeError("同一商品 ID 对应多个百应推广 ID，无法唯一核验，已停止下载")
@@ -667,7 +741,7 @@ def find_commodity_by_product_search(workbench_page: Page, product_id: str) -> s
                     "列表没有精确商品 ID" if results else "没有收到商品列表响应"
                 )
             )
-        raise RuntimeError("该账号未找到可核验的百应推广 ID；" + "；".join(observations))
+        raise _search_unavailable(page, "该账号未找到可核验的百应推广 ID；" + "；".join(observations))
     finally:
         try:
             if page is not workbench_page and not page.is_closed():
@@ -773,6 +847,7 @@ class PromotionVideoDiagnostics:
 def discover(
     profile_path: str, product_id: str, commodity_id: str | None, limit: int,
     diagnostics: PromotionVideoDiagnostics | None = None,
+    *, fallback_hint: Callable[[], tuple[str, str]] | None = None,
 ) -> dict:
     if diagnostics:
         diagnostics.step("browser_connect")
@@ -786,6 +861,7 @@ def discover(
         except PlaywrightError as error:
             raise RuntimeError("该账号专属 Chrome 连接失败，请从账号管理重新打开该账号的百应浏览器后重试") from error
         temporary_page = None
+        detail_source = ""
         try:
             if not browser.contexts:
                 raise RuntimeError("账号浏览器没有可用的登录会话")
@@ -793,7 +869,7 @@ def discover(
             open_page = next(
                 (
                     candidate for candidate in context.pages
-                    if urlparse(candidate.url).path == urlparse(DETAIL_ROUTE).path
+                    if candidate.url.startswith(DETAIL_ROUTE + "?")
                     and parse_qs(urlparse(candidate.url).query).get("product_id") == [product_id]
                 ),
                 None,
@@ -803,6 +879,13 @@ def discover(
                 page_commodity = (page_params.get("commodity_id") or page_params.get("id") or [""])[0]
                 if re.fullmatch(r"\d{8,20}", page_commodity):
                     commodity_id = page_commodity
+            if not commodity_id and fallback_hint is not None:
+                product_hint, source = fallback_hint()
+                if saved_commodity_id := valid_id(product_hint):
+                    commodity_id = saved_commodity_id
+                    detail_source = source
+                    if diagnostics:
+                        diagnostics.event("product_detail_direct", source=detail_source)
             page = background_page(browser, context)
             temporary_page = page
             if not commodity_id:
@@ -824,6 +907,10 @@ def discover(
                 )
             if final_page.hostname != "buyin.jinritemai.com" or final_page.path != urlparse(DETAIL_ROUTE).path:
                 raise RuntimeError("该账号百应登录态已失效；请在该账号专属浏览器登录百应后重试")
+            if detail_source:
+                landed_ids = parse_qs(final_page.query).get("product_id")
+                if landed_ids and landed_ids != [product_id]:
+                    raise RuntimeError("直达详情显示其他商品，已停止读取带货内容")
             if diagnostics:
                 diagnostics.step("wait_content_tab")
             tab = page.get_by_text("带货内容", exact=True)
@@ -922,7 +1009,12 @@ def discover(
                 "videos": videos[:limit],
                 "sourceExhausted": not pagination_issue,
                 "paginationIssue": pagination_issue,
+                **({"detailSource": detail_source} if detail_source else {}),
             }
+        except RuntimeError as error:
+            if detail_source:
+                raise RuntimeError(f"用已存推广 ID 直达商品详情后：{error}") from error
+            raise
         finally:
             try:
                 if diagnostics and temporary_page is not None and not temporary_page.is_closed():
@@ -954,6 +1046,8 @@ def main() -> int:
     parser.add_argument("--existing-videos", action="store_true")
     parser.add_argument("--product-id")
     parser.add_argument("--commodity-id")
+    parser.add_argument("--collector-account-id", type=int)
+    parser.add_argument("--fallback-commodity-id")
     parser.add_argument("--profile-path")
     parser.add_argument("--candidate-limit", type=int)
     parser.add_argument("--diagnostics", action="store_true")
@@ -983,6 +1077,11 @@ def main() -> int:
             raise ValueError("商品 ID 必须是 8–20 位数字")
         if args.commodity_id and not re.fullmatch(r"\d{8,20}", args.commodity_id):
             raise ValueError("百应推广 ID 格式无效")
+        if args.collector_account_id is not None and args.collector_account_id < 1:
+            raise ValueError("百应采集账号 ID 无效")
+        owner_hint = valid_id(args.fallback_commodity_id)
+        if args.fallback_commodity_id and (not args.collector_account_id or not owner_hint):
+            raise ValueError("百应详情兜底缺少有效的采集账号或推广 ID")
         if not args.profile_path:
             raise ValueError("缺少账号专属浏览器路径")
         candidate_limit = args.candidate_limit if args.candidate_limit is not None else quota
@@ -990,7 +1089,11 @@ def main() -> int:
             raise ValueError("候选读取上限须在账号额度到 500 条之间")
         if args.diagnostics:
             diagnostics = PromotionVideoDiagnostics(args.product_id)
-        return output(discover(args.profile_path, args.product_id, args.commodity_id, candidate_limit, diagnostics))
+        def fallback_hint() -> tuple[str, str]:
+            return _material_detail_hint(args.db, args.collector_account_id, args.product_id, owner_hint)
+
+        return output(discover(args.profile_path, args.product_id, args.commodity_id, candidate_limit, diagnostics,
+                               fallback_hint=fallback_hint if args.collector_account_id else None))
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as error:
         if diagnostics:
             diagnostics.event("query_failed", failedStage=diagnostics.stage, errorType=type(error).__name__)

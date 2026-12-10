@@ -55,21 +55,42 @@ Function TgLegacyLeave
   MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON2 "确认备份上述旧版资料，再安装到 $INSTDIR？" IDYES TgPrepareConfirmed
   Abort
 TgPrepareConfirmed:
-  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\legacy-cleanup.ps1" -Action Prepare -InstallDir "$INSTDIR" -OldUserDir "$TgPreviousUserInstall" -OldMachineDir "$TgPreviousMachineInstall" -PortableDir "$TgLegacyPortable" -Manifest "$PLUGINSDIR\legacy-upgrade.json"'
+  Delete "$PLUGINSDIR\legacy-cleanup-error.txt"
+  nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\legacy-cleanup.ps1" -Action Prepare -InstallDir "$INSTDIR" -OldUserDir "$TgPreviousUserInstall" -OldMachineDir "$TgPreviousMachineInstall" -PortableDir "$TgLegacyPortable" -Manifest "$PLUGINSDIR\legacy-upgrade.json" -ErrorFile "$PLUGINSDIR\legacy-cleanup-error.txt"'
   Pop $0
   Pop $1
   ${If} $0 != 0
-    MessageBox MB_OK|MB_ICONSTOP "升级准备未完成，旧安装保留。$\r$\n$1"
+    Call TgReadCleanupError
+    ${If} $0 == 20
+      MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "安装前需要关闭占用的程序。$\r$\n$1$\r$\n关闭后点击「重试」。" IDRETRY TgPrepareConfirmed
+    ${Else}
+      MessageBox MB_OK|MB_ICONSTOP "升级准备未完成，旧安装保留。$\r$\n$1"
+    ${EndIf}
     Abort
   ${EndIf}
 FunctionEnd
 
+Function TgReadCleanupError
+  ClearErrors
+  FileOpen $2 "$PLUGINSDIR\legacy-cleanup-error.txt" r
+  IfErrors TgCleanupErrorFallback
+  FileReadUTF16LE $2 $1
+  FileClose $2
+  ${If} $1 != ""
+    Return
+  ${EndIf}
+TgCleanupErrorFallback:
+  StrCpy $1 "无法读取升级脚本的详细原因（退出状态 $0）。"
+FunctionEnd
+
 !macro customInstall
   ${If} ${FileExists} "$PLUGINSDIR\legacy-upgrade.json"
-    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\legacy-cleanup.ps1" -Action Finalize -InstallDir "$INSTDIR" -Manifest "$PLUGINSDIR\legacy-upgrade.json"'
+    Delete "$PLUGINSDIR\legacy-cleanup-error.txt"
+    nsExec::ExecToStack '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\legacy-cleanup.ps1" -Action Finalize -InstallDir "$INSTDIR" -Manifest "$PLUGINSDIR\legacy-upgrade.json" -ErrorFile "$PLUGINSDIR\legacy-cleanup-error.txt"'
     Pop $0
     Pop $1
     ${If} $0 != 0
+      Call TgReadCleanupError
       MessageBox MB_OK|MB_ICONEXCLAMATION "客户端已安装，但旧版收尾未完成。$\r$\n$1"
     ${EndIf}
   ${EndIf}

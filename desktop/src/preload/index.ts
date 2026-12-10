@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { electronAPI } from '@electron-toolkit/preload'
 import type { MaterialDownloadSnapshot, MaterialDownloadUpdate } from '../main/assets'
+import type { CartDownloadRetryResult, CartDownloadRetryTarget } from '../main/baiying_batch'
 
 type WebLoginPlatform = 'baiying' | 'qianchuan'
 interface WebLoginCheckResult {
@@ -315,6 +316,8 @@ const assets = {
   openFolder: (filePath: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('assets:openFolder', filePath),
   downloadSnapshot: (): Promise<MaterialDownloadSnapshot> => ipcRenderer.invoke('assets:downloadSnapshot'),
+  retryCartDownloads: (targets: CartDownloadRetryTarget[]): Promise<{ ok: boolean; items: CartDownloadRetryResult[]; error?: string }> =>
+    ipcRenderer.invoke('assets:retryCartDownloads', targets),
   onDownloadProgress: (cb: (update: MaterialDownloadUpdate) => void): (() => void) =>
     subscribe('assets:downloadProgress', cb)
 }
@@ -399,6 +402,8 @@ const account = {
   /** 打开精选页（巨量百应选品广场，SRS FR-G4-01） */
   openJingxuan: (accountId: number, profilePath?: string): Promise<{ ok: boolean; url: string; external?: boolean; profilePath?: string; port?: number; error?: string }> =>
     ipcRenderer.invoke('account:openJingxuan', { accountId, profilePath }),
+  openUrl: (accountId: number, url: string, profilePath?: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('account:openUrl', { accountId, url, profilePath }),
 
   /** 拉取账号公开信息（昵称/粉丝数/作品数，写库由渲染进程调引擎完成） */
   pullInfo: (params: { accountId: number; douyinId: string }): Promise<AccountUserInfo | { error: string } | null> =>
@@ -526,7 +531,7 @@ const qianchuan = {
     ipcRenderer.invoke('qianchuan:plan:saveSettings', toPlainIpcPayload(params)),
   planJobs: (params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean; includeSupplementProgress?: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:jobs', toPlainIpcPayload(params)),
-  planLogs: (params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number }): Promise<Record<string, unknown>> =>
+  planLogs: (params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number; productLogs?: boolean; publishQueueId?: number; keyword?: string; stage?: 'douyin' | 'download' | 'upload' | 'plan' }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:logs', toPlainIpcPayload(params)),
   planCandidates: (params: { accountId: number; qianchuanAccountId: number; beforePublishQueueId?: number }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:candidates', toPlainIpcPayload(params)),
@@ -538,8 +543,9 @@ const qianchuan = {
     ipcRenderer.invoke('qianchuan:plan:saveSchedule', toPlainIpcPayload(params)),
   cancelPlanSchedule: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:cancelSchedule', jobId),
   planSupplements: (): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:supplements'),
-  runPlan: (jobId: number, expectedDailyBudgetYuan: number, strategyJson: string): Promise<Record<string, unknown>> =>
-    ipcRenderer.invoke('qianchuan:plan:run', jobId, expectedDailyBudgetYuan, strategyJson),
+  runPlan: (jobId: number, expectedDailyBudgetYuan: number, strategyJson: string,
+    scope: 'single' | 'batch' = 'single'): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:plan:run', jobId, expectedDailyBudgetYuan, strategyJson, scope),
   retryBlockedPlan: (jobId: number): Promise<Record<string, unknown>> => ipcRenderer.invoke('qianchuan:plan:retryBlocked', jobId),
   resolvePlan: (params: { id: number; present: boolean; note: string; remotePlanId?: string }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:resolve', toPlainIpcPayload(params)),

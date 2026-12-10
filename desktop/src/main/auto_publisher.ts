@@ -105,6 +105,7 @@ function readCreatorPublishFailure(value: unknown, queueId: number, accountId: n
   return {
     confirmedNotSubmitted,
     layoutBlocked: confirmedNotSubmitted && result.classification === 'CREATOR_LAYOUT_BLOCKED',
+    cartRowChanged: confirmedNotSubmitted && result.classification === 'BAIYING_PUBLISH_ROW_CHANGED',
     preSubmitBlock: confirmedNotSubmitted && result.classification === 'CREATOR_PLATFORM_PUBLISH_QUOTA' ? 'platform_quota'
       : confirmedNotSubmitted && result.classification === 'CREATOR_PRODUCT_UNAVAILABLE' ? 'product_unavailable' : undefined,
     screenshotPath: belongsToTask && typeof result.screenshotPath === 'string' ? result.screenshotPath : ''
@@ -267,7 +268,8 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
 
     if (!resumePreparedPost) {
       reportStage('锁定自动发布任务')
-      const started = await runQueueCommand('upload-start', '--id', String(task.id))
+      const started = await runQueueCommand('upload-start', '--id', String(task.id),
+        ...(task.platform_status === 'needs_review' ? ['--cart-row-retry'] : []))
       if (started.ok !== true) throw new Error(String(started.error ?? '无法锁定自动发布任务'))
       uploadStarted = true
       if (Number(started.id) !== task.id || Number(started.accountId) !== task.account_id) {
@@ -304,6 +306,7 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       if (
         prepared.isolated === true &&
         prepared.classification === 'PUBLISH_VERIFY_OTHER_ROW_ISOLATED' &&
+        task.platform_status !== 'needs_review' &&
         String(prepared.productId ?? '') === String(started.productId ?? task.product_id)
       ) {
         const warning = String(prepared.warning ?? prepared.error ?? '百应商品核验重查耗尽，本任务已隔离；未上传视频。')
@@ -359,6 +362,7 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       }
 
       if (prepared.ok !== true) {
+        if (prepared.classification === 'BAIYING_PUBLISH_ROW_CHANGED') failedSubmissionResult = prepared
         if (typeof prepared.submissionAttempted === 'boolean') {
           submissionMayHaveBeenAttempted = prepared.submissionAttempted
           submissionAttemptKnown = true
@@ -525,6 +529,7 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       : undefined
     let failureStatus: string | undefined
     let nextSchedule = ''
+    let cartRowRetryPending = false
     if (submitFailure?.screenshotPath) preparedScreenshotPath = submitFailure.screenshotPath
     if (task) {
       try {
@@ -556,10 +561,12 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
               : 'needs_review'
           const checkpoint = await runQueueCommand(
             'upload-finish', '--id', String(task.id), '--status', failureStatus, '--error', message,
-            ...(typeof preparedScreenshotPath === 'string' && preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : [])
+            ...(typeof preparedScreenshotPath === 'string' && preparedScreenshotPath ? ['--screenshot-path', preparedScreenshotPath] : []),
+            ...(!immediate && submitFailure?.cartRowChanged && failureStatus === 'needs_review' ? ['--defer-cart-row-retry'] : [])
           )
           failureCheckpointSaved = checkpoint.ok === true && checkpoint.id === task.id &&
             checkpoint.platformStatus === failureStatus
+          cartRowRetryPending = failureCheckpointSaved && checkpoint.cartRowRetryPending === true
         } else {
           const checkpoint = await runQueueCommand('auto-hold', '--id', String(task.id), '--error', message)
           failureCheckpointSaved = checkpoint.ok === true && checkpoint.held === true
@@ -569,20 +576,22 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       }
     }
     if (task || requestedQueueId !== undefined) {
-      const classification = task && (uploadStarted || submissionStarted)
-        ? publishRecoveryFailureClassification(submitFailure, failureCheckpointSaved, failureStatus)
-        : undefined
+      const classification = cartRowRetryPending ? 'BAIYING_PUBLISH_ROW_RETRY_PENDING'
+        : task && (uploadStarted || submissionStarted)
+          ? publishRecoveryFailureClassification(submitFailure, failureCheckpointSaved, failureStatus)
+          : undefined
       broadcastProgress({
-        state: nextSchedule ? 'warning' : 'failed',
+        state: nextSchedule || cartRowRetryPending ? 'warning' : 'failed',
         queueId: task?.id ?? requestedQueueId,
         accountId: task?.account_id,
         productName: task?.product_name,
-        stage: `${stage}失败`,
-        message: nextSchedule ? `平台发布额度已满，原任务顺延至 ${nextSchedule.replace('T', ' ')}。`
-          : classification === 'CREATOR_FRESH_CHECKPOINT_FAILED' ? `${message}；队列检查点未确认保存` : message,
+        stage: cartRowRetryPending ? '等待本批末尾重试' : `${stage}失败`,
+        message: cartRowRetryPending ? '商品行变化，原任务将在本批其他发布任务处理后重试一次。'
+          : nextSchedule ? `平台发布额度已满，原任务顺延至 ${nextSchedule.replace('T', ' ')}。`
+            : classification === 'CREATOR_FRESH_CHECKPOINT_FAILED' ? `${message}；队列检查点未确认保存` : message,
         percent: undefined,
         indeterminate: false,
-        error: message,
+        error: cartRowRetryPending ? undefined : message,
         classification
       })
     }
@@ -593,6 +602,10 @@ async function publishOneDueTask(requestedQueueId?: number, immediate = false): 
       } catch (pauseError) {
         console.error(`[自动发布] 队列级故障后无法关闭全局自动发布：${String(pauseError)}`)
       }
+    }
+    if (cartRowRetryPending) {
+      console.info(`[自动发布] 任务 #${task?.id} 已留到批次末尾重试：${message}`)
+      return
     }
     const failureLabel = immediate
       ? '马上发布失败'
