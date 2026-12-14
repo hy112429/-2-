@@ -105,7 +105,7 @@ test('配额池和总量池同步剔除采集中才被标为已占用的商品',
   const helper = settingsViewSource.slice(helperStart, helperEnd)
   const cases = [
     ['async function collectBatchCandidatePoolByQuota(', 'const sourceRecord = {', ['1002', '1004']],
-    ['async function collectBatchCandidatePool(', 'if (boundedCollection && (remainingShare(collectorId)', ['1004']]
+    ['async function collectBatchCandidatePool(', 'if ((boundedCollection || cappedCollectorShares)', ['1004']]
   ]
   for (const [entry, marker, eligibleIds] of cases) {
     const entryStart = settingsViewSource.indexOf(entry)
@@ -134,10 +134,33 @@ test('候选池总量按采集账号均分，核验上限按尚缺份额的 150%
   const code = ts.transpileModule(settingsViewSource.slice(start, end), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
-  const { collectorPoolShare, collectorPoolRemaining, candidateListVerificationLimit, requireListVerification } =
-    new Function(code + '\nreturn { collectorPoolShare, collectorPoolRemaining, candidateListVerificationLimit, requireListVerification }')()
+  const { collectorPoolShare, collectorPoolRemaining, validateCollectorPoolCapacity, collectorSourceShare,
+    candidateListVerificationLimit, requireListVerification } =
+    new Function('CANDIDATE_POOL_SOURCE_ORDER', code + '\nreturn { collectorPoolShare, collectorPoolRemaining, validateCollectorPoolCapacity, collectorSourceShare, candidateListVerificationLimit, requireListVerification }')(
+      ['selectionSquare', 'hotSpot', 'allianceRank']
+    )
   const accountIds = [4, 5]
   assert.deepEqual(accountIds.map((id) => collectorPoolShare(171, accountIds, id)), [86, 85])
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(300, accountIds, id)), [150, 150])
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(300, accountIds, id, 100)), [100, 100])
+  assert.doesNotThrow(() => validateCollectorPoolCapacity(120, accountIds))
+  assert.throws(() => validateCollectorPoolCapacity(121, accountIds), /合计上限 120 件/)
+  assert.doesNotThrow(() => validateCollectorPoolCapacity(180, [4, 5, 6]))
+  const rules = [
+    { sourceKey: 'hotSpot', target: 20 },
+    { sourceKey: 'allianceRank', target: 50 },
+    { sourceKey: 'selectionSquare', target: 50 }
+  ]
+  assert.deepEqual(accountIds.map((id) => rules.map((rule) =>
+    collectorSourceShare(rules, accountIds, id, rule.sourceKey))), [[10, 25, 25], [10, 25, 25]])
+  const uneven = rules.map((rule) => ({ ...rule, target: rule.target - 1 }))
+  const shares = accountIds.map((id) => rules.map((rule) =>
+    collectorSourceShare(uneven, accountIds, id, rule.sourceKey)))
+  assert.deepEqual(shares.map((row) => row.reduce((sum, count) => sum + count, 0)), [59, 58])
+  assert.deepEqual(rules.map((_, index) => shares[0][index] + shares[1][index]), [19, 49, 49])
+  const fullShare = new Map(Array.from({ length: 100 }, (_, id) => [String(id), { collectedByAccountId: 4 }]))
+  assert.equal(collectorPoolRemaining(200, accountIds, 4, fullShare, 100), 0)
+  assert.equal(collectorPoolRemaining(200, accountIds, 5, fullShare, 100), 100)
   assert.deepEqual(accountIds.map((id) => candidateListVerificationLimit(collectorPoolShare(80, accountIds, id))), [60, 60])
   const stored = new Map(Array.from({ length: 35 }, (_, id) => [String(id), { collectedByAccountId: 4 }]))
   assert.equal(candidateListVerificationLimit(collectorPoolRemaining(80, accountIds, 4, stored)), 8)

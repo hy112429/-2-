@@ -1165,6 +1165,115 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         self.assertFalse(page.listeners.get("request"))
         self.assertFalse(page.listeners.get("requestfinished"))
 
+    def test_square_search_closes_top_menu_before_typing_and_clicking(self):
+        page = MagicMock()
+        page.url = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
+        page.get_by_text.return_value.first.count.return_value = 1
+        events = []
+        payload = {"data": {"summary_promotions": []}}
+        with patch.object(browser_cdp, "_dismiss_baiying_selection_top_menu",
+                          side_effect=lambda _page: events.append("close_menu")), \
+                patch.object(browser_cdp, "_move_pointer_off_category_menu",
+                             side_effect=lambda _page: events.append("move_pointer")), \
+                patch.object(browser_cdp, "_apply_search_keyword",
+                             side_effect=lambda *_args, **_kwargs: events.append("keyword")), \
+                patch.object(browser_cdp, "_wait_for_material_list_settled", return_value="settled"), \
+                patch.object(browser_cdp._MaterialListCollector, "latest_outcome_since",
+                             return_value=("success", (1, payload))), \
+                patch.object(browser_cdp, "_candidate_result", return_value={"ok": True}):
+            page.get_by_text.return_value.first.click.side_effect = lambda **_kwargs: events.append("search")
+            self.assertTrue(browser_cdp.search_baiying_candidates(page, {"searchKeyword": "纸巾"})["ok"])
+        self.assertEqual(events, ["close_menu", "keyword", "move_pointer", "close_menu", "search"])
+
+    def test_search_failure_saves_diagnostic_and_screenshot_reference(self):
+        page = MagicMock()
+        page.url = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
+        page.get_by_text.return_value.first.count.return_value = 1
+        page.get_by_text.return_value.first.click.side_effect = browser_cdp.PlaywrightTimeoutError("菜单遮挡")
+        artifact = {"diagnosticId": "search-test", "jsonPath": "search-test.json",
+                    "screenshotPath": "search-test.png"}
+        with patch.object(browser_cdp, "_dismiss_baiying_selection_top_menu"), \
+                patch.object(browser_cdp, "_move_pointer_off_category_menu"), \
+                patch.object(browser_cdp, "_apply_search_keyword"), \
+                patch.object(browser_cdp, "_write_selection_failure_diagnostic", return_value=artifact) as diagnostic:
+            with self.assertRaisesRegex(RuntimeError, "菜单遮挡.*search-test.png"):
+                browser_cdp.search_baiying_candidates(page, {"searchKeyword": "纸巾"})
+        diagnostic.assert_called_once()
+        page.get_by_text.return_value.first.click.assert_called_once()
+
+    def test_empty_square_search_reloads_original_filters_without_search_button(self):
+        page = MagicMock(url=browser_cdp.BAIYING_SELECTION_LIBRARY_URL)
+        settings = {"categorySelection": {"level1": ["101"], "level2": [], "level3": []},
+                    "filters": {"delivery": {"月销": "≥500"}}}
+        signature = browser_cdp._selection_filter_signature(settings)
+        with patch.object(browser_cdp, "_dismiss_baiying_selection_top_menu"), \
+                patch.object(browser_cdp, "_page_applied_filter_signature", return_value=signature), \
+                patch.object(browser_cdp, "_apply_one_category_and_collect_candidates",
+                             return_value={"ok": True, "candidates": [{"productId": "target"}]}) as refresh:
+            result = browser_cdp.search_baiying_candidates(page, settings, preserve_product_ids=["target"])
+        self.assertEqual(result["candidates"], [{"productId": "target"}])
+        refresh.assert_called_once_with(
+            page, settings, force_refresh=True, preserve_product_ids=["target"],
+            preserve_other_filters=True, replace_category_selection=True, allow_search=False,
+        )
+        page.get_by_text.assert_not_called()
+
+    def test_empty_square_refresh_failure_does_not_submit_recommended_keyword(self):
+        page = MagicMock(url=browser_cdp.BAIYING_SELECTION_LIBRARY_URL)
+        artifact = {"diagnosticId": "empty-search", "jsonPath": "empty-search.json",
+                    "screenshotPath": "empty-search.png"}
+        with patch.object(browser_cdp, "_dismiss_baiying_selection_top_menu"), \
+                patch.object(browser_cdp, "_apply_one_category_and_collect_candidates",
+                             side_effect=RecoverablePrioritySourceReadError("列表仍未返回")) as refresh, \
+                patch.object(browser_cdp, "_write_selection_failure_diagnostic", return_value=artifact):
+            with self.assertRaisesRegex(RuntimeError, "列表仍未返回.*empty-search.png"):
+                browser_cdp.search_baiying_candidates(page, {})
+        self.assertEqual(refresh.call_count, 1)
+        self.assertFalse(refresh.call_args.kwargs["preserve_other_filters"])
+        page.get_by_text.assert_not_called()
+
+    def test_empty_square_query_uses_filtered_response_instead_of_recommendation_offline(self):
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if not chrome.is_file():
+            self.skipTest("需要本机 Chrome")
+        fixture = """<div class="searchInput__input"><input role="combobox" placeholder="推荐商品"></div>
+          <button onclick="window.searchClicks++; document.querySelector('input').value='推荐商品'">搜索</button>
+          <script>window.searchClicks=0;</script>"""
+        payload = {"code": 0, "data": {"summary_promotions": [{
+            "product_id": "9000000001", "base_model": {"product_info": {"name": "离线测试商品"}}
+        }]}}
+        settings = {"categorySelection": {"level1": ["101"], "level2": [], "level3": []}}
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=str(chrome), headless=True)
+            try:
+                page = browser.new_page()
+                requests = []
+                def serve(route):
+                    if route.request.resource_type == "document":
+                        route.fulfill(body=fixture, content_type="text/html; charset=utf-8")
+                    elif route.request.url.endswith("/pc/selection/common/material_list"):
+                        requests.append(route.request.post_data_json)
+                        route.fulfill(json=payload)
+                    else:
+                        route.abort()
+                page.route("**/*", serve)
+                page.goto(browser_cdp.BAIYING_SELECTION_LIBRARY_URL)
+                def apply_filters(target, _settings, **_kwargs):
+                    target.evaluate("""() => fetch('/pc/selection/common/material_list', {
+                      method:'POST', headers:{'Content-Type':'application/json'},
+                      body:JSON.stringify({search_text:'', filters:[{key:'MendelCid',value:{value:['101']}}]})
+                    }).then(r=>r.json())""")
+                    return []
+                with patch.object(browser_cdp, "apply_filter_settings", side_effect=apply_filters):
+                    result = browser_cdp.search_baiying_candidates(page, settings)
+                self.assertTrue(result["ok"])
+                self.assertEqual(len(requests), 1)
+                self.assertEqual(requests[0]["search_text"], "")
+                self.assertEqual(page.evaluate("window.searchClicks"), 0)
+                self.assertEqual(page.locator("input").input_value(), "")
+            finally:
+                browser.close()
+
     def test_late_11001_overrides_success_and_marks_cooldown(self):
         page = FakePage({})
         search = MagicMock()
@@ -3055,21 +3164,21 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         self.assertEqual(len(queries), 8)
         self.assertEqual({query["categorySelection"]["level1"][0] for query in queries}, {"food"})
 
-    def test_explicit_root_only_selection_keeps_parent_expansion_semantics(self):
+    def test_explicit_root_only_selection_stays_at_the_root_without_exclusions(self):
         settings = {
-            "categorySelection": {"level1": ["food"], "level2": [], "level3": []},
-            "categoryTree": [{"id": "food", "children": [
-                {"id": "snacks", "children": [
-                    {"id": "nuts", "children": []}, {"id": "candy", "children": []},
+            "categorySelection": {"level1": ["101"], "level2": [], "level3": []},
+            "categoryTree": [{"id": "101", "children": [
+                {"id": "201", "children": [
+                    {"id": "301", "children": []}, {"id": "302", "children": []},
                 ]},
             ]}],
         }
 
         queries = _category_query_settings(settings)
 
-        self.assertEqual(len(queries), 2)
+        self.assertEqual(len(queries), 1)
         self.assertEqual(
-            [query["categorySelection"]["level3"][0] for query in queries], ["nuts", "candy"]
+            queries[0]["categorySelection"], {"level1": ["101"], "level2": [], "level3": []}
         )
 
     def test_inconsistent_category_settings_stop_before_candidate_collection(self):
@@ -3980,6 +4089,137 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             page, {"second-id", "second-id__RC_CASCADER_SPLIT__leaf-id"}, timeout_ms=5_000
         )
         click.assert_called_once_with(clear_item)
+
+    def test_square_root_selection_clicks_only_unlimited_in_target_menu(self):
+        page = MagicMock()
+        page.url = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
+        root = page.locator.return_value
+        root.count.return_value = 1
+        control = root.first.locator.return_value
+        dropdown = MagicMock()
+        first_column = dropdown.locator.return_value.first
+        unrestricted = first_column.locator.return_value.filter.return_value
+        settings = {
+            "categorySelection": {"level1": ["101"], "level2": [], "level3": []},
+            "categoryTree": [{"id": "101", "name": "食品饮料", "children": [
+                {"id": "201", "name": "休闲食品", "children": []}
+            ]}],
+        }
+        with patch.object(browser_cdp, "_open_category_dropdown", return_value=dropdown) as open_menu, \
+                patch.object(browser_cdp, "_require_baiying_collector_landing") as check_landing, \
+                patch.object(browser_cdp, "_close_category_dropdown"):
+            for count in (0, 2):
+                unrestricted.count.return_value = count
+                with self.assertRaisesRegex(browser_cdp.SquareCategoryUnconfirmed, "不限.*无法唯一确认"):
+                    apply_category_settings(page, settings)
+                unrestricted.locator.return_value.click.assert_not_called()
+            open_menu.reset_mock()
+            unrestricted.count.return_value = 1
+            self.assertEqual(apply_category_settings(page, settings), [])
+        open_menu.assert_called_once_with(page, "101", control, expected_item_id="201")
+        first_column.locator.assert_called_with('.aurora-cascader-menu-item[data-path-key=""]')
+        unrestricted.locator.return_value.click.assert_called_once_with(force=True, timeout=3_000, no_wait_after=True)
+        control.click.assert_not_called()
+        check_landing.assert_called_once_with(page)
+
+    def test_unlimited_category_click_works_while_menu_is_animating_offline(self):
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if not chrome.is_file():
+            self.skipTest("需要本机 Chrome")
+        settings = {"categorySelection": {"level1": ["101"], "level2": [], "level3": []},
+                    "categoryTree": [{"id": "101", "name": "食品饮料", "children": [
+                        {"id": "201", "name": "休闲食品", "children": []}]}]}
+        fixture = """<style>
+          @keyframes moving { from { transform: translateX(0) } to { transform: translateX(2px) } }
+          .aurora-cascader-menu-item-content { width:150px; height:30px;
+            animation:moving .15s infinite alternate; }
+        </style><div class="merch-filter-cate-cascader-item business_id_101">
+          <div class="combine-select-content">食品饮料</div></div>
+        <div id="target-menu"><div class="aurora-cascader-menu">
+          <div class="aurora-cascader-menu-item" data-path-key=""><div
+            class="aurora-cascader-menu-item-content" onclick="window.selected='101'">不限</div></div>
+          <div class="aurora-cascader-menu-item" data-path-key="201">休闲食品</div></div></div>
+        <div id="other-menu"><div class="aurora-cascader-menu-item" data-path-key=""><div
+          class="aurora-cascader-menu-item-content" onclick="window.selected='wrong'">不限</div></div></div>"""
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=str(chrome), headless=True)
+            try:
+                page = browser.new_page()
+                page.route("**/*", lambda route: route.fulfill(body=fixture, content_type="text/html; charset=utf-8"))
+                page.goto(browser_cdp.BAIYING_SELECTION_LIBRARY_URL)
+                with patch.object(browser_cdp, "_open_category_dropdown", return_value=page.locator("#target-menu")), \
+                        patch.object(browser_cdp, "_require_baiying_collector_landing"), \
+                        patch.object(browser_cdp, "_close_category_dropdown"):
+                    apply_category_settings(page, settings)
+                self.assertEqual(page.evaluate("window.selected"), "101")
+            finally:
+                browser.close()
+
+    def test_square_root_exclusions_keep_only_allowed_child_branches(self):
+        page = MagicMock()
+        page.url = "https://buyin.jinritemai.com/dashboard/merch-picking-library"
+        page.locator.return_value.count.return_value = 1
+        tree = [{"id": "101", "name": "食品饮料", "children": [
+            {"id": "201", "name": "休闲食品", "children": [{"id": "301", "name": "糖果"}]},
+            {"id": "202", "name": "水饮冲调", "children": []},
+        ]}]
+        for exclusion in ({"level2": ["201"]}, {"level3": ["301"]}):
+            with self.subTest(exclusion=exclusion):
+                settings = {
+                    "categorySelection": {"level1": ["101"], "level2": [], "level3": []},
+                    "excludedCategorySelection": exclusion,
+                    "categoryTree": tree,
+                }
+                [query] = _category_query_settings(settings)
+                self.assertEqual(query["categorySelection"], {
+                    "level1": ["101"], "level2": ["202"], "level3": [],
+                })
+                allowed_item = MagicMock()
+                allowed_item.get_attribute.return_value = "true"
+                with patch.object(browser_cdp, "_open_category_dropdown") as open_menu, \
+                        patch.object(browser_cdp, "_category_item_by_id", return_value=allowed_item) as get_child, \
+                        patch.object(browser_cdp, "_close_category_dropdown"):
+                    self.assertEqual(apply_category_settings(page, query), [])
+                    self.assertEqual(open_menu.call_args.kwargs["expected_item_id"], "202")
+                    self.assertEqual(get_child.call_args.args[1], "202")
+                    open_menu.reset_mock()
+                    with self.assertRaisesRegex(browser_cdp.SquareCategoryUnconfirmed, "排除条件"):
+                        apply_category_settings(page, settings)
+                    open_menu.assert_not_called()
+
+    def test_square_root_without_matching_response_does_not_accept_unfiltered_products(self):
+        page = FakePage({})
+        settings = {"candidateLimit": 1, "categorySelection": {
+            "level1": ["101"], "level2": [], "level3": []
+        }, "_lightSquareCategoryConfirmation": True}
+        payload = {"code": 0, "data": {"summary_promotions": [{
+            "product_id": "wrong-product", "base_model": {"product_info": {"name": "其他类目商品"}}
+        }]}}
+        responses = [
+            FakeResponse(payload, {"search_text": ""}),
+            FakeResponse(payload, {"filters": [{"key": "MendelCid", "value": {"value": []}}]}),
+            FakeResponse(payload, {"filters": [{"key": "MendelCid", "value": {"value": ["102"]}}]}),
+        ]
+        for response in responses:
+            self.assertFalse(browser_cdp._response_matches_category(
+                response, settings, allow_page_filter_context=True))
+        correct = FakeResponse(payload, {"filters": [{"key": "MendelCid", "value": {"value": ["101"]}}]})
+        self.assertTrue(browser_cdp._response_matches_category(correct, settings))
+
+        def apply_and_emit(target, _settings, **_kwargs):
+            for response in responses:
+                for callback in target.listeners.get("response", []):
+                    callback(response)
+            return []
+
+        with patch.object(browser_cdp, "apply_filter_settings", side_effect=apply_and_emit), \
+                patch.object(browser_cdp, "_wait_for_material_list_settled_bounded", return_value="settled"), \
+                patch.object(browser_cdp, "search_baiying_candidates") as search:
+            with self.assertRaisesRegex(RecoverablePrioritySourceReadError, "未取得可核验的广场列表响应"):
+                browser_cdp._apply_one_category_and_collect_candidates(
+                    page, settings, force_refresh=True, allow_search=False
+                )
+        search.assert_not_called()
 
     def test_category_root_clear_wait_checks_global_portal_state(self):
         page = MagicMock()

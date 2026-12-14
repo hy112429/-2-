@@ -30,6 +30,113 @@ class SelectionRecoveryTests(unittest.TestCase):
         self.connection.close()
         self.temp_dir.cleanup()
 
+    def test_new_candidate_pool_rejects_a_target_above_collector_capacity(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        batch = self._collector_batch(121, capped=True)
+        with self.assertRaisesRegex(ValueError, "合计上限 120 件"):
+            selection_recovery.create_batch(self.connection, "over-capacity", batch)
+        self.assertIsNone(self.connection.execute(
+            "SELECT 1 FROM selection_run_batches WHERE batch_id='over-capacity'"
+        ).fetchone())
+
+    def test_capped_pool_counts_unique_products_and_rejects_account_overflow(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        batch = self._collector_batch(120, capped=True)
+        selection_recovery.create_batch(self.connection, "capped", batch)
+        rows = [self._collected_candidate(index) for index in range(60)]
+        first = self._save_collector_rows("capped", 120, [*rows, rows[0]])
+        self.assertEqual(first["count"], 60)
+        with self.assertRaisesRegex(ValueError, "候选商品 61 件超过本批份额 60 件"):
+            self._save_collector_rows("capped", 120, [self._collected_candidate(60)])
+        self.assertEqual(self._save_collector_rows(
+            "capped", 120, [self._collected_candidate(61, collector_id=12)]
+        )["count"], 61)
+        batch["settingsSnapshot"].pop("candidateCollectorShareLimit")
+        with self.assertRaisesRegex(ValueError, "不能更换采集账号候选份额上限"):
+            selection_recovery.refresh_candidate_fetch_batch(self.connection, "capped", batch)
+
+    def test_legacy_batch_is_unchanged_and_new_history_import_respects_shares(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        legacy = self._collector_batch(300, capped=False)
+        selection_recovery.create_batch(self.connection, "legacy-pool", legacy)
+        self._save_collector_rows("legacy-pool", 300, [self._collected_candidate(index) for index in range(101)])
+        selection_recovery.update_batch(self.connection, "legacy-pool", "completed")
+        selection_recovery.create_batch(self.connection, "new-pool", self._collector_batch(120, capped=True))
+        result = selection_recovery.reuse_candidate_pool(
+            self.connection, "new-pool", "share-limit-test", "legacy-pool"
+        )
+        self.assertEqual(result["importedCount"], 60)
+        self.assertEqual(selection_recovery.saved_candidate_pool_settings(
+            self.connection, "legacy-pool"
+        )["pool"]["count"], 101)
+
+    def test_requested_source_totals_are_divided_across_collectors(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        batch = self._collector_batch(120, capped=True)
+        settings = batch["settingsSnapshot"]
+        rules = [
+            {"id": source, "sourceKey": source, "categoryPath": ["101"], "target": target}
+            for source, target in (("hotSpot", 20), ("allianceRank", 50), ("selectionSquare", 50))
+        ]
+        settings.update(candidatePoolMode="quota", candidatePoolQuotas=rules, candidateCollectorSourceShares=True)
+        expected = {(account, rule["sourceKey"]): rule["target"] // 2
+                    for account in (11, 12) for rule in rules}
+        self.assertEqual(selection_recovery._collector_source_shares(settings), expected)
+        selection_recovery.create_batch(self.connection, "source-shares", batch)
+
+        def save(rows):
+            return selection_recovery.save_candidate_pool(self.connection, "source-shares", {
+                "target": 120, "mode": "quota", "quotaRules": rules,
+                "collectorAccountIds": [11, 12], "collectorAccountId": 11,
+                "filterFingerprint": "source-share-test", "sourceState": {"collectors": {}}, "rows": rows,
+            })
+
+        rows = []
+        for rule in rules:
+            for _ in range(rule["target"] // 2):
+                row = self._collected_candidate(len(rows))
+                rows.append({**row, "sourceKey": rule["sourceKey"], "quotaRuleId": rule["id"]})
+        self.assertEqual(save(rows)["count"], 60)
+        # Another collector's unused share cannot increase this collector's hotspot allowance.
+        extra = {**self._collected_candidate(999, 12), "sourceKey": "hotSpot", "quotaRuleId": "hotSpot"}
+        self.assertEqual(save([extra])["count"], 61)
+        overflow = [{**self._collected_candidate(1000 + index, 12),
+                     "sourceKey": "hotSpot", "quotaRuleId": "hotSpot"} for index in range(10)]
+        with self.assertRaisesRegex(ValueError, "来源分配份额"):
+            save(overflow)
+        other_rows = [{**row, "productId": str(910000000 + index), "collectedByAccountId": 12}
+                      for index, row in enumerate(rows) if index != 0]
+        self.assertEqual(save(other_rows)["count"], 120)
+
+    def test_previous_100_limit_snapshot_can_still_resume(self):
+        settings = self._collector_batch(200, capped=True)["settingsSnapshot"]
+        settings["candidateCollectorShareLimit"] = 100
+        self.assertEqual(selection_recovery._capped_collector_shares(settings), {11: 100, 12: 100})
+        self.assertIsNone(selection_recovery._collector_source_shares(settings))
+
+    @staticmethod
+    def _collector_batch(target, capped):
+        settings = {"candidatePoolTarget": target, "candidateCollectorAccountIds": [11, 12]}
+        if capped:
+            settings["candidateCollectorShareLimit"] = 60
+        return {"settingsSnapshot": settings, "accounts": [{"id": 11}, {"id": 12}]}
+
+    @staticmethod
+    def _collected_candidate(index, collector_id=11):
+        return {
+            "productId": str(810000000 + index), "commodityId": str(820000000 + index),
+            "title": "模拟候选", "sourceKey": "selectionSquare",
+            "collectedByAccountId": collector_id, "sourceCategoryIds": ["101"],
+            "categoryStatus": "source_level", "capturedAt": selection_recovery.now_text(),
+        }
+
+    def _save_collector_rows(self, batch_id, target, rows):
+        return selection_recovery.save_candidate_pool(self.connection, batch_id, {
+            "target": target, "collectorAccountIds": [11, 12],
+            "collectorAccountId": 11, "filterFingerprint": "share-limit-test",
+            "sourceState": {"collectors": {}}, "rows": rows,
+        })
+
     def test_product_list_includes_uploaded_only_products_and_material_quality(self):
         self.connection.execute(
             "CREATE TABLE qianchuan_upload_jobs (id INTEGER PRIMARY KEY, account_id INTEGER, "

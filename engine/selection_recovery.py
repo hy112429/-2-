@@ -12,6 +12,7 @@ import ntpath
 import re
 import sqlite3
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -309,12 +310,62 @@ def batch_dict(connection: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, An
     }
 
 
+CANDIDATE_COLLECTOR_SHARE_LIMIT = 60
+
+
+def _capped_collector_shares(settings: Any) -> Optional[dict[int, int]]:
+    if not isinstance(settings, dict) or "candidateCollectorShareLimit" not in settings:
+        return None
+    limit = settings["candidateCollectorShareLimit"]
+    if type(limit) is not int or limit not in {60, 100}:
+        raise ValueError("候选池份额上限须沿用本批的 60 或 100 件快照")
+    collectors = settings.get("candidateCollectorAccountIds")
+    target = settings.get("candidatePoolTarget")
+    if (not isinstance(collectors, list) or not collectors or
+            any(type(account_id) is not int or account_id <= 0 for account_id in collectors) or
+            len(set(collectors)) != len(collectors) or type(target) is not int or not 1 <= target <= 2000):
+        raise ValueError("批次缺少有效的采集账号或候选池目标")
+    capacity = len(collectors) * limit
+    if target > capacity:
+        raise ValueError(f"候选池目标 {target} 件超过 {len(collectors)} 个采集账号的合计上限 {capacity} 件")
+    share, remainder = divmod(target, len(collectors))
+    return {account_id: share + int(index < remainder) for index, account_id in enumerate(collectors)}
+
+
+def _collector_source_shares(settings: Any) -> Optional[dict[tuple[int, str], int]]:
+    if not isinstance(settings, dict) or settings.get("candidateCollectorSourceShares") is not True:
+        return None
+    if settings.get("candidateCollectorShareLimit") != CANDIDATE_COLLECTOR_SHARE_LIMIT:
+        raise ValueError("分配来源份额的新批次须使用每账号 60 件上限")
+    shares = _capped_collector_shares(settings)
+    if settings.get("candidatePoolMode") != "quota":
+        raise ValueError("来源份额批次须使用配额模式")
+    targets = Counter()
+    for rule in settings.get("candidatePoolQuotas") or []:
+        targets[rule["sourceKey"]] += rule["target"]
+    keys = ("selectionSquare", "hotSpot", "allianceRank")
+    if set(targets) - set(keys) or sum(targets.values()) != settings["candidatePoolTarget"]:
+        raise ValueError("来源配额合计须等于候选池目标")
+    result = {}
+    collectors = list(shares)
+    offset = 0
+    for key in keys:
+        target = targets[key]
+        base, remainder = divmod(target, len(collectors))
+        for index, account_id in enumerate(collectors):
+            result[account_id, key] = base + int((index - offset) % len(collectors) < remainder)
+        offset = (offset + target) % len(collectors)
+    return result
+
+
 def create_batch(connection: sqlite3.Connection, batch_id: str, payload: Any) -> Dict[str, Any]:
     if not batch_id.strip() or not isinstance(payload, dict):
         raise ValueError("批次标识或批次内容无效")
     accounts = payload.get("accounts")
     if not isinstance(accounts, list) or not accounts:
         raise ValueError("批次至少需要一个启用账号")
+    _capped_collector_shares(payload.get("settingsSnapshot"))
+    _collector_source_shares(payload.get("settingsSnapshot"))
     timestamp = now_text()
     try:
         connection.execute("BEGIN IMMEDIATE")
@@ -690,6 +741,8 @@ def save_candidate_pool(
     if not isinstance(payload, dict):
         raise ValueError("选品批次快照无效")
     settings = payload.get("settingsSnapshot") if isinstance(payload.get("settingsSnapshot"), dict) else {}
+    collector_shares = _capped_collector_shares(settings)
+    source_shares = _collector_source_shares(settings)
     collector_ids = settings.get("candidateCollectorAccountIds")
     target = settings.get("candidatePoolTarget")
     if not isinstance(collector_ids, list) or not collector_ids or not isinstance(target, int) or not 1 <= target <= 2000:
@@ -878,7 +931,19 @@ def save_candidate_pool(
             by_product[product_id] = merged_candidate
     if len(by_product) > 2000:
         raise ValueError("候选池超过 2000 件上限")
+    if collector_shares is not None:
+        counts = Counter(item["collectedByAccountId"] for item in by_product.values())
+        for account_id, count in counts.items():
+            share = collector_shares.get(account_id, 0)
+            if count > share:
+                raise ValueError(f"采集账号 {account_id} 的候选商品 {count} 件超过本批份额 {share} 件")
+    if source_shares is not None:
+        counts = Counter((item["collectedByAccountId"], item.get("sourceKey")) for item in by_product.values())
+        if any(count > source_shares.get(key, 0) for key, count in counts.items()):
+            raise ValueError("候选商品超过该采集账号的来源分配份额")
     quota_transfers = value.get("quotaTransfers", previous.get("quotaTransfers", [])) if mode == "quota" else []
+    if source_shares is not None and quota_transfers:
+        raise ValueError("来源份额批次的缺额保留在原来源，不转移到其他来源")
     if mode == "quota":
         if not isinstance(quota_transfers, list) or len(quota_transfers) > 2000:
             raise ValueError("候选池缺额转移记录格式无效")
@@ -1177,6 +1242,8 @@ def _reuse_manual_candidate_pool(
     selected_pool: Dict[str, Any], source_batch_id: str, fingerprint: str,
 ) -> Dict[str, Any]:
     settings = current["settingsSnapshot"]
+    collector_shares = _capped_collector_shares(settings)
+    source_shares = _collector_source_shares(settings)
     mode = settings.get("candidatePoolMode", "total")
     target = settings.get("candidatePoolTarget")
     source_fingerprint = selected_pool.get("filterFingerprint")
@@ -1211,6 +1278,8 @@ def _reuse_manual_candidate_pool(
 
     current_time = datetime.now(timezone.utc)
     incoming: list[Dict[str, Any]] = []
+    collected_counts = Counter(row.get("collectedByAccountId") for row in retained)
+    source_counts = Counter((row.get("collectedByAccountId"), row.get("sourceKey")) for row in retained)
     hints: list[str] = []
     selected_rows = [(row, False) for row in selected_pool["rows"]]
     selected_rows.extend((row, True) for row in selected_pool.get("revalidationRows") or [])
@@ -1239,12 +1308,25 @@ def _reuse_manual_candidate_pool(
                 any(_pool_category_id(part) in {"", "0"} for part in source_path) or
                 candidate.get("categoryStatus") not in {"source_level", "known"}):
             continue
+        collector_id = candidate.get("collectedByAccountId")
+        if collector_shares is not None and (
+            type(collector_id) is not int or
+            collected_counts[collector_id] >= collector_shares.get(collector_id, 0)
+        ):
+            continue
+        source_pair = (collector_id, candidate.get("sourceKey"))
+        if source_shares is not None and source_counts[source_pair] >= source_shares.get(source_pair, 0):
+            continue
         if mode == "quota":
             rule_id = candidate.get("quotaRuleId")
             if remaining_by_rule.get(rule_id, 0) <= 0:
                 continue
             remaining_by_rule[rule_id] -= 1
         incoming.append({**candidate, "reusedFromBatchId": source_batch_id})
+        if collector_shares is not None:
+            collected_counts[collector_id] += 1
+        if source_shares is not None:
+            source_counts[source_pair] += 1
         known_ids.add(product_id)
 
     discarded_rows = len(saved_rows) - len(retained)
@@ -2364,6 +2446,16 @@ def refresh_candidate_fetch_batch(
         old_settings.get("candidateListVerificationPercent") != new_settings.get("candidateListVerificationPercent")
     ):
         raise ValueError("恢复批次不能更换候选列表核验预算，请保留原批次设置。")
+    if isinstance(old_settings, dict) and old_settings.get("candidateCollectorShareLimit") != (
+        new_settings.get("candidateCollectorShareLimit") if isinstance(new_settings, dict) else None
+    ):
+        raise ValueError("恢复批次不能更换采集账号候选份额上限，请保留原批次设置。")
+    _capped_collector_shares(new_settings)
+    if isinstance(old_settings, dict) and old_settings.get("candidateCollectorSourceShares") != (
+        new_settings.get("candidateCollectorSourceShares") if isinstance(new_settings, dict) else None
+    ):
+        raise ValueError("恢复批次不能更换来源份额规则，请保留原批次设置。")
+    _collector_source_shares(new_settings)
     pool_fields = (
         "sources", "thresholds", "filters", "bannedWords", "selectionMode", "categoryMode",
         "categorySelection", "excludedCategorySelection", "candidatePoolMode", "candidatePoolQuotas",

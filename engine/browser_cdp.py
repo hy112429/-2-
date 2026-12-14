@@ -9110,9 +9110,12 @@ def _response_matches_category(
     category_values, category_field_seen = _response_category_filter_values(response)
     if category_values is None:
         return False
-    if not category_values:
-        return allow_page_filter_context and not category_field_seen
     selected = settings.get("categorySelection") if isinstance(settings.get("categorySelection"), dict) else {}
+    if not category_values:
+        # 一级「不限」与全量列表可能具有相同页面布局，只接受携带目标类目 ID 的一级响应。
+        return allow_page_filter_context and not category_field_seen and bool(
+            selected.get("level2") or selected.get("level3")
+        )
     selected_path = [str(selected[level][0]) for level in ("level1", "level2", "level3")
                      if isinstance(selected.get(level), list) and len(selected[level]) == 1]
     single_path = all(len(selected.get(level, [])) <= 1 for level in ("level1", "level2", "level3"))
@@ -15179,6 +15182,24 @@ def search_baiying_candidates(
     _listen_to_material_list(page, collector)
     try:
         prepared_mark = collector.mark()
+        current_url = getattr(page, "url", "")
+        square = isinstance(current_url, str) and _is_baiying_selection_square(current_url)
+        if square:
+            _dismiss_baiying_selection_top_menu(page)
+        if square and not _configured_search_keyword(settings):
+            # 百应空输入时点击搜索会把推荐词提交为真实关键词。空词筛选只通过
+            # 原筛选控件重新取得列表；仅补取一次，不进入下一次搜索或消费旧卡片。
+            applied_signature = _page_applied_filter_signature(page)
+            preserve_filters = bool(_expected_category_ids(settings)) and _can_reuse_applied_non_category_filters(
+                applied_signature, settings
+            )
+            page.evaluate("() => { window.__touguangAppliedFilterSettings = '' }")
+            return _apply_one_category_and_collect_candidates(
+                page, settings, force_refresh=True,
+                preserve_product_ids=preserve_product_ids,
+                preserve_other_filters=preserve_filters,
+                replace_category_selection=True, allow_search=False,
+            )
         if (
             page_category_filter_applied
             and _page_applied_filter_signature(page) == _selection_filter_signature(settings)
@@ -15202,6 +15223,9 @@ def search_baiying_candidates(
             attempts_made = attempt + 1
             attempt_start = prepared_mark if attempt == 0 else collector.mark()
             mismatch_count_before_attempt = collector.search_keyword_mismatch_count
+            if square:
+                _move_pointer_off_category_menu(page)
+                _dismiss_baiying_selection_top_menu(page)
             search.click(timeout=8_000, no_wait_after=True)
             deadline = min(time.time() + 18, overall_deadline)
             status = _wait_for_material_list_settled(
@@ -15292,6 +15316,15 @@ def search_baiying_candidates(
                     f"已忽略 {collector.category_mismatch_count} 个显式类目冲突或无法关联筛选路径的响应（目标 ID：{'、'.join(expected_ids)}）"
                 )
             raise RuntimeError(f"百应自动请求 {attempts_made} 次后仍未捕获商品列表响应")
+    except Exception as error:
+        diagnostic = _write_selection_failure_diagnostic(page, settings, collector, prepared_mark, error)
+        if isinstance(error, (BaiyingLoginRequired, BaiyingCollectorPageBlocked)):
+            raise
+        raise RuntimeError(
+            f"{error}；诊断编号 {diagnostic.get('diagnosticId', '未知')}；"
+            f"诊断文件 {diagnostic.get('jsonPath', '未能保存')}；"
+            f"截图 {diagnostic.get('screenshotPath', '未能保存')}。"
+        ) from error
     finally:
         _remove_material_list_listeners(page, collector)
 
@@ -15812,13 +15845,30 @@ def apply_category_settings(
                 target_name = str(target_node.get("name", target_id))
                 if target_level == 1:
                     square = isinstance(page.url, str) and _is_baiying_selection_square(page.url)
-                    _dismiss_baiying_selection_top_menu(page)
-                    _move_pointer_off_category_menu(page)
                     try:
-                        # 一级筛选点击原文字控件，等待 Playwright 确认指针可以命中。
-                        control.click(timeout=8_000)
                         if square:
+                            if _allowed_paths_for_requested_category(settings, (root_id,)) != [(root_id,)]:
+                                raise SquareCategoryUnconfirmed(
+                                    f"百应一级类目「{target_name}」存在排除条件，需按允许的下级分支筛选"
+                                )
+                            dropdown = _open_category_dropdown(
+                                page, root_id, control, expected_item_id=str(second_nodes[0]["id"])
+                            )
+                            unrestricted = dropdown.locator(".aurora-cascader-menu").first.locator(
+                                '.aurora-cascader-menu-item[data-path-key=""]'
+                            ).filter(has_text=re.compile(r"^\s*不限\s*$"))
+                            if unrestricted.count() != 1:
+                                raise SquareCategoryUnconfirmed(
+                                    f"百应一级类目「{target_name}」菜单的「不限」选项无法唯一确认"
+                                )
+                            unrestricted.locator(".aurora-cascader-menu-item-content").click(
+                                force=True, timeout=3_000, no_wait_after=True
+                            )
                             _require_baiying_collector_landing(page)
+                        else:
+                            _dismiss_baiying_selection_top_menu(page)
+                            _move_pointer_off_category_menu(page)
+                            control.click(timeout=8_000)
                     except PlaywrightTimeoutError as error:
                         raise RuntimeError(
                             f"百应一级类目「{target_name}」（ID {target_id}）点击超时，未确认筛选生效：{error}"

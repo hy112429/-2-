@@ -3684,6 +3684,7 @@ async function saveGlobal(): Promise<boolean> {
     if (new Set(global.candidateCollectorAccountIds).size !== global.candidateCollectorAccountIds.length) {
       throw new Error('候选采集账号不能重复。')
     }
+    validateCollectorPoolCapacity(global.candidatePoolTarget, global.candidateCollectorAccountIds)
     if (global.selectionMode === 'category' && global.categoryMode === 'manual' && !hasSelectedCategory(global.categorySelection)) {
       throw new Error('已选择手动选类目，请至少勾选一个类目；或切回自动推荐。')
     }
@@ -4219,21 +4220,47 @@ const COLLECTOR_WAIT_NOTICE = '等待采集账号恢复'
 const CANDIDATE_POOL_SOURCE_ORDER = ['selectionSquare', 'hotSpot', 'allianceRank'] as const
 const CANDIDATE_POOL_SOURCE_CURSOR = 'selectionSquare:sourceOrderIndex'
 const CANDIDATE_LIST_VERIFICATION_PERCENT = 150
+const CANDIDATE_COLLECTOR_SHARE_LIMIT = 60
 
-function collectorPoolShare(target: number, collectorIds: number[], accountId: number): number {
+function collectorSourceShare(rules: CandidatePoolQuotaRule[], collectorIds: number[],
+                              accountId: number, sourceKey: string): number {
   const index = collectorIds.indexOf(accountId)
   if (index < 0) return 0
-  return Math.floor(target / collectorIds.length) + Number(index < target % collectorIds.length)
+  let offset = 0
+  for (const key of CANDIDATE_POOL_SOURCE_ORDER) {
+    const target = rules.filter((rule) => rule.sourceKey === key).reduce((sum, rule) => sum + rule.target, 0)
+    if (key === sourceKey) {
+      return Math.floor(target / collectorIds.length) +
+        Number((index - offset + collectorIds.length) % collectorIds.length < target % collectorIds.length)
+    }
+    offset = (offset + target) % collectorIds.length
+  }
+  return 0
+}
+
+function validateCollectorPoolCapacity(target: number, collectorIds: number[]): void {
+  const capacity = collectorIds.length * CANDIDATE_COLLECTOR_SHARE_LIMIT
+  if (collectorIds.length && target > capacity) {
+    throw new Error(`候选池目标 ${target} 件超过 ${collectorIds.length} 个采集账号的合计上限 ${capacity} 件（每账号最多 ${CANDIDATE_COLLECTOR_SHARE_LIMIT} 件）。请降低总目标或增加采集账号。`)
+  }
+}
+
+function collectorPoolShare(target: number, collectorIds: number[], accountId: number,
+                            shareLimit = Number.POSITIVE_INFINITY): number {
+  const index = collectorIds.indexOf(accountId)
+  if (index < 0) return 0
+  return Math.min(shareLimit, Math.floor(target / collectorIds.length) + Number(index < target % collectorIds.length))
 }
 
 function collectorPoolRemaining(
-  target: number, collectorIds: number[], accountId: number, rows: Map<string, SelectionCandidate>
+  target: number, collectorIds: number[], accountId: number, rows: Map<string, SelectionCandidate>,
+  shareLimit = Number.POSITIVE_INFINITY
 ): number {
   let collected = 0
   for (const row of rows.values()) {
     if (row.collectedByAccountId === accountId) collected += 1
   }
-  return Math.max(0, collectorPoolShare(target, collectorIds, accountId) - collected)
+  return Math.max(0, collectorPoolShare(target, collectorIds, accountId, shareLimit) - collected)
 }
 
 function candidateListVerificationLimit(deficit: number): number {
@@ -4390,8 +4417,17 @@ async function collectBatchCandidatePoolByQuota(
     if (/^\d+$/.test(row.productId) && !excludedProductIds.has(row.productId) && !staleIdSet.has(row.productId) && rules.some((rule) => rule.id === row.quotaRuleId)) rowsById.set(row.productId, row)
   }
   const boundedCollection = snapshot?.candidateListVerificationPercent === CANDIDATE_LIST_VERIFICATION_PERCENT
-  const remainingShare = (id: number): number => boundedCollection
-    ? collectorPoolRemaining(target, collectorIds, id, rowsById) : Number.POSITIVE_INFINITY
+  const cappedCollectorShares = [60, 100].includes(Number(snapshot?.candidateCollectorShareLimit))
+  const shareLimit = cappedCollectorShares ? Number(snapshot?.candidateCollectorShareLimit) : Number.POSITIVE_INFINITY
+  const remainingShare = (id: number): number => boundedCollection || cappedCollectorShares
+    ? collectorPoolRemaining(target, collectorIds, id, rowsById, shareLimit) : Number.POSITIVE_INFINITY
+  const balancedSources = snapshot.candidateCollectorSourceShares === true
+  const remainingSourceShare = (id: number, key: string): number => {
+    if (!balancedSources) return remainingShare(id)
+    const collected = [...rowsById.values()].filter((row) =>
+      row.collectedByAccountId === id && row.sourceKey === key).length
+    return Math.max(0, collectorSourceShare(rules, collectorIds, id, key) - collected)
+  }
   const occupiedOldIds = await occupiedPoolProductIds([...rowsById.values()], collectorIds[0], batch.batchId)
   excludeOccupiedPoolProducts(occupiedOldIds, rowsById, excludedProductIds)
   const lastEligibleCollector = [...collectorIds].reverse().find((id) =>
@@ -4494,7 +4530,7 @@ async function collectBatchCandidatePoolByQuota(
             remainingShare(collectorId) === 0 || verificationRemaining === 0 ||
             (collectorState.nextRetryAt && Date.parse(collectorState.nextRetryAt) > Date.now())) break
         const ruleTarget = effectiveTargets.get(rule.id) ?? rule.target
-        if (countFor(rule.id) >= ruleTarget) continue
+        if (countFor(rule.id) >= ruleTarget || remainingSourceShare(collectorId, rule.sourceKey) === 0) continue
         const state: NonNullable<BatchCandidatePool['sourceState']['collectors'][string]['ruleStates']>[string] =
           collectorState.ruleStates[rule.id] ?? { samePoolCount: 0 }
         collectorState.ruleStates[rule.id] = state
@@ -4514,7 +4550,7 @@ async function collectBatchCandidatePoolByQuota(
           const priorTabOffset = Number(state.categoryTabOffset ?? 0)
           const priorVerifiedIds = state.listVerificationSeenIds ?? []
           const verificationLimit = boundedCollection ? Math.min(2000, verificationRemaining,
-            candidateListVerificationLimit(Math.min(remainingShare(collectorId), ruleTarget - countFor(rule.id)))) : undefined
+            candidateListVerificationLimit(Math.min(remainingSourceShare(collectorId, rule.sourceKey), ruleTarget - countFor(rule.id)))) : undefined
           reportSelectionProgress(collectorId, '按品类只读采集共享候选池', {
             itemIndex: countFor(rule.id), itemTotal: effectiveTargets.get(rule.id) ?? rule.target,
             message: `${formatQuotaRule(rule)}：${countFor(rule.id)}/${effectiveTargets.get(rule.id) ?? rule.target}，第 ${round + 1} 轮。`
@@ -4547,7 +4583,7 @@ async function collectBatchCandidatePoolByQuota(
                 _candidatePoolLimit: verificationLimit ?? Math.min(2000, Math.max(1, effectiveTargets.get(rule.id) ?? rule.target)),
                 _candidateDesiredPoolCount: verificationLimit === undefined
                   ? Math.min(2000, Math.max(1, effectiveTargets.get(rule.id) ?? rule.target))
-                  : Math.min(remainingShare(collectorId), ruleTarget - countFor(rule.id)),
+                  : Math.min(remainingSourceShare(collectorId, rule.sourceKey), ruleTarget - countFor(rule.id)),
                 _candidatePoolRawLimit: verificationLimit ?? state.rawLimit ??
                   Math.min(2000, Math.max(40, (effectiveTargets.get(rule.id) ?? rule.target) * 8)),
                 ...(verificationLimit === undefined ? {} : {
@@ -4604,7 +4640,8 @@ async function collectBatchCandidatePoolByQuota(
                 const assignedRuleIndex = rules.findIndex((item) => item.id === existing.quotaRuleId)
                 const reassignToEarlierDeficit = assignedRuleIndex > currentRuleIndex &&
                   countFor(rule.id) < (effectiveTargets.get(rule.id) ?? rule.target) &&
-                  (existing.collectedByAccountId === collectorId || remainingShare(collectorId) > 0)
+                  (existing.collectedByAccountId === collectorId || remainingShare(collectorId) > 0) &&
+                  (!balancedSources || remainingSourceShare(collectorId, rule.sourceKey) > 0)
                 const assignedCandidate = reassignToEarlierDeficit
                   ? { ...row, quotaRuleId: rule.id, sourceKey: rule.sourceKey, collectedByAccountId: collectorId }
                   : existing
@@ -4619,7 +4656,8 @@ async function collectBatchCandidatePoolByQuota(
                 sources: [...new Set([...(row.sources ?? []), rule.sourceKey])],
                 sourceRecords: [...(row.sourceRecords ?? []), sourceRecord]
               }
-              if (countFor(rule.id) >= ruleTarget || remainingShare(collectorId) === 0) {
+              if (countFor(rule.id) >= ruleTarget || remainingShare(collectorId) === 0 ||
+                  remainingSourceShare(collectorId, rule.sourceKey) === 0) {
                 if (rule.sourceKey === 'selectionSquare' && squareReserve.size < target) {
                   squareReserve.set(row.productId, { ...assigned, collectedByAccountId: collectorId,
                     capturedAt: row.capturedAt ?? new Date().toISOString() })
@@ -4820,7 +4858,7 @@ async function collectBatchCandidatePoolByQuota(
           }
         }
         const deficit = Math.max(0, (effectiveTargets.get(rule.id) ?? rule.target) - countFor(rule.id))
-        if (currentAccountReady || !deficit || !ordinaryShortfall || rule.sourceKey === 'selectionSquare' ||
+        if (balancedSources || currentAccountReady || !deficit || !ordinaryShortfall || rule.sourceKey === 'selectionSquare' ||
             manualPausePending() || sourceState.autoResumeAllowed === false || backoffScheduled) continue
         const receiver = rules.find((other) => other.sourceKey === 'selectionSquare' &&
           other.categoryPath.join('/') === rule.categoryPath.join('/') && collectorIds.some((id) =>
@@ -4969,8 +5007,10 @@ async function collectBatchCandidatePool(
     }
   }
   const boundedCollection = snapshot?.candidateListVerificationPercent === CANDIDATE_LIST_VERIFICATION_PERCENT
-  const remainingShare = (id: number): number => boundedCollection
-    ? collectorPoolRemaining(target, collectorIds, id, rowsById) : Number.POSITIVE_INFINITY
+  const cappedCollectorShares = [60, 100].includes(Number(snapshot?.candidateCollectorShareLimit))
+  const shareLimit = cappedCollectorShares ? Number(snapshot?.candidateCollectorShareLimit) : Number.POSITIVE_INFINITY
+  const remainingShare = (id: number): number => boundedCollection || cappedCollectorShares
+    ? collectorPoolRemaining(target, collectorIds, id, rowsById, shareLimit) : Number.POSITIVE_INFINITY
   const occupiedOldIds = await occupiedPoolProductIds([...rowsById.values()], collectorIds[0], batch.batchId)
   excludeOccupiedPoolProducts(occupiedOldIds, rowsById, excludedProductIds)
   const lastEligibleCollector = [...collectorIds].reverse().find((id) =>
@@ -5119,7 +5159,8 @@ async function collectBatchCandidatePool(
           for (const row of capturedRows) {
             if (!/^\d+$/.test(String(row.productId ?? '')) || !String(row.title ?? '').trim() ||
                 excludedProductIds.has(row.productId) || rowsById.has(row.productId)) continue
-            if (boundedCollection && (remainingShare(collectorId) === 0 || rowsById.size >= target)) break
+            if ((boundedCollection || cappedCollectorShares) &&
+                (remainingShare(collectorId) === 0 || rowsById.size >= target)) break
             const assigned = { ...row, collectedByAccountId: collectorId }
             rowsById.set(row.productId, assigned)
             newRows.push(assigned)
@@ -8775,6 +8816,12 @@ async function runSelectionBatch(): Promise<void> {
         if (previousSnapshot?.candidateListVerificationPercent === CANDIDATE_LIST_VERIFICATION_PERCENT) {
           currentSnapshot.candidateListVerificationPercent = CANDIDATE_LIST_VERIFICATION_PERCENT
         }
+        if (previousSnapshot?.candidateCollectorShareLimit !== undefined) {
+          currentSnapshot.candidateCollectorShareLimit = previousSnapshot.candidateCollectorShareLimit
+        }
+        if (previousSnapshot?.candidateCollectorSourceShares === true) {
+          currentSnapshot.candidateCollectorSourceShares = true
+        }
         const savedPool = batch.payload.candidatePool as BatchCandidatePool | undefined
         // 已入池商品按原目录核验。全局目录更新不应改变同一候选池的类目归属。
         if (previousSnapshot && (savedPool?.rows?.length || savedPool?.revalidationRows?.length)) {
@@ -8953,6 +9000,8 @@ async function runSelectionBatch(): Promise<void> {
       if (!selectedLocalPoolBatchId.value) {
         snapshot.candidateListVerificationPercent = CANDIDATE_LIST_VERIFICATION_PERCENT
       }
+      snapshot.candidateCollectorShareLimit = CANDIDATE_COLLECTOR_SHARE_LIMIT
+      snapshot.candidateCollectorSourceShares = snapshot.candidatePoolMode === 'quota'
       snapshot.categoryTree = JSON.parse(JSON.stringify(
         selectedLocalPoolBatchId.value && selectedLocalPoolCategoryTree.value
           ? selectedLocalPoolCategoryTree.value : categories.value
@@ -8973,6 +9022,7 @@ async function runSelectionBatch(): Promise<void> {
           collectorIds.some((id) => !enabled.some((account) => account.id === id))) {
         throw new Error('请先设置候选池目标数量，并从已启用账号中指定至少一个采集账号。')
       }
+      validateCollectorPoolCapacity(selectedPoolTarget, collectorIds)
       const consumerDemand = await activeConsumerDemand(snapshot)
       if (Number(snapshot.candidatePoolTarget) < consumerDemand.total) {
         throw new Error(`候选池目标 ${snapshot.candidatePoolTarget} 件小于本批消费账号目标合计 ${consumerDemand.total} 件（${consumerDemand.detail}）；已停止创建批次。`)
@@ -11461,6 +11511,10 @@ onUnmounted(() => {
                 {{ account.name }}（ID {{ account.id }}）
               </label>
             </fieldset>
+            <p class="hint">
+              新批次每个采集账号最多入池 {{ CANDIDATE_COLLECTOR_SHARE_LIMIT }} 件<span v-if="global.candidateCollectorAccountIds.length">，已选账号合计最多 {{ Math.min(2000, global.candidateCollectorAccountIds.length * CANDIDATE_COLLECTOR_SHARE_LIMIT) }} 件</span>。
+              各来源保留设置总数，再平均分给采集账号。例：热点 20、榜单 50、广场 50，两个账号各采 10、25、25 件。
+            </p>
             <SelectionFilterEditor v-model="globalFilterSettings" title="候选采集来源" section="sources"
               :filter-groups="filterGroups" :feature-options="featureOptions" :rank-category-options="quotaCategoryOptions"
               :disabled="busy" />
