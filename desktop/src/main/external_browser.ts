@@ -34,8 +34,11 @@ interface BridgeSession {
     resolve: (value: Record<string, unknown>) => void
     reject: (error: Error) => void
     onProgress?: (value: ManagedBrowserProgress) => void
+    readOnlySelection?: boolean
     onSelectionCheckpoint?: (value: Record<string, unknown>) => void
   }>
+  // 命令已经向客户端报超时，桥接还没有返回结果。
+  timedOutCommands: Set<string>
   stoppingSelection?: boolean
   ready: boolean
   sequence: number
@@ -45,6 +48,9 @@ interface BridgeSession {
 type ManagedBrowserCommandError = Error & {
   bridgeResult?: Record<string, unknown>
 }
+
+// 只在确认旧进程退出后使用这个错误类型，作为允许重试的凭据。
+class ReadOnlySelectionTimeoutAfterBridgeExit extends Error {}
 
 interface OpenManagedBrowserOptions {
   profileKey: string
@@ -311,6 +317,7 @@ function parseBridgeLine(line: string, session: BridgeSession, readyResolve: (va
   }
   if (payload['type'] === 'result') {
     const id = String(payload['id'] ?? '')
+    session.timedOutCommands.delete(id)
     const pending = session.pending.get(id)
     if (!pending) return
     session.pending.delete(id)
@@ -342,6 +349,7 @@ async function startBridge(profilePath: string, port: number): Promise<BridgeSes
     port,
     child,
     pending: new Map(),
+    timedOutCommands: new Set(),
     ready: false,
     sequence: 0,
     stderrTail: ''
@@ -545,6 +553,12 @@ async function sendManagedCommand(
       return { session, result }
     } catch (error) {
       lastError = error
+      if (error instanceof ReadOnlySelectionTimeoutAfterBridgeExit) {
+        if (attempt > 0) throw error
+        console.warn(error.message)
+        onProgress?.({ stage: '重连只读采集', message: '旧桥接已退出，按本轮原条件重试一次。', indeterminate: true })
+        continue
+      }
       const disconnected = isBrowserDisconnectedError(error)
       if (!disconnected) throw error
       // 断线后桥接上下文已不可信；先释放旧连接，避免后续命令继续复用失效会话。
@@ -596,6 +610,12 @@ function sendBridgeCommand(
   }
   const id = `cdp-${++bridgeSequence}`
   const settings = data['settings'] as Record<string, unknown> | undefined
+  const readOnlySelection = action === 'run-selection' && data['previewOnly'] === true
+  // 只读采集超时需要结束旧桥接。采集期间不让其他命令共用该桥接。
+  if ((readOnlySelection && (session.pending.size > 0 || session.timedOutCommands.size > 0)) ||
+      [...session.pending.values()].some((pending) => pending.readOnlySelection)) {
+    return Promise.reject(new Error('账号浏览器正在执行其他任务，暂未发送新命令。'))
+  }
   const poolSelection = action === 'run-selection' && data['previewOnly'] !== true &&
     data['recoverExistingCart'] !== true && settings?._poolConsumerOnly === true && settings?._visibleSourcesOnly === true
   const selectedIndexes = new Set(poolSelection && Array.isArray(data['selectedIndexes']) ? data['selectedIndexes'] : [])
@@ -616,6 +636,25 @@ function sendBridgeCommand(
     const results = new Map<string, Record<string, unknown>>()
     let checkpointReady = false
     let stopping = false
+    const commandStartedAt = Date.now()
+    let phaseStartedAt = commandStartedAt
+    let currentPhase = '等待桥接开始采集'
+    const completedPhases: string[] = []
+    const formatPhase = (phase: string, startedAt: number, endedAt: number): string =>
+      `${phase} ${Math.max(0, Math.round((endedAt - startedAt) / 1000))} 秒`
+    const reportReadOnlyProgress = (progress: ManagedBrowserProgress): void => {
+      if (stopping) return
+      // 仅保存引擎阶段名和数值，不落盘页面地址、商品或原始响应。
+      const stage = progress.stage.replace(/\s+/g, ' ').trim().slice(0, 48)
+      if (stage && stage !== currentPhase) {
+        const now = Date.now()
+        completedPhases.push(formatPhase(currentPhase, phaseStartedAt, now))
+        if (completedPhases.length > 5) completedPhases.shift()
+        currentPhase = stage
+        phaseStartedAt = now
+      }
+      onProgress?.(progress)
+    }
     let timer: ReturnType<typeof setTimeout>
     const renewTimeout = (duration: number): void => {
       if (stopping) return
@@ -624,8 +663,24 @@ function sendBridgeCommand(
     }
     const onTimeout = (): void => {
       const error = new Error(`Chrome 操作超时（${action}）`)
+      if (readOnlySelection) {
+        stopping = true
+        const now = Date.now()
+        const current = formatPhase(currentPhase, phaseStartedAt, now)
+        const history = completedPhases.length ? `；此前阶段：${completedPhases.join('、')}` : ''
+        const detail = `百应只读采集超时（共 ${Math.round((now - commandStartedAt) / 1000)} 秒）；最后阶段：${current}${history}`
+        void stopTimedOutSelectionBridge(session).then((stopped) => {
+          if (!stopped) {
+            rejectPromise(new Error(`${detail}；尚未确认旧桥接退出，已停止向该桥接发送请求。`))
+            return
+          }
+          rejectPromise(new ReadOnlySelectionTimeoutAfterBridgeExit(`${detail}；旧桥接已退出。`))
+        }, rejectPromise)
+        return
+      }
       if (!poolSelection) {
         session.pending.delete(id)
+        session.timedOutCommands.add(id)
         rejectPromise(error)
         return
       }
@@ -669,7 +724,8 @@ function sendBridgeCommand(
         clearTimeout(timer)
         if (!stopping) rejectPromise(error)
       },
-      onProgress,
+      readOnlySelection,
+      onProgress: readOnlySelection ? reportReadOnlyProgress : onProgress,
       onSelectionCheckpoint: poolSelection ? (payload) => {
         if (payload['phase'] === 'ready') {
           checkpointReady = true

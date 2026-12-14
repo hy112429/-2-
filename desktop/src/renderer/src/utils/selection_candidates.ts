@@ -39,8 +39,10 @@ export function selectionFilterFingerprint(settings: Record<string, unknown>): s
     ? settings.thresholds as Record<string, unknown> : {}
   const filters = settings.filters && typeof settings.filters === 'object'
     ? settings.filters as Record<string, unknown> : {}
+  const sourceScoped = settings.sourceScopedFilters === true
   return JSON.stringify(stable({
-    sources: {
+    ...(sourceScoped ? { sourceScopedFilters: true, searchKeyword: settings.searchKeyword ?? '' } : {}),
+    sources: sourceScoped ? sources : {
       hotSpotEnabled: sources.hotSpotEnabled !== false,
       allianceRankEnabled: sources.allianceRankEnabled !== false,
       priority: Array.isArray(sources.priority) ? sources.priority : []

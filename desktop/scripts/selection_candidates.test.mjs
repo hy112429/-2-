@@ -9,7 +9,16 @@ const compiled = ts.transpileModule(source, {
 }).outputText
 const moduleValue = { exports: {} }
 new Function('exports', 'require', 'module', compiled)(moduleValue.exports, () => undefined, moduleValue)
-const { candidateLeafCategoryId, filterCandidatesByRegistry, rankByRecommendedCategories } = moduleValue.exports
+const { candidateLeafCategoryId, filterCandidatesByRegistry, rankByRecommendedCategories, selectionFilterFingerprint } = moduleValue.exports
+
+test('按来源筛选的预览与旧规则隔离，且榜单和热点各自的条件改变会更新复用指纹', () => {
+  const legacy = { sources: { hotSpotEnabled: true, allianceRankEnabled: true, rankPeriod: '昨日', hotSpotMinExposure: 2 } }
+  const current = { ...legacy, sourceScopedFilters: true }
+  const key = selectionFilterFingerprint(current)
+  assert.notEqual(key, selectionFilterFingerprint(legacy))
+  assert.notEqual(key, selectionFilterFingerprint({ ...current, sources: { ...legacy.sources, rankPeriod: '近7日' } }))
+  assert.notEqual(key, selectionFilterFingerprint({ ...current, sources: { ...legacy.sources, hotSpotMinExposure: 5 } }))
+})
 
 const candidate = (productId, categoryId, analysisScore, poolRank = 1) => ({
   productId, leafCategoryId: categoryId, categoryIds: categoryId ? ['1', '201', categoryId] : [],

@@ -359,6 +359,7 @@ POOL_CANDIDATE_FIELDS = frozenset({
 
 
 POOL_FILTER_VERSION = "v2:"
+POOL_RISING_TREND_PREFERENCE = "只选上升"
 POOL_FILTER_METRICS = {
     "月销": "monthlySales", "浏览量": "views", "带货达人数": "creatorCount",
     "商家体验分": "experienceScore", "好评率": "positiveReviewRate",
@@ -425,10 +426,44 @@ def _pool_metric_range(option: str) -> Optional[tuple[float, float]]:
     return None
 
 
+def source_scoped_candidate_settings(settings: Dict[str, Any], source_key: Any) -> Dict[str, Any]:
+    """新批次按已确认的来源使用对应条件。旧批次及来源不明商品保留完整校验。"""
+    if settings.get("sourceScopedFilters") is not True or source_key not in ("hotSpot", "allianceRank"):
+        return settings
+
+    thresholds = settings.get("thresholds")
+    thresholds = thresholds if isinstance(thresholds, dict) else {}
+    allowed_thresholds = {"commissionRate", "commissionRateMax"}
+    product_filters: dict[str, list[str]] = {}
+    if source_key == "allianceRank":
+        allowed_thresholds.add("experienceScore")
+        experience = configured_pool_platform_filters(settings).get("商家体验分")
+        if experience:
+            product_filters["商家体验分"] = experience
+    # 原生来源页已执行榜单、类目、售价及热点话题条件。这里只保留适用的商品指标。
+    return {
+        **settings,
+        "filters": {"delivery": {}, "product": product_filters, "features": []},
+        "thresholds": {key: value for key, value in thresholds.items() if key in allowed_thresholds},
+    }
+
+
+def rank_compatible_experience_floor(settings: Dict[str, Any]) -> Optional[float]:
+    """百分制体验分可以用于榜单预筛，最终仍核对当前商品实测分。"""
+    if settings.get("sourceScopedFilters") is not True:
+        return None
+    selections = configured_pool_platform_filters(settings).get("商家体验分", [])
+    ranges = [_pool_metric_range(option) for option in selections]
+    if not ranges or any(bounds is None or not 75 <= bounds[0] <= 100 for bounds in ranges):
+        return None
+    return min(bounds[0] for bounds in ranges if bounds is not None)
+
+
 def match_candidate_pool_filters(
     candidate: Dict[str, Any], settings: Dict[str, Any], *, use_commission: bool = True,
 ) -> tuple[list[str], list[str]]:
     """核对已启用条件，区分明确不符与需要补证据。"""
+    settings = source_scoped_candidate_settings(settings, candidate.get("sourceKey"))
     data = candidate.get("dataMetrics")
     data = data if isinstance(data, dict) else {}
     verified = candidate.get("verifiedPlatformFilters")
@@ -437,6 +472,14 @@ def match_candidate_pool_filters(
     tags = set(item for item in tags if isinstance(item, str)) if isinstance(tags, list) else set()
     failed: list[str] = []
     missing: list[str] = []
+    if settings.get("trendPreference") == POOL_RISING_TREND_PREFERENCE:
+        points = candidate.get("trendPoints")
+        slope = candidate.get("trendSlope")
+        if (candidate.get("trendKnown") is not True or type(points) is not int or points < 3
+                or type(slope) not in (float, int) or (type(slope) is float and not math.isfinite(slope))):
+            missing.append("缺少可核验的销量走势")
+        elif candidate.get("trendStatus") != "rising" or slope <= 0:
+            failed.append("销量走势未明确上升")
     for label, options in configured_pool_platform_filters(settings).items():
         display = " / ".join(options)
         actual = _pool_number(data.get(POOL_FILTER_METRICS.get(label, "")))
@@ -468,7 +511,11 @@ def match_candidate_pool_filters(
         actual = _pool_number(data.get(key))
         bound = _pool_number(threshold)
         label = labels.get(key, key)
-        if bound is None or actual is None:
+        if (key == "experienceScore" and candidate.get("sourceKey") == "allianceRank"
+                and settings.get("sourceScopedFilters") is True and actual is not None
+                and bound is not None and bound > 0 and (actual <= 5) != (bound <= 5)):
+            missing.append(f"缺少同口径的体验分实测数据（要求 {threshold}）")
+        elif bound is None or actual is None:
             missing.append(f"缺少{label}实测数据或有效阈值（要求 {threshold}）")
         elif actual < bound:
             failed.append(f"{label} {actual:g} 低于设定阈值 {bound:g}")
@@ -484,6 +531,14 @@ def match_candidate_pool_filters(
             elif upper is not None and actual > upper:
                 failed.append(f"佣金率 {actual:g} 超过设定上限 {upper:g}")
     return failed, missing
+
+
+def _candidate_list_checkpoint_ids(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return list(dict.fromkeys(
+        item for item in value if isinstance(item, str) and item.isascii() and item.isdigit() and len(item) <= 32
+    ))[-6000:]
 
 
 def _bounded_checkpoint_int(value: Any, maximum: int) -> int:
@@ -549,6 +604,72 @@ def _from_other_history_pool(row: Any, source_batch_id: str) -> bool:
         return False
     origin = str(row.get("reusedFromBatchId") or "").strip()
     return bool(origin and origin != source_batch_id)
+
+
+def fresh_list_evidence(item: dict, account_id: int) -> bool:
+    captured = _candidate_captured_at(item.get("capturedAt"))
+    now = datetime.now(timezone.utc)
+    return (item.get("collectedByAccountId") == account_id and captured is not None
+            and now - timedelta(hours=24) <= captured <= now)
+
+
+def merge_list_evidence(candidate: dict, prior: dict) -> None:
+    """只补同一商品缺失的字段。当前行必须独立证明来源路径，合并证据沿用最早时间。"""
+    if candidate.get("productId") != prior.get("productId") or candidate.get("title") != prior.get("title"):
+        return
+    if candidate.get("commodityId") and prior.get("commodityId") and candidate["commodityId"] != prior["commodityId"]:
+        return
+    paths = [row.get(key) for row in (candidate, prior) for key in ("sourceCategoryIds", "categoryIds") if row.get(key)]
+    if not candidate.get("sourceCategoryIds") or not prior.get("sourceCategoryIds"):
+        return
+    longest = max(paths, key=len)
+    if any(any(_pool_category_id(a) != _pool_category_id(b) for a, b in zip(path, longest)) for path in paths):
+        return
+    metrics = candidate["dataMetrics"]
+    previous = prior.get("dataMetrics", {})
+    if any(metrics.get(k) is not None and v is not None and metrics[k] != v for k, v in previous.items()):
+        return
+    if candidate.get("trendKnown") and prior.get("trendKnown") and candidate["trendStatus"] != prior.get("trendStatus"):
+        return
+    fields = {"salesCount": "monthSales", "salesAmount": "saleAmount", "experienceScore": "shopScore",
+              "commissionRate": "commissionRate", "conversionRate": "conversionRate", "views": "views"}
+    for key, value in previous.items():
+        if metrics.get(key) is None and _pool_number(value) is not None:
+            metrics[key] = value
+            candidate["metricSources"][key] = "本批同商品列表"
+            if key in fields:
+                candidate[fields[key]] = value
+    if not candidate.get("trendKnown") and prior.get("trendKnown"):
+        for key in ("trendKnown", "trendStatus", "trendSlope", "trendPoints", "trendRising"):
+            candidate[key] = prior.get(key)
+    candidate["verifiedPlatformFilters"] = {**prior.get("verifiedPlatformFilters", {}), **candidate["verifiedPlatformFilters"]}
+    for key in ("selectionTags", "sources"):
+        candidate[key] = list(dict.fromkeys([*candidate.get(key, []), *prior.get(key, [])]))
+    candidate["capturedAt"] = prior["capturedAt"]
+
+
+def list_evidence_row(row: dict, missing: list) -> dict:
+    # 只保留下一次列表筛选需要的字段，不保存网页、封面链接或操作状态。
+    fields = {"productId", "commodityId", "title", "sources", "sourceKey", "categoryIds", "sourceCategoryIds",
+              "dataMetrics", "selectionTags", "verifiedPlatformFilters", "trendKnown", "trendStatus",
+              "trendSlope", "trendPoints", "trendRising", "collectedByAccountId", "capturedAt"}
+    return {**{k: row[k] for k in fields if k in row}, "missingReasons": missing}
+
+
+def pending_list_checkpoint(rows: list, settings: dict, excluded: set[str], collector_ids: list) -> list:
+    pending = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        pid = str(row.get("productId") or "")
+        account = row.get("collectedByAccountId")
+        if (not pid.isdigit() or pid in excluded or not row.get("title") or not row.get("sourceCategoryIds")
+                or account not in collector_ids or not fresh_list_evidence(row, account)):
+            continue
+        failed, missing = match_candidate_pool_filters(row, settings)
+        if not failed and missing:
+            pending[pid] = list_evidence_row(row, missing)
+    return list(pending.values())[-2000:]
 
 
 def save_candidate_pool(
@@ -723,19 +844,15 @@ def save_candidate_pool(
         if previous_candidate is None:
             by_product[product_id] = safe
         else:
-            if mode == "quota" and safe.get("quotaRuleId") != previous_candidate.get("quotaRuleId"):
-                for field in (
-                    "quotaRuleId", "sourceKey", "categoryIds", "sourceCategoryIds", "categoryStatus",
-                    "categorySource", "sourceCategoryId", "sourceCategoryName", "sourceCategorySelection",
-                ):
-                    if field in safe:
-                        previous_candidate[field] = safe[field]
+            # 改配额时，实际核验过的新来源候选连同归属一起保存。
+            reassigning_quota = mode == "quota" and safe.get("quotaRuleId") != previous_candidate.get("quotaRuleId")
+            merged_candidate = safe if reassigning_quota else previous_candidate
             merged_sources = list(dict.fromkeys([
                 *(previous_candidate.get("sources") if isinstance(previous_candidate.get("sources"), list) else []),
                 *(safe.get("sources") if isinstance(safe.get("sources"), list) else []),
             ]))
             if merged_sources:
-                previous_candidate["sources"] = merged_sources
+                merged_candidate["sources"] = merged_sources
             records = [
                 item for item in [
                     *(previous_candidate.get("sourceRecords") if isinstance(previous_candidate.get("sourceRecords"), list) else []),
@@ -757,7 +874,8 @@ def save_candidate_pool(
                     if key in {"sourceKey", "categoryPath", "rankBoard", "sourceCategoryId", "sourceCategoryName"}
                 })
             if unique_records:
-                previous_candidate["sourceRecords"] = unique_records[:20]
+                merged_candidate["sourceRecords"] = unique_records[:20]
+            by_product[product_id] = merged_candidate
     if len(by_product) > 2000:
         raise ValueError("候选池超过 2000 件上限")
     quota_transfers = value.get("quotaTransfers", previous.get("quotaTransfers", [])) if mode == "quota" else []
@@ -765,13 +883,23 @@ def save_candidate_pool(
         if not isinstance(quota_transfers, list) or len(quota_transfers) > 2000:
             raise ValueError("候选池缺额转移记录格式无效")
         effective_targets = dict(rule_targets)
-        for transfer in quota_transfers:
+        saved_transfers = previous.get("quotaTransfers", [])
+        if quota_transfers[:len(saved_transfers)] != saved_transfers:
+            raise ValueError("已保存的配额转移记录不能被覆盖")
+        for index, transfer in enumerate(quota_transfers):
             if not isinstance(transfer, dict):
                 raise ValueError("候选池缺额转移记录格式无效")
             from_id, to_id, count = transfer.get("fromRuleId"), transfer.get("toRuleId"), transfer.get("count")
             if (from_id not in effective_targets or to_id not in effective_targets or from_id == to_id or
                     not isinstance(count, int) or isinstance(count, bool) or count < 1):
                 raise ValueError("候选池缺额转移引用或数量无效")
+            # 旧批次沿用已落盘的分配，只约束新发生的转移。
+            if index >= len(saved_transfers):
+                origin, receiver = rules_by_id[from_id], rules_by_id[to_id]
+                if (origin.get("sourceKey") not in {"hotSpot", "allianceRank"}
+                        or receiver.get("sourceKey") != "selectionSquare"
+                        or origin.get("categoryPath") != receiver.get("categoryPath")):
+                    raise ValueError("新缺额只能转给相同类目范围的选品广场")
             effective_targets[from_id] -= count
             effective_targets[to_id] += count
         if any(number < 0 for number in effective_targets.values()) or sum(effective_targets.values()) != target:
@@ -825,6 +953,12 @@ def save_candidate_pool(
                     "rawLimit": max(0, min(2000, int(rule_state.get("rawLimit") or 0))),
                     "scrollPosition": _bounded_checkpoint_int(rule_state.get("scrollPosition"), 100_000_000),
                     "categoryTabOffset": _bounded_checkpoint_int(rule_state.get("categoryTabOffset"), 100_000),
+                    **({"listVerificationSeenIds": _candidate_list_checkpoint_ids(rule_state["listVerificationSeenIds"])}
+                       if "listVerificationSeenIds" in rule_state else {}),
+                    "unconfirmedHotSpotCategoryIds": sorted({
+                        str(item) for item in rule_state["unconfirmedHotSpotCategoryIds"]
+                        if str(item).isascii() and str(item).isdigit() and len(str(item)) <= 32
+                    })[:256] if isinstance(rule_state.get("unconfirmedHotSpotCategoryIds"), list) else [],
                     "detailAttemptedIds": sorted({str(item) for item in rule_state.get("detailAttemptedIds", [])
                                                    if str(item).isdigit()})[-2000:]
                     if isinstance(rule_state.get("detailAttemptedIds", []), list) else [],
@@ -833,6 +967,12 @@ def save_candidate_pool(
                 if rule_id in rule_targets and isinstance(rule_state, dict)
             } if isinstance(collector.get("ruleStates"), dict) else {},
         }
+        verification_seen = collector.get("listVerificationSeenIds")
+        if isinstance(verification_seen, dict):
+            clean_collectors[str(account_id)]["listVerificationSeenIds"] = {
+                key: _candidate_list_checkpoint_ids(ids) for key, ids in verification_seen.items()
+                if key in {"hotSpot", "allianceRank", "selectionSquare"}
+            }
         next_rule_index = collector.get("nextQuotaRuleIndex")
         if type(next_rule_index) is int and 0 <= next_rule_index < len(rule_targets):
             clean_collectors[str(account_id)]["nextQuotaRuleIndex"] = next_rule_index
@@ -859,6 +999,10 @@ def save_candidate_pool(
         "filterFingerprint": fingerprint,
         "rows": list(by_product.values()),
         "revalidationRows": list(pending_by_id.values()),
+        "pendingListRows": pending_list_checkpoint(
+            value.get("pendingListRows", previous.get("pendingListRows", [])), settings,
+            excluded | set(by_product) | revalidate, collector_ids,
+        ),
         "sourceState": {
             "autoResumeAllowed": state.get("autoResumeAllowed") is not False,
             "collectors": clean_collectors,
@@ -1146,7 +1290,7 @@ def _reuse_manual_candidate_pool(
 def reuse_candidate_pool(
     connection: sqlite3.Connection, batch_id: str, fingerprint: Any, source_batch_id: str = ""
 ) -> Dict[str, Any]:
-    """手选时只复用该历史池，普通批次可合并本机旧候选。"""
+    """仅手选历史池时复用，普通新建不扫描历史批次。"""
     if not isinstance(fingerprint, str) or not fingerprint or len(fingerprint) > 100_000:
         raise ValueError("候选池复用缺少有效的筛选指纹")
     current_row = connection.execute(
@@ -1162,9 +1306,9 @@ def reuse_candidate_pool(
     if saved_source_id and source_batch_id and source_batch_id != saved_source_id:
         raise ValueError("手选候选池来源与当前批次检查点不一致")
     source_batch_id = saved_source_id or source_batch_id
-    existing = current.get("candidatePool")
-    if isinstance(existing, dict) and not source_batch_id:
-        return {"count": 0, "reason": "current_pool_exists"}
+    if not source_batch_id:
+        reason = "current_pool_exists" if isinstance(current.get("candidatePool"), dict) else "new_pool"
+        return {"count": 0, "reason": reason}
     settings = current.get("settingsSnapshot")
     if not isinstance(settings, dict):
         raise ValueError("候选池复用的目标批次缺少设置快照")
@@ -1176,151 +1320,31 @@ def reuse_candidate_pool(
     mode = settings.get("candidatePoolMode", "total")
     if mode not in {"total", "quota"}:
         raise ValueError("候选池复用的模式无效")
-    current_time = datetime.now(timezone.utc)
-    earliest = current_time - timedelta(hours=24)
-    comparable_fields = (
-        ("sources", "thresholds", "filters", "bannedWords", "excludedCategorySelection")
-        if mode == "quota" else
-        ("sources", "thresholds", "filters", "bannedWords", "selectionMode", "categoryMode",
-         "categorySelection", "excludedCategorySelection", "candidatePoolMode", "candidatePoolQuotas")
+    selected = connection.execute(
+        "SELECT batch_id,payload_json FROM selection_run_batches WHERE batch_id=? AND batch_id<>?",
+        (source_batch_id, batch_id),
+    ).fetchone()
+    selected_payload = decode_json(selected["payload_json"], {}) if selected else None
+    selected_pool = selected_payload.get("candidatePool") if isinstance(selected_payload, dict) else None
+    if (not isinstance(selected_pool, dict) or selected_pool.get("status") not in {"ready", "collecting"} or
+            not isinstance(selected_pool.get("rows"), list)):
+        return {"count": 0, "reason": "selected_pool_unavailable"}
+    return _reuse_manual_candidate_pool(
+        connection, batch_id, current, current_row["payload_json"], selected_pool, source_batch_id, fingerprint,
     )
-    if source_batch_id:
-        selected = connection.execute(
-            "SELECT batch_id,payload_json FROM selection_run_batches WHERE batch_id=? AND batch_id<>?",
-            (source_batch_id, batch_id),
-        ).fetchone()
-        selected_payload = decode_json(selected["payload_json"], {}) if selected else None
-        selected_pool = selected_payload.get("candidatePool") if isinstance(selected_payload, dict) else None
-        if (not isinstance(selected_pool, dict) or selected_pool.get("status") not in {"ready", "collecting"} or
-                not isinstance(selected_pool.get("rows"), list)):
-            return {"count": 0, "reason": "selected_pool_unavailable"}
-        return _reuse_manual_candidate_pool(
-            connection, batch_id, current, current_row["payload_json"], selected_pool, source_batch_id, fingerprint,
-        )
-    historical_rows = connection.execute(
-        "SELECT batch_id,payload_json FROM selection_run_batches "
-        "WHERE batch_id<>? AND payload_json LIKE '%\"candidatePool\"%' "
-        "ORDER BY updated_at DESC", (batch_id,),
-    ).fetchall()
-    rule_targets = {
-        str(rule.get("id")): rule.get("target")
-        for rule in settings.get("candidatePoolQuotas", []) if isinstance(rule, dict)
-    } if mode == "quota" else {}
-    rule_counts = {rule_id: 0 for rule_id in rule_targets}
-    direct_rows: list[dict[str, Any]] = []
-    recheck_ids: list[str] = []
-    seen_ids: set[str] = set()
-    source_batches: list[str] = []
-    target = int(settings.get("candidatePoolTarget") or 0)
-    history_candidates: list[tuple[datetime, dict[str, Any], bool, bool, str]] = []
-    for historical in historical_rows:
-        previous = decode_json(historical["payload_json"], {})
-        if not isinstance(previous, dict):
-            continue
-        old_pool = previous.get("candidatePool")
-        old_settings = previous.get("settingsSnapshot")
-        if not isinstance(old_pool, dict) or not isinstance(old_settings, dict):
-            continue
-        if old_pool.get("status") not in {"ready", "collecting"}:
-            continue
-        old_rows = old_pool.get("rows")
-        if not isinstance(old_rows, list):
-            continue
-        pending_rows = old_pool.get("revalidationRows") if isinstance(old_pool.get("revalidationRows"), list) else []
-        same_rules = (
-            old_pool.get("filterFingerprint") == fingerprint and old_pool.get("mode", "total") == mode and
-            all(settings.get(field) == old_settings.get(field) for field in comparable_fields) and
-            settings.get("categoryTree") == old_settings.get("categoryTree") and
-            old_pool.get("collectorAccountIds") == collector_ids and
-            _same_collector_profiles(current, previous, collector_ids)
-        )
-        for candidate, is_pending in ([(item, False) for item in old_rows] +
-                                      [(item, True) for item in pending_rows]):
-            if not isinstance(candidate, dict):
-                continue
-            captured = _candidate_captured_at(candidate.get("capturedAt"))
-            history_candidates.append((captured or datetime.min.replace(tzinfo=timezone.utc),
-                                       candidate, is_pending, same_rules, historical["batch_id"]))
-    history_candidates.sort(key=lambda entry: entry[0], reverse=True)
-    for captured, candidate, is_pending, same_rules, source_id in history_candidates:
-        product_id = str(candidate.get("productId") or "").strip()
-        if not product_id.isdigit() or product_id in seen_ids:
-            continue
-        seen_ids.add(product_id)
-        if source_id not in source_batches:
-            source_batches.append(source_id)
-        source_path = candidate.get("sourceCategoryIds")
-        path_confirmed = isinstance(source_path, list) and 1 <= len(source_path) <= 3 and not any(
-            _pool_category_id(part) in {"", "0"} for part in source_path
-        ) and candidate.get("categoryStatus") in {"source_level", "known"}
-        direct = (not is_pending and same_rules and captured is not None and
-                  earliest <= captured <= current_time and path_confirmed and len(direct_rows) < target)
-        if direct and fingerprint.startswith(POOL_FILTER_VERSION):
-            failed, missing = match_candidate_pool_filters(candidate, settings)
-            direct = not failed and not missing
-        if direct and mode == "quota":
-            rule_id = str(candidate.get("quotaRuleId") or "")
-            rule_target = rule_targets.get(rule_id)
-            direct = isinstance(rule_target, int) and rule_counts.get(rule_id, 0) < rule_target
-        if direct:
-            if mode == "quota":
-                rule_id = str(candidate["quotaRuleId"])
-                rule_counts[rule_id] += 1
-            direct_rows.append({**candidate, "reusedFromBatchId": source_id})
-        elif len(recheck_ids) < 2000:
-            recheck_ids.append(product_id)
-    if not direct_rows and not recheck_ids:
-        return {"count": 0, "reason": "no_saved_pool_items"}
-    # 重核线索必须先随批次落盘；即使随后采集进程中断，下次仍能优先核对旧 ID。
-    current["candidatePoolReuseHints"] = recheck_ids
-    with connection:
-        connection.execute(
-            "UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=?",
-            (json.dumps(current, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id),
-        )
-    validation_error = ""
-    if direct_rows:
-        value = {
-            "target": settings.get("candidatePoolTarget"),
-            "mode": mode,
-            "quotaRules": settings.get("candidatePoolQuotas") if mode == "quota" else [],
-            "quotaTransfers": [],
-            "collectorAccountIds": collector_ids,
-            "collectorAccountId": collector_ids[0],
-            "filterFingerprint": fingerprint,
-            "capturedAt": current_time.isoformat(),
-            "rows": direct_rows,
-            "sourceState": {"collectors": {}},
-        }
-        try:
-            saved = save_candidate_pool(connection, batch_id, value)
-            return {"count": saved["count"], "status": saved["status"],
-                    "recheckCount": len(recheck_ids), "sourceBatchIds": source_batches}
-        except ValueError as cause:
-            # 旧版来源路径不满足当前保存规则时，保留旧 ID 等待当前来源重核。
-            validation_error = str(cause)[:240]
-            recheck_ids = list(dict.fromkeys([*recheck_ids, *(str(item["productId"]) for item in direct_rows)]))[:2000]
-            current["candidatePoolReuseHints"] = recheck_ids
-            with connection:
-                connection.execute(
-                    "UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=?",
-                    (json.dumps(current, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id),
-                )
-    return {"count": 0, "status": "collecting", "recheckCount": len(recheck_ids),
-            "sourceBatchIds": source_batches, "detail": validation_error}
 
 
 def latest_incomplete_batch(connection: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     row = connection.execute(
         "SELECT * FROM selection_run_batches WHERE state IN ('in_progress', 'needs_retry') "
-        "ORDER BY updated_at DESC, created_at DESC LIMIT 1"
+        "ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT 1"
     ).fetchone()
     return batch_dict(connection, row) if row else None
 
 
 def recent_batch(connection: sqlite3.Connection) -> Optional[Dict[str, Any]]:
     row = connection.execute(
-        "SELECT * FROM selection_run_batches ORDER BY created_at DESC, updated_at DESC LIMIT 1"
+        "SELECT * FROM selection_run_batches ORDER BY created_at DESC, updated_at DESC, rowid DESC LIMIT 1"
     ).fetchone()
     return batch_dict(connection, row) if row else None
 
@@ -2332,6 +2356,14 @@ def refresh_candidate_fetch_batch(
     previous_pool = previous_payload.get("candidatePool") if isinstance(previous_payload, dict) else None
     old_settings = previous_payload.get("settingsSnapshot") if isinstance(previous_payload, dict) else None
     new_settings = payload.get("settingsSnapshot")
+    if isinstance(old_settings, dict) and isinstance(new_settings, dict) and (
+        (old_settings.get("sourceScopedFilters") is True) != (new_settings.get("sourceScopedFilters") is True)
+    ):
+        raise ValueError("恢复批次不能更换来源筛选口径，请保留原批次设置。")
+    if isinstance(old_settings, dict) and isinstance(new_settings, dict) and (
+        old_settings.get("candidateListVerificationPercent") != new_settings.get("candidateListVerificationPercent")
+    ):
+        raise ValueError("恢复批次不能更换候选列表核验预算，请保留原批次设置。")
     pool_fields = (
         "sources", "thresholds", "filters", "bannedWords", "selectionMode", "categoryMode",
         "categorySelection", "excludedCategorySelection", "candidatePoolMode", "candidatePoolQuotas",
@@ -2341,6 +2373,8 @@ def refresh_candidate_fetch_batch(
     same_pool_inputs = (
         isinstance(old_settings, dict) and isinstance(new_settings, dict) and
         all(old_settings.get(field) == new_settings.get(field) for field in pool_fields) and
+        (old_settings.get("trendPreference") == POOL_RISING_TREND_PREFERENCE) ==
+        (new_settings.get("trendPreference") == POOL_RISING_TREND_PREFERENCE) and
         isinstance(collector_ids, list) and _same_collector_profiles(payload, previous_payload, collector_ids)
     )
     if isinstance(previous_pool, dict) and (previous_pool.get("rows") or previous_pool.get("revalidationRows")) and not same_pool_inputs:

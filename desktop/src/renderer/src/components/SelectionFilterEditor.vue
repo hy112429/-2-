@@ -157,11 +157,11 @@ const sourceLabels: Record<'hotSpot' | 'allianceRank', string> = {
     <template v-if="section !== 'sources'">
       <div class="form-grid">
         <label v-if="showTarget">每账号本批发布目标（条）<input :value="modelValue.candidateLimit" type="number" min="1" max="10" :disabled="disabled" @input="setCandidateLimit(($event.target as HTMLInputElement).value)"></label>
-        <label>商品走势<select :value="modelValue.trendPreference" :disabled="disabled" @change="setTrendPreference(($event.target as HTMLSelectElement).value)"><option>上升优先</option><option>不限走势</option></select></label>
+        <label>商品走势<select :value="modelValue.trendPreference" :disabled="disabled" @change="setTrendPreference(($event.target as HTMLSelectElement).value)"><option>上升优先</option><option>只选上升</option><option>不限走势</option></select></label>
         <label>最低销售额（元）<input :value="modelValue.thresholds.salesAmount ?? ''" type="number" min="0" placeholder="不限制" :disabled="disabled" @input="setThreshold('salesAmount', ($event.target as HTMLInputElement).value)"></label>
         <label>最低销量（件）<input :value="modelValue.thresholds.salesCount ?? ''" type="number" min="0" placeholder="不限制" :disabled="disabled" @input="setThreshold('salesCount', ($event.target as HTMLInputElement).value)"></label>
         <label>最低转化率（%）<input :value="modelValue.thresholds.conversionRate ?? ''" type="number" min="0" step="0.1" placeholder="不限制" :disabled="disabled" @input="setThreshold('conversionRate', ($event.target as HTMLInputElement).value)"></label>
-        <label>最低浏览量（次）<input :value="modelValue.thresholds.views ?? ''" type="number" min="0" placeholder="不限制" :disabled="disabled" @input="setThreshold('views', ($event.target as HTMLInputElement).value)"></label>
+        <label>最低浏览量（广场，次）<input :value="modelValue.thresholds.views ?? ''" type="number" min="0" placeholder="不限制" :disabled="disabled" @input="setThreshold('views', ($event.target as HTMLInputElement).value)"></label>
         <label>最低佣金率（%）<input :value="modelValue.thresholds.commissionRate ?? ''" type="number" min="0" max="100" step="0.1" placeholder="不限制" aria-label="最低佣金率百分比" :disabled="disabled" @input="setThreshold('commissionRate', ($event.target as HTMLInputElement).value)"></label>
         <label>最高佣金率（%）<input :value="modelValue.thresholds.commissionRateMax ?? ''" type="number" min="0" max="100" step="0.1" placeholder="不限制" aria-label="最高佣金率百分比" :disabled="disabled" @input="setThreshold('commissionRateMax', ($event.target as HTMLInputElement).value)"></label>
         <label>最低体验分<input :value="modelValue.thresholds.experienceScore ?? ''" type="number" min="0" max="100" step="0.1" placeholder="不限制" :disabled="disabled" @input="setThreshold('experienceScore', ($event.target as HTMLInputElement).value)"></label>
@@ -190,12 +190,12 @@ const sourceLabels: Record<'hotSpot' | 'allianceRank', string> = {
             <option>不限</option><option>1-10</option><option>10-50</option><option>50-100</option><option>100-500</option><option>500-5000</option><option>5000+</option>
           </select></label>
         </div>
-        <p v-if="modelValue.sources.allianceRankEnabled" class="hint">榜单佣金率、体验分沿用「商品筛选」里的设置；售价与分类只作用于榜单。分类按百应稳定 ID 选中并回读，原有排除类目继续生效。</p>
+        <p v-if="modelValue.sources.allianceRankEnabled" class="hint">榜单使用所选榜型、周期、载体、售价和类目。商家体验分按百应可核实的同口径档位执行，佣金区间和排除类目沿用商品筛选设置。</p>
         <div v-if="modelValue.sources.hotSpotEnabled" class="form-grid">
           <label>热点最低曝光热度（万次）<input :value="modelValue.sources.hotSpotMinExposure ?? ''" type="number" min="0" step="0.01" placeholder="不限" :disabled="disabled" @input="setSourceOption('hotSpotMinExposure', ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value))"></label>
           <label>热点最低关联商品数<input :value="modelValue.sources.hotSpotMinRelatedProducts ?? ''" type="number" min="0" placeholder="不限" :disabled="disabled" @input="setSourceOption('hotSpotMinRelatedProducts', ($event.target as HTMLInputElement).value === '' ? null : Number(($event.target as HTMLInputElement).value))"></label>
         </div>
-        <p class="hint">热点分类遵循「商品筛选」中的类目范围。榜单默认爆款榜，可改选其他三榜；页面筛选必须回读确认。平台未提供某项必需数据时，该商品不计入达标池量。</p>
+        <p class="hint">热点按类目、曝光热度和关联商品数筛选。浏览量、月销和流量助推等广场条件只用于广场。三个来源共用佣金区间、排除类目和屏蔽词。</p>
         <ol class="pool-list source-priority-list">
           <li v-for="(source, index) in modelValue.sources.priority" :key="source">
             <span>{{ index + 1 }}. {{ sourceLabels[source] }}</span>
@@ -205,7 +205,7 @@ const sourceLabels: Record<'hotSpot' | 'allianceRank', string> = {
       </details>
     </section>
     <details v-if="section !== 'sources'" class="editor-secondary">
-      <summary>更多筛选与商品类型</summary>
+      <summary>广场筛选与商品类型</summary>
       <p class="hint">{{ filterCatalogUpdatedAt ? '筛选项上次同步于 ' + new Date(filterCatalogUpdatedAt).toLocaleString() : '首次同步筛选项需要登录百应。' }}</p>
       <section v-for="section in sections" :key="section.title" class="platform-filter-section">
         <h3>{{ section.title }}</h3>
