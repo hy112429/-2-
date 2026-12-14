@@ -57,6 +57,7 @@ BATCH_UPLOAD_ROW = """row => ({
 CAPTCHA_TEXT = re.compile(r"请完成验证|滑动验证|安全验证|人机验证|验证码错误")
 UPLOAD_LABELS = ("点击上传", "选择视频", "上传本地视频", "上传")
 FILE_TRANSFER_LIMIT_BYTES = 50 * 1024 * 1024
+BATCH_CONFIRM_WAIT_S = 10
 # Step 20 违规素材扫描与 Step 17 上传共用千川素材页导航。
 # 标签只用于从已校验的千川工作台进入素材页；页面上下文仍必须由
 # ``_material_context`` 通过 URL 路径再次确认，不能仅凭菜单文字判定已进入素材页。
@@ -1659,41 +1660,84 @@ def _upload_row_done(row: dict[str, Any]) -> bool:
     return bool(row["done"] or SUCCESS_TEXT.search(row["text"]) or re.search(r"(?:^|\s)100\s*%", row["text"]))
 
 
+def _batch_round_outcome(scope: Any, rows: list[dict[str, Any]],
+                         options: list[UploadOptions]) -> dict[str, str] | None:
+    complete: set[str] = set()
+    rejected: dict[str, str] = {}
+    for item in options:
+        name = item.asset_path.name
+        matches = [row for row in rows if _upload_row_matches(row, name)]
+        if len(matches) > 1:
+            raise UploadStopped(f"上传面板出现多条同名文件：{name}，需核查", stage="upload_refill", manual=True)
+        if not matches:
+            continue
+        row = matches[0]
+        rejection = UPLOAD_SPEC_REJECTION.search(row["text"])
+        transfer_error = UPLOAD_TRANSFER_FAILURE.search(row["text"])
+        done = _upload_row_done(row)
+        if rejection and not done:
+            rejected[name] = rejection.group().strip()[:250]
+        elif transfer_error and not done:
+            rejected[name] = transfer_error.group()
+        elif FAIL_TEXT.search(row["text"]) or rejection:
+            raise UploadStopped(f"{name} 的上传结果需核查", stage="upload_refill", manual=True)
+        elif done:
+            complete.add(name)
+    selected = UPLOAD_SELECTED_COUNT.findall(scope.inner_text(timeout=5_000))
+    if len(complete) + len(rejected) == len(options) and selected == [str(len(complete))]:
+        return rejected
+    return None
+
+
 def _wait_full_batch_round(page: Any, options: list[UploadOptions], deadline: float, *,
                           wait_for_active: bool = True) -> dict[str, str]:
     """以逐条完成、规格拒绝或传输失败为准，仍有明确进度就继续等待。"""
     while True:
         _check_page_gate(page, "upload_refill")
         scope = _batch_upload_panel(page)
-        rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})") if scope is not None else []
-        complete: set[str] = set()
-        rejected: dict[str, str] = {}
-        for item in options:
-            name = item.asset_path.name
-            matches = [row for row in rows if _upload_row_matches(row, name)]
-            if len(matches) > 1:
-                raise UploadStopped(f"上传面板出现多条同名文件：{name}，需核查", stage="upload_refill", manual=True)
-            if not matches:
-                continue
-            row = matches[0]
-            rejection = UPLOAD_SPEC_REJECTION.search(row["text"])
-            transfer_error = UPLOAD_TRANSFER_FAILURE.search(row["text"])
-            done = _upload_row_done(row)
-            if rejection and not done:
-                rejected[name] = rejection.group().strip()[:250]
-            elif transfer_error and not done:
-                rejected[name] = transfer_error.group()
-            elif FAIL_TEXT.search(row["text"]) or rejection:
-                raise UploadStopped(f"{name} 的上传结果需核查", stage="upload_refill", manual=True)
-            elif done:
-                complete.add(name)
-        selected = UPLOAD_SELECTED_COUNT.findall(scope.inner_text(timeout=5_000)) if scope is not None else []
-        if len(complete) + len(rejected) == len(options) and selected == [str(len(complete))]:
-            return rejected
+        if scope is not None:
+            rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})")
+            outcome = _batch_round_outcome(scope, rows, options)
+            if outcome is not None:
+                return outcome
         if time.monotonic() >= deadline and not (wait_for_active and _upload_transfer_in_progress(page)):
             break
         page.wait_for_timeout(350)
     raise UploadStopped("未能确认每条素材的上传结果和选中数量，保留当前面板", stage="upload_refill", manual=True)
+
+
+def _wait_batch_confirmation(page: Any, options: list[UploadOptions], discarded_names: set[str],
+                             workbench: Any) -> Any:
+    """文件行和选中数量先更新时，原抽屉的确认按钮可能仍在等待启用。"""
+    deadline = time.monotonic() + BATCH_CONFIRM_WAIT_S
+    expected_names = {item.asset_path.name for item in options}
+    while True:
+        check_qianchuan_task_page(page, options[0].advertiser_id, workbench)
+        scope = _batch_upload_panel(page)
+        if scope is not None:
+            rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})")
+            outcome = _batch_round_outcome(scope, rows, options)
+            if outcome is None or outcome:
+                raise UploadStopped("等待确定时素材上传结果或选中数量发生变化，已保留当前抽屉",
+                                    stage="submit", manual=True)
+            if any(_upload_row_matches(row, name) for row in rows for name in discarded_names):
+                raise UploadStopped("上传面板重新显示已移除的失败项，先核对当前选择",
+                                    stage="upload_refill", manual=True)
+            if any(
+                re.search(r"\.(?:mp4|mov|webm)\b", " ".join([row["text"], *row["labels"]]), re.I)
+                and not any(_upload_row_matches(row, name) for name in expected_names)
+                for row in rows
+            ):
+                raise UploadStopped("上传抽屉出现本轮以外的文件，先核对当前选择",
+                                    stage="submit", manual=True)
+            confirm = _one_visible(scope.get_by_role("button", name="确定", exact=True))
+            if confirm is not None and confirm.is_enabled():
+                return confirm
+        if time.monotonic() >= deadline:
+            reason = ("视频已上传并选中，但确定按钮仍不可用" if scope is not None
+                      else "等待确定时无法唯一定位原上传抽屉")
+            raise UploadStopped(f"{reason}，已保留当前页面", stage="submit", manual=True)
+        page.wait_for_timeout(250)
 
 
 def _remove_rejected_upload_row(page: Any, name: str,
@@ -1990,24 +2034,15 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
             raise UploadStopped("本轮没有待确认的合格素材", stage="upload_transfer")
         discarded_names = {item.asset_path.name for item in options_list
                            if item.job_id in removed or item.job_id in transfer_failures}
-        if _wait_full_batch_round(page, active, time.monotonic(), wait_for_active=False):
-            raise UploadStopped("已选素材状态发生变化，请核对上传抽屉", stage="upload_refill", manual=True)
-        scope = _batch_upload_panel(page)
-        if scope is None:
-            raise UploadStopped("没有唯一可核对的上传视频抽屉", stage="upload_refill", manual=True)
-        if discarded_names:
-            rows = _batch_upload_rows(scope).evaluate_all(f"rows => rows.map({BATCH_UPLOAD_ROW})")
-            if any(_upload_row_matches(row, name) for row in rows for name in discarded_names):
-                raise UploadStopped("上传面板重新显示已移除的失败项，先核对当前选择", stage="upload_refill", manual=True)
         single = len(options_list) == 1
         if single:
+            scope = _batch_upload_panel(page)
+            if scope is None:
+                raise UploadStopped("没有唯一可核对的上传视频抽屉", stage="upload_refill", manual=True)
             stage = "name"
             verification_name_applied = _fill_name(scope, active[0].asset_name)
         stage = "submit"
-        check_qianchuan_task_page(page, first.advertiser_id, workbench)
-        confirm = _one_visible(scope.get_by_role("button", name="确定", exact=True))
-        if confirm is None or not confirm.is_enabled():
-            raise UploadStopped("没有唯一可用的批量上传确认按钮", stage=stage, manual=True)
+        confirm = _wait_batch_confirmation(page, active, discarded_names, workbench)
         if single:
             responses.clear()
         confirm.click(timeout=5_000)

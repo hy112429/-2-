@@ -41,6 +41,50 @@ class SharedPoolQualificationTests(unittest.TestCase):
         "_candidatePoolCollectOnly": True,
     }
 
+    def test_w_units_and_verified_page_cannot_override_measured_sales(self):
+        for label in ("≥1w", "≥1W", "≥1万"):
+            settings = {"filters": {"delivery": {"月销": label}}}
+            item = {"dataMetrics": {"monthlySales": 9999}, "verifiedPlatformFilters": {"月销": [label]}}
+            failed, _ = selection_recovery.match_candidate_pool_filters(item, settings)
+            self.assertTrue(failed, label)
+            item["dataMetrics"]["monthlySales"] = "1w"
+            self.assertEqual(selection_recovery.match_candidate_pool_filters(item, settings), ([], []))
+        row = promotion_row("3856971732535607580", None, 15, 85)
+        row["base_model"]["product_info"]["month_sale"] = "1.2w"
+        metrics = browser_cdp._promotion_row_metric_values(row)
+        self.assertEqual((metrics["monthlySales"], metrics["salesCount"]), (12000, 12000))
+
+    def test_priority_source_cannot_bypass_disabled_fallback(self):
+        pid = "3856971732535607580"
+        for source in ("allianceRank", "hotSpot", "selectionSquare"):
+            settings = {"poolPriority": ["流量扶持"], "poolFallback": False, "_candidatePoolCollectOnly": True,
+                        "_sourceMembership": {source: {pid}}}
+            row = promotion_row(pid, None, 15, 85)
+            payload = {"data": {"summary_promotions": [row]}}
+            accepted, _, rejected = browser_cdp._candidate_rows(payload, settings, 1)
+            self.assertFalse(accepted, source)
+            self.assertIn("优先商品类型", rejected[0]["thresholdReasons"][0])
+            row["base_model"]["tag_info"] = [{"name": "流量扶持"}]
+            accepted, _, _ = browser_cdp._candidate_rows(payload, settings, 1)
+            self.assertEqual(accepted[0]["poolRank"], 0)
+            self.assertEqual(selection_recovery.match_candidate_pool_filters(accepted[0], settings), ([], []))
+            accepted[0]["selectionTags"] = []
+            self.assertTrue(selection_recovery.match_candidate_pool_filters(accepted[0], settings)[1])
+
+    def test_detail_unrelated_score_never_replaces_shop_experience(self):
+        pid = "3856971732535607580"
+        candidate = {"productId": pid, "dataMetrics": {"experienceScore": 87}}
+        base = {"product_info": {"score": 0}, "promotion_info": {"score": 1}, "shop_info": {}}
+        detail = {"data": {"product_id": pid, "model": {"product": {"base_model": base}}}}
+        browser_cdp._apply_detail_metrics(candidate, detail, "")
+        self.assertEqual(candidate["dataMetrics"]["experienceScore"], 87)
+        base["shop_info"]["experience_score"] = 77
+        browser_cdp._apply_detail_metrics(candidate, detail, "")
+        self.assertEqual(candidate["dataMetrics"]["experienceScore"], 77)
+        failed, _ = selection_recovery.match_candidate_pool_filters(
+            candidate, {"filters": {"product": {"商家体验分": "80分以上"}}})
+        self.assertTrue(failed)
+
     def test_low_monthly_sales_is_rejected_even_with_verified_page_filter(self):
         row = promotion_row("3856971732535607580", None, 18, 92)
         row["base_model"]["product_info"]["month_sale"] = 21
@@ -105,13 +149,22 @@ class SharedPoolQualificationTests(unittest.TestCase):
                 })
                 pool = {
                     "target": 1, "collectorAccountIds": [4], "collectorAccountId": 4, "filterFingerprint": "v2:rules",
-                    "capturedAt": datetime.now(timezone.utc).isoformat(), "sourceState": {}, "rows": [candidate],
+                    "capturedAt": datetime.now(timezone.utc).isoformat(),
+                    "sourceState": {
+                        "detailCooldownUntil": "2026-12-12T04:00:00.000Z",
+                        "collectors": {"4": {"deferredDetailIds": ["1234567890", "invalid", "1234567890"]}},
+                    },
+                    "rows": [candidate],
                 }
                 with self.assertRaisesRegex(ValueError, "月销 21 不符合设定 ≥500"):
                     selection_recovery.save_candidate_pool(connection, "batch", pool)
                 candidate["dataMetrics"]["monthlySales"] = 500
                 saved = selection_recovery.save_candidate_pool(connection, "batch", pool)
                 self.assertEqual(saved["count"], 1)
+                reopened = selection_recovery.read_batch_checkpoint(connection, "latest")
+                source_state = reopened["payload"]["candidatePool"]["sourceState"]
+                self.assertEqual(source_state["detailCooldownUntil"], "2026-12-12T04:00:00.000Z")
+                self.assertEqual(source_state["collectors"]["4"]["deferredDetailIds"], ["1234567890"])
             finally:
                 connection.close()
 
@@ -247,6 +300,351 @@ class HotspotCategoryListTests(unittest.TestCase):
         self.assertTrue(evidence["hotSpotCategoryVerification"]["alreadySelected"])
         source_page.locator.return_value.nth.return_value.click.assert_not_called()
         source_page.evaluate.assert_called_once()
+
+
+class PoolDetailCheckpointTests(unittest.TestCase):
+    product = "3856971732535607580"
+    promotion = "3856971732535607581"
+
+    def setUp(self):
+        self.context = MagicMock()
+        self.addCleanup(browser_cdp._DETAIL_PAYLOAD_CACHE.pop, (id(self.context), self.product), None)
+        self.enterContext(patch.object(browser_cdp, "_save_category_enrichment_report", return_value="isolated"))
+
+    def row(self, pid, score=None):
+        item = promotion_row(pid, None, 15, score)
+        item["promotion_id"] = self.promotion
+        item["_sourceCategory"] = {"id": "1", "categoryIds": ["1"], "level": 1,
+                                   "selected": True, "selectionConfirmed": True}
+        return item
+
+    def collect(self, rows, skip=(), source="hotSpot", deferred=(), target=20, known=()):
+        settings = {"_candidatePoolCollectOnly": True, "_categoryDetailSkipIds": list(skip),
+                    "_categoryDetailDeferredIds": list(deferred),
+                    "_candidatePoolKnownProductIds": list(known), "_candidateDesiredPoolCount": target,
+                    "sources": {"hotSpotEnabled": True, "allianceRankEnabled": True},
+                    "filters": {"product": {"商家体验分": "80分以上"}},
+                    "thresholds": {"commissionRate": 10}, "candidateLimit": 20}
+        return browser_cdp._visible_source_candidate_result(
+            MagicMock(context=self.context), {source: rows}, {source: {row["product_id"] for row in rows}},
+            [{"sourceKey": source, "status": "read", "productCount": len(rows)}],
+            rows if source == "selectionSquare" else [], {}, [], settings,
+        )
+
+    def payload(self, pid, score=88):
+        return {"code": 0, "data": {"product_id": pid, "promotion_id": self.promotion,
+                                   "model": {"product": {"experience_score": score}}}}
+
+    def test_completed_ids_do_not_use_next_budget_and_fresh_rows_still_pass(self):
+        for source in ("hotSpot", "allianceRank", "selectionSquare"):
+            with self.subTest(source=source):
+                ids = [str(int(self.product) + i) for i in range(13)]
+                rows = [self.row(pid) for pid in ids]
+                with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={
+                    "categoryIds": [], "reason": "响应无类目",
+                }) as read, patch.object(browser_cdp, "_cached_detail_payload",
+                                         side_effect=lambda ctx, pid: self.payload(pid, 88 if pid == ids[-1] else 75)):
+                    first = self.collect(rows, source=source)
+                    saved = first["categoryEnrichment"]["detailAttemptedProductIds"]
+                    self.assertEqual(len(saved), 12)
+                    self.assertEqual(first["candidates"], [])
+                    read.reset_mock()
+                    next_round = self.collect(rows, saved, source)
+                    self.assertEqual([call.args[2] for call in read.call_args_list], [ids[-1]])
+                    self.assertEqual(next_round["categoryEnrichment"]["detailAttemptedProductIds"], [ids[-1]])
+                    self.assertEqual(next_round["categoryEnrichment"]["detailSkippedCount"], 12)
+                    self.assertEqual([c["productId"] for c in next_round["candidates"]], [ids[-1]])
+                    read.reset_mock()
+                    fresh = self.collect([self.row(ids[0], 87)], saved, source)
+                    self.assertEqual([c["productId"] for c in fresh["candidates"]], [ids[0]])
+                    read.assert_not_called()
+
+    def test_verified_list_rows_fill_the_gap_before_opening_detail_pages(self):
+        first, saved, ready_a, ready_b = [str(int(self.product) + index) for index in range(4)]
+        rows = [self.row(first), self.row(saved, 88), self.row(ready_a, 87), self.row(ready_b, 92)]
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail") as read:
+            result = self.collect(rows, target=2, known=[saved])
+        read.assert_not_called()
+        self.assertCountEqual([row["productId"] for row in result["candidates"]], [ready_a, ready_b])
+        self.assertEqual(result["categoryEnrichment"]["detailReadBudget"], 0)
+        self.assertEqual(result["categoryEnrichment"]["detailDeferredCount"], 1)
+
+    def test_three_reads_without_missing_evidence_defer_other_details(self):
+        ids = [str(int(self.product) + index) for index in range(7)]
+        rows = [self.row(pid) for pid in ids[:-1]] + [self.row(ids[-1], 88)]
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={"categoryIds": []}) as read, \
+                patch.object(browser_cdp, "_cached_detail_payload", side_effect=lambda _ctx, pid: self.payload(pid, 4.9)):
+            result = self.collect(rows, target=5)
+        self.assertEqual([call.args[2] for call in read.call_args_list], ids[:3])
+        self.assertEqual([row["productId"] for row in result["candidates"]], [ids[-1]])
+        enrichment = result["categoryEnrichment"]
+        self.assertEqual(enrichment["detailAttemptedProductIds"], [])
+        self.assertEqual(enrichment["detailDeferredCount"], 3)
+        self.assertEqual(enrichment["detailLowYieldSources"], ["hotSpot"])
+        self.assertEqual(enrichment["detailPendingProductIds"], ids[:3])
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={"categoryIds": []}) as read, \
+                patch.object(browser_cdp, "_cached_detail_payload", return_value=None):
+            self.collect(rows, target=5, deferred=[*ids[:3], *reversed(ids[3:6])])
+        self.assertEqual([call.args[2] for call in read.call_args_list], ids[:3])
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={"categoryIds": []}) as read, \
+                patch.object(browser_cdp, "_cached_detail_payload", return_value=None):
+            self.collect(rows, target=5, deferred=[*reversed(ids[3:6]), *ids[:3]])
+        self.assertEqual([call.args[2] for call in read.call_args_list], list(reversed(ids[3:6])))
+
+    def test_rate_limit_returns_verified_rows_and_defers_only_detail_reads(self):
+        first, limited, pending, list_verified, list_rejected = [
+            str(int(self.product) + index) for index in range(5)
+        ]
+        rows = [self.row(first), self.row(limited), self.row(pending),
+                self.row(list_verified, 90), self.row(list_rejected, 75)]
+        evidence = {"source": "detail_response", "path": "/pc/selection/decision/pack_detail", "httpStatus": 429}
+        rate_error = {"fatal": True, "reason": "BAIYING_RATE_LIMIT：百应商品详情触发频控",
+                      "diagnostics": {"stopEvidence": evidence}}
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail",
+                          side_effect=[{"categoryIds": []}, rate_error]) as read, \
+                patch.object(browser_cdp, "_cached_detail_payload",
+                             side_effect=lambda _ctx, pid: self.payload(pid)):
+            result = self.collect(rows)
+        self.assertEqual([call.args[2] for call in read.call_args_list], [first, limited])
+        self.assertCountEqual([row["productId"] for row in result["candidates"]], [first, list_verified])
+        enrichment = result["categoryEnrichment"]
+        self.assertEqual(enrichment["detailAttemptedProductIds"], [first])
+        self.assertEqual(enrichment["detailPendingProductIds"], [limited])
+        self.assertEqual(enrichment["deferredProductIds"], [limited, pending])
+        self.assertEqual(enrichment["detailRateLimitedProductId"], limited)
+        limited_entry = next(item for item in enrichment["detailReadDiagnostics"] if item["productId"] == limited)
+        self.assertEqual(limited_entry["stopEvidence"], evidence)
+
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail",
+                          return_value={"categoryIds": []}) as read, \
+                patch.object(browser_cdp, "_cached_detail_payload",
+                             side_effect=lambda _ctx, pid: self.payload(pid)):
+            resumed = self.collect(rows, skip=[first], deferred=[limited])
+        self.assertEqual([call.args[2] for call in read.call_args_list], [pending, limited])
+        self.assertCountEqual([row["productId"] for row in resumed["candidates"]], [pending, limited, list_verified])
+
+    def test_pool_detail_network_error_defers_one_product_and_continues(self):
+        next_product = str(int(self.product) + 1)
+        network_error = self.read_page([(200, {"code": 11001, "msg": "当前网络不稳定，请稍后再试"})])
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail",
+                          side_effect=[network_error, {"categoryIds": []}]) as read, \
+                patch.object(browser_cdp, "_cached_detail_payload",
+                             side_effect=lambda _context, pid: self.payload(pid) if pid == next_product else None):
+            result = self.collect([self.row(self.product), self.row(next_product)])
+        self.assertEqual([call.args[2] for call in read.call_args_list], [self.product, next_product])
+        self.assertEqual([row["productId"] for row in result["candidates"]], [next_product])
+        enrichment = result["categoryEnrichment"]
+        self.assertNotIn("detailRateLimitedProductId", enrichment)
+        self.assertEqual(enrichment["detailPendingProductIds"], [self.product])
+        evidence = next(item for item in enrichment["detailReadDiagnostics"] if item["productId"] == self.product)
+        self.assertEqual(evidence["stopEvidence"]["businessCode"], "11001")
+
+    def test_permission_error_still_stops_candidate_collection(self):
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={
+            "fatal": True, "reason": "ACCOUNT_PERMISSION：没有访问权限",
+        }):
+            with self.assertRaisesRegex(RuntimeError, "ACCOUNT_PERMISSION"):
+                self.collect([self.row(self.product)])
+
+    def test_temporary_failure_is_retryable_and_never_reuses_previous_payload(self):
+        row = self.row(self.product)
+        browser_cdp._cache_detail_payload(self.context, self.product, self.payload(self.product))
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={
+            "categoryIds": [], "reason": "导航失败",
+        }) as read:
+            result = self.collect([row, row])
+            self.assertEqual(read.call_count, 1)
+            self.assertEqual(result["candidates"], [])
+            saved = result["categoryEnrichment"]["detailAttemptedProductIds"]
+            self.assertEqual(saved, [])
+            with patch.object(browser_cdp, "_cached_detail_payload", return_value=self.payload(self.product)):
+                recovered = self.collect([row], saved)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual([c["productId"] for c in recovered["candidates"]], [self.product])
+            self.assertEqual(recovered["categoryEnrichment"]["detailAttemptedProductIds"], [self.product])
+
+    def test_fatal_detail_cannot_be_replaced_by_verified_source_category(self):
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={
+            "categoryIds": [], "reason": "ACCOUNT_SWITCH_CAPTCHA：安全验证", "fatal": True,
+        }) as read, patch.object(browser_cdp, "_cached_detail_payload") as cached:
+            with self.assertRaisesRegex(RuntimeError, "ACCOUNT_SWITCH_CAPTCHA"):
+                self.collect([self.row(self.product), self.row(str(int(self.product) + 1))])
+            read.assert_called_once()
+            cached.assert_not_called()
+
+    def read_page(self, replies, *, document=200, state="logged_in", prompt=""):
+        page = MagicMock()
+        page.is_closed.return_value = False
+        endpoint = "https://buyin.jinritemai.com/pc/selection/decision/pack_detail?product_id=" + self.product
+
+        def navigate(url, **kwargs):
+            page.url = url
+            for status, payload in replies:
+                request = MagicMock(resource_type="fetch", url=endpoint)
+                response = MagicMock(url=endpoint, status=status, request=request,
+                                     headers={"content-type": "application/json"})
+                response.json.return_value = payload
+                page.on.call_args.args[1](response)
+            return MagicMock(status=document)
+
+        page.goto.side_effect = navigate
+        with patch.object(browser_cdp, "_create_background_page", return_value=page), \
+                patch.object(browser_cdp, "_visible_baiying_prompt", return_value=(prompt, "")), \
+                patch.object(browser_cdp, "_login_page_state", return_value={"state": state, "message": state}), \
+                patch.object(browser_cdp, "DETAIL_CATEGORY_READ_TIMEOUT_SECONDS", 0.01):
+            result = browser_cdp._read_candidate_category_from_detail(
+                self.context, self.row(self.product), self.product, [])
+        page.goto.assert_called_once()
+        page.close.assert_called_once()
+        return result
+
+    def test_http_and_business_stops_override_matching_product(self):
+        good = self.payload(self.product)
+        for status, code, message, expected in (
+            (429, 0, "", "BAIYING_RATE_LIMIT"), (401, 0, "", "ACCOUNT_SWITCH_LOGIN"),
+            (200, 429, "", "BAIYING_RATE_LIMIT"),
+            (403, 0, "", "ACCOUNT_PERMISSION"), (200, -2, "用户未登录", "ACCOUNT_SWITCH_LOGIN"),
+            (200, 11001, "当前网络不稳定", "BAIYING_NETWORK_ERROR"),
+            (200, 11001, "请求频繁", "BAIYING_RATE_LIMIT"),
+            (200, 11001, "", "BAIYING_11001_UNCONFIRMED"),
+            (200, 1, "安全验证", "ACCOUNT_SWITCH_CAPTCHA"), (200, 1, "无权限", "ACCOUNT_PERMISSION"),
+        ):
+            with self.subTest(status=status, message=message):
+                result = self.read_page([(200, good), (status, {**good, "code": code, "msg": message})])
+                self.assertTrue(result.get("fatal"), result)
+                self.assertIn(expected, result["reason"])
+                self.assertIsNone(browser_cdp._cached_detail_payload(self.context, self.product))
+                evidence = result["diagnostics"]["stopEvidence"]
+                self.assertEqual(evidence["source"], "detail_response")
+                self.assertEqual(evidence["path"], "/pc/selection/decision/pack_detail")
+                self.assertEqual(evidence["httpStatus"], status)
+                self.assertEqual(evidence["businessCode"], str(code))
+
+    def test_ambiguous_detail_wording_does_not_trigger_rate_limit(self):
+        for message in ("限流和冷却说明", "未触发频控", "请求频繁提示配置", "当前网络不稳定，请稍后再试"):
+            with self.subTest(message=message):
+                result = self.read_page([(200, {"code": 10008, "msg": message})])
+                self.assertFalse(result.get("fatal"))
+                self.assertNotIn("stopEvidence", result["diagnostics"])
+                self.assertIsNone(browser_cdp._cached_detail_payload(self.context, self.product))
+
+        good = {**self.payload(self.product), "msg": "请求频繁"}
+        result = self.read_page([(200, good)])
+        self.assertFalse(result.get("fatal"))
+        self.assertEqual(browser_cdp._cached_detail_payload(self.context, self.product), good)
+
+    def test_explicit_detail_rate_limit_takes_priority_over_an_earlier_network_error(self):
+        result = self.read_page([(200, {"code": 11001, "msg": "当前网络不稳定"}), (429, {})])
+        self.assertIn("BAIYING_RATE_LIMIT", result["reason"])
+        self.assertEqual(result["diagnostics"]["stopEvidence"]["httpStatus"], 429)
+
+    def test_document_login_and_challenge_stop_even_with_valid_metrics(self):
+        for options, expected in (({"document": 429}, "BAIYING_RATE_LIMIT"),
+                                  ({"state": "login_required"}, "ACCOUNT_SWITCH_LOGIN"),
+                                  ({"prompt": "manual_verification"}, "ACCOUNT_SWITCH_CAPTCHA")):
+            with self.subTest(options=options):
+                result = self.read_page([(200, self.payload(self.product))], **options)
+                self.assertTrue(result.get("fatal"))
+                self.assertIn(expected, result["reason"])
+                self.assertIsNone(browser_cdp._cached_detail_payload(self.context, self.product))
+                if "document" in options:
+                    evidence = result["diagnostics"]["stopEvidence"]
+                    self.assertEqual(evidence["source"], "navigation_response")
+                    self.assertEqual(evidence["httpStatus"], 429)
+
+    def test_unconfirmed_or_wrong_detail_does_not_supply_metrics(self):
+        good = self.payload(self.product)
+        for payload in ({"data": good["data"]}, {**good, "code": 1234}, {**good, "msg": "网络错误"},
+                        self.payload(self.product + "5"),
+                        {"code": 0, "data": {**good["data"], "promotion_id": "999999999999"}}):
+            with self.subTest(keys=list(payload)):
+                result = self.read_page([(200, payload)])
+                self.assertFalse(result.get("fatal"))
+                self.assertIsNone(browser_cdp._cached_detail_payload(self.context, self.product))
+        self.read_page([(200, good)])
+        self.assertEqual(browser_cdp._cached_detail_payload(self.context, self.product), good)
+
+    def test_unverified_source_does_not_spend_a_detail_request(self):
+        row = self.row(self.product)
+        row["_sourceCategory"]["selectionConfirmed"] = False
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail") as read:
+            result = self.collect([row])
+        read.assert_not_called()
+        self.assertEqual(result["candidates"], [])
+        self.assertEqual(result["categoryEnrichment"]["detailReadProductIds"], [])
+
+    def test_partial_or_wrong_scale_evidence_stays_retryable(self):
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={"categoryIds": []}), \
+                patch.object(browser_cdp, "_cached_detail_payload", return_value=self.payload(self.product, 4.9)):
+            result = self.collect([self.row(self.product)])
+        self.assertFalse(result["candidates"])
+        self.assertEqual(result["categoryEnrichment"]["detailAttemptedProductIds"], [])
+        self.assertEqual(result["categoryEnrichment"]["detailPendingProductIds"], [self.product])
+
+    def test_offline_chrome_late_matching_response_and_stop_signals(self):
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if not chrome.is_file():
+            self.skipTest("本机未安装隔离浏览器")
+        with browser_cdp.sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=str(chrome), headless=True)
+            try:
+                for scenario, stop in (("late", ""), ("network", "BAIYING_NETWORK_ERROR"),
+                                       ("rate", "BAIYING_RATE_LIMIT"), ("visible_rate", "BAIYING_RATE_LIMIT"),
+                                       ("permission", "ACCOUNT_PERMISSION")):
+                    with self.subTest(scenario=scenario):
+                        context = browser.new_context(service_workers="block")
+                        calls = []
+                        html = """<meta charset="utf-8"><body>NOTICE</body><script>
+                        async function read(step) {
+                          await fetch('/pc/selection/decision/pack_detail?step=' + step);
+                        }
+                        read('first').then(() => {NEXT});</script>"""
+                        notice = {
+                            "permission": "没有访问权限", "visible_rate": "您的请求过于频繁，请稍后再试",
+                        }.get(scenario, "百应选品")
+                        html = html.replace("NOTICE", notice)
+                        html = html.replace("NEXT", "setTimeout(() => read('second'), 350);" if scenario == "late" else "")
+
+                        def route_request(route):
+                            if route.request.resource_type == "document":
+                                calls.append("document")
+                                route.fulfill(content_type="text/html", body=html)
+                            elif "/pc/selection/decision/pack_detail?" in route.request.url:
+                                step = route.request.url.split("step=")[-1]
+                                calls.append(step)
+                                if scenario == "rate":
+                                    route.fulfill(status=429, body="")
+                                elif scenario == "network":
+                                    route.fulfill(json={"code": 11001, "msg": "网络不稳定"})
+                                else:
+                                    wrong = scenario == "late" and step == "first"
+                                    route.fulfill(json=self.payload(self.product + "5" if wrong else self.product))
+                            else:
+                                route.abort()
+
+                        context.route("**/*", route_request)
+                        try:
+                            with patch.object(browser_cdp, "_create_background_page", side_effect=lambda ctx, _: ctx.new_page()):
+                                result = browser_cdp._read_candidate_category_from_detail(
+                                    context, self.row(self.product), self.product, [])
+                            cached = browser_cdp._cached_detail_payload(context, self.product)
+                            if stop:
+                                self.assertTrue(result.get("fatal"), result)
+                                self.assertIn(stop, result["reason"])
+                                self.assertIsNone(cached)
+                                self.assertEqual(calls, ["document", "first"])
+                                 if scenario == "visible_rate":
+                                     self.assertEqual(result["diagnostics"]["stopEvidence"]["source"], "visible_prompt")
+                            else:
+                                self.assertEqual(cached, self.payload(self.product))
+                                self.assertEqual(calls, ["document", "first", "second"])
+                            self.assertEqual(context.pages, [])
+                            print(f"隔离 Chrome {scenario} {calls}，结果 {stop or '精确商品匹配'}")
+                        finally:
+                            browser_cdp._DETAIL_PAYLOAD_CACHE.pop((id(context), self.product), None)
+                            context.close()
+            finally:
+                browser.close()
 
 
 class SelectionCandidateFilterTests(unittest.TestCase):
@@ -676,6 +1074,33 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertEqual([row["product_id"] for row in rows], ["1"])
         self.assertEqual(rows[0]["_categoryEvidence"]["categoryIds"], ["1", "102", "102__RC_CASCADER_SPLIT__303"])
         self.assertEqual(rows[0]["_sourceCategory"]["selectionConfirmed"], True)
+
+    def test_square_retains_previous_category_when_next_traffic_boost_click_fails(self):
+        page = MagicMock()
+        page.url = browser_cdp.BAIYING_SELECTION_SQUARE_SOURCE[1]
+        settings = self.settings(
+            _candidatePoolCollectOnly=True,
+            categoryTree=[
+                {"id": str(root), "children": [
+                    {"id": str(root * 100 + 1), "children": [{"id": str(root * 100 + 2)}]}
+                ]} for root in range(1, 4)
+            ],
+        )
+        error = RuntimeError("CATEGORY_FILTER_APPLY_FAILED：流量助推双选未完成。流量助推控件被遮挡或不可用，未点击")
+        payload = {"data": {"summary_promotions": [promotion_row("123456789", None, 18, 90)]}}
+        with patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")), \
+             patch.object(browser_cdp, "_apply_one_category_and_collect_candidates",
+                          side_effect=[{"candidates": []}, error]) as query, \
+             patch.object(browser_cdp, "_page_applied_filter_signature", return_value=""), \
+             patch.object(browser_cdp, "_get_cached_material_list", return_value=payload), \
+             patch.object(browser_cdp, "_scroll_selection_square_rows", return_value=([], [], False)):
+            rows, source = browser_cdp._collect_selection_square_rows(page, settings)
+
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual([row["product_id"] for row in rows], ["123456789"])
+        self.assertEqual(source["categoryTabNextOffset"], 1)
+        self.assertIn("1 个类目待补采", source["readError"])
+        self.assertIn("控件被遮挡", source["readError"])
 
     def test_material_list_login_business_error_is_recorded_separately(self):
         collector = browser_cdp._MaterialListCollector(self.settings())

@@ -53,6 +53,22 @@ const queryQuota = ref(10)
 const quotaNotice = ref('')
 const foundVideoUrls = computed(() => promotionVideos.value.map((video) => video.url))
 
+const queryTools = [
+  { id: 'quota', label: '额度与授权' },
+  { id: 'download', label: '下载与预览' },
+  { id: 'edit', label: '剪辑与字幕' },
+  { id: 'videos', label: '同款作品' },
+  { id: 'directory', label: '保存目录' },
+  { id: 'advanced', label: '高级工具' }
+] as const
+type QueryTool = typeof queryTools[number]['id']
+const openQueryTools = reactive(new Set<QueryTool>())
+
+function setQueryToolOpen(id: QueryTool, open: boolean): void {
+  if (open) openQueryTools.add(id)
+  else openQueryTools.delete(id)
+}
+
 watch(queryAccountId, async (accountId) => {
   if (accountId === null) return
   const result = await window.api.baiying.promotionQuota({ accountId })
@@ -120,6 +136,7 @@ const editSellingPoint = ref('')
 const editTrimStart = ref(0)
 const editTrimEnd = ref<number | string>('')
 const editBusy = ref(false)
+watch(editBusy, (busy) => setQueryToolOpen('edit', busy))
 const editProgress = ref(0)
 const editStatus = ref('')
 const editError = ref('')
@@ -1460,7 +1477,24 @@ onBeforeUnmount(() => {
 
 <template>
   <section class="query">
-    <header class="query-head"><h1>商品查询与下载</h1><span>输入商品 ID，下载百应同款带货作品视频</span></header>
+    <header class="query-head">
+      <div class="query-heading">
+        <h1>商品查询与下载</h1>
+        <span>输入商品 ID，下载百应同款带货作品视频</span>
+      </div>
+      <div class="query-tools" role="group" aria-label="商品查询工具">
+        <button
+          v-for="tool in queryTools"
+          :id="`query-tool-${tool.id}`"
+          :key="tool.id"
+          class="btn"
+          type="button"
+          :aria-controls="`query-panel-${tool.id}`"
+          :aria-expanded="openQueryTools.has(tool.id)"
+          @click="setQueryToolOpen(tool.id, !openQueryTools.has(tool.id))"
+        >{{ tool.label }}<template v-if="tool.id === 'videos'">（{{ foundVideoUrls.length }}）</template></button>
+      </div>
+    </header>
     <!-- ---------- 搜索区 ---------- -->
     <div class="search-bar">
       <label class="fld">
@@ -1483,8 +1517,7 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <details class="advanced-panel">
-      <summary>账号额度与千川授权设置</summary>
+    <section v-show="openQueryTools.has('quota')" id="query-panel-quota" class="advanced-panel" aria-labelledby="query-tool-quota">
     <div class="search-bar">
       <label class="fld">
         <span class="fld-label">选品账号（自动匹配）</span>
@@ -1499,7 +1532,7 @@ onBeforeUnmount(() => {
     </div>
 
     <QianchuanVideoQueryPanel />
-    </details>
+    </section>
 
     <!-- ---------- 真实数据标注 ---------- -->
     <p v-if="foundProduct" class="real-tag">商品信息来自百应缓存；{{ promotionVideos.length ? '视频已从账号百应「带货内容」核验' : '视频仍需在已登录百应账号中核验' }}</p>
@@ -1515,8 +1548,7 @@ onBeforeUnmount(() => {
     </div>
 
     <button v-if="queueRunning" class="btn danger" @click="cancelAll">取消当前下载</button>
-    <details class="advanced-panel">
-      <summary>重新下载、预览与保存位置</summary>
+    <section v-show="openQueryTools.has('download')" id="query-panel-download" class="advanced-panel" aria-labelledby="query-tool-download">
     <div class="action-bar">
       <button class="btn primary" :disabled="!foundVideoUrls.length || queueRunning" @click="downloadFound(queryDiagnosticId)">
         {{ queueRunning ? '队列运行中…' : `重新下载本次视频（${foundVideoUrls.length}）` }}
@@ -1525,11 +1557,10 @@ onBeforeUnmount(() => {
       <button class="btn" :disabled="!foundProduct" @click="videoPreview">视频预览</button>
       <button class="btn" @click="clearPreview">清空预览</button>
     </div>
-    </details>
+    </section>
 
     <!-- ---------- 本地视频自动剪辑 ---------- -->
-    <details class="advanced-panel" :open="editBusy || undefined">
-      <summary>视频剪辑与字幕（可选）</summary>
+    <section v-show="openQueryTools.has('edit')" id="query-panel-edit" class="advanced-panel" aria-labelledby="query-tool-edit">
     <section class="edit-panel">
       <div class="edit-heading">
         <div>
@@ -1582,11 +1613,10 @@ onBeforeUnmount(() => {
       <p v-if="editSubtitlePath" class="edit-subtitle-path">字幕文件：<span class="mono">{{ editSubtitlePath }}</span></p>
       <p class="edit-model-note">首次运行需联网下载约 500 MB 的中文语音模型，模型缓存在当前下载目录；后续识别可离线使用。</p>
     </section>
-    </details>
+    </section>
 
     <!-- ---------- 视频结果（仅展示该商品的同款带货作品） ---------- -->
-    <details class="advanced-panel">
-      <summary>查看同款带货作品（{{ foundVideoUrls.length }} 条）</summary>
+    <section v-show="openQueryTools.has('videos')" id="query-panel-videos" class="advanced-panel" aria-labelledby="query-tool-videos">
     <div class="table-wrap">
       <div ref="videoList" class="product-list-scroll" role="region" aria-label="商品视频搜索结果" tabindex="0">
       <table class="grid">
@@ -1622,18 +1652,16 @@ onBeforeUnmount(() => {
       </div>
       <ProductListPageSize label="商品视频搜索结果" v-bind="videoPage" @update:size="videoPagination.setSize" @update:page="videoPagination.setPage" />
     </div>
-    </details>
+    </section>
 
     <p v-if="dirNotice" class="notice">{{ dirNotice }}</p>
-    <details class="advanced-panel">
-      <summary>查看本地保存目录</summary>
+    <section v-show="openQueryTools.has('directory')" id="query-panel-directory" class="advanced-panel" aria-labelledby="query-tool-directory">
     <p class="dir-line">当前下载目录：<span class="mono">{{ downloadDir }}</span></p>
     <p v-if="queryAccountId !== null && foundProduct" class="dir-line">本商品自动分类目录：<span class="mono">{{ queryAccountDownloadPath || `${downloadDir}\\账号-${queryAccountId}` }}\{{ localDate() }}\{{ foundProduct.product_id }}</span></p>
-    </details>
+    </section>
 
     <!-- ---------- 百应批量抓取（T-15） ---------- -->
-    <details class="advanced-panel">
-      <summary>批量抓取、缓存与链接解析（高级工具）</summary>
+    <section v-show="openQueryTools.has('advanced')" id="query-panel-advanced" class="advanced-panel" aria-labelledby="query-tool-advanced">
     <div class="queue-panel">
       <div class="queue-head">
         <b>百应批量抓取</b>
@@ -1746,7 +1774,7 @@ onBeforeUnmount(() => {
         说明：支持抖音四类输入（分享短链/视频页链接/口令文本/视频ID），解析为无水印地址后自动批量下载到「抖音素材」目录；头条/小红书待 POC
       </p>
     </div>
-    </details>
+    </section>
 
     <!-- ---------- 下载任务队列（批量下载） ---------- -->
     <div class="queue-panel">
@@ -1867,15 +1895,25 @@ onBeforeUnmount(() => {
   flex-shrink: 0;
 }
 .advanced-panel { border: 1px solid var(--border); border-radius: var(--radius); background: #fff; }
-.advanced-panel > summary { padding: 10px 12px; cursor: pointer; color: var(--text); font-size: 12px; font-weight: 600; }
-.advanced-panel[open] > summary { border-bottom: 1px solid var(--border); }
-.advanced-panel > :not(summary) { margin: 10px 12px; }
+.advanced-panel > * { margin: 10px 12px; }
 .queue-options { margin-left: auto; position: relative; font-size: 12px; }
 .queue-options summary { cursor: pointer; color: var(--text-muted); }
 .queue-options > div { display: flex; gap: 10px; align-items: center; padding: 8px 0; }
-.query-head { display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
-.query-head h1 { margin: 0; color: var(--text); font-size: 18px; }
-.query-head span { color: var(--text-muted); font-size: 11px; }
+.query-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.query-heading, .query-tools { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+.query-heading { align-items: baseline; }
+.query-heading h1 { margin: 0; color: var(--text); font-size: 23px; letter-spacing: -.03em; }
+.query-heading span { color: var(--text-muted); font-size: 12px; }
+.query-tools .btn { padding-inline: 8px; white-space: nowrap; }
+.query-tools .btn[aria-expanded="true"] { border-color: var(--brand); color: var(--brand); }
 
 /* ---------- 搜索区 ---------- */
 .search-bar {
@@ -2723,10 +2761,6 @@ onBeforeUnmount(() => {
   }
 }
 .query { gap: 12px; padding: 16px; }
-.query-head { align-items: baseline; padding-bottom: 10px; }
-.query-head h1 { font-size: 23px; letter-spacing: -.03em; }
-.query-head span { font-size: 12px; }
-.advanced-panel > summary { padding: 10px 12px; font-size: 13px; }
 .btn { border-radius: var(--radius-control); }
 .product-card, .queue-panel, .edit-panel { border-radius: var(--radius); }
 .wm-modal { border-radius: 20px; box-shadow: var(--shadow-float); }

@@ -260,6 +260,100 @@ test('冷却恢复已启动时防重复，账号检查点失效时明确判过�
   assert.match(settingsViewSource, /renderer_auto_resume_retry_scheduled/)
 })
 
+test('结束后当前候选清空，普通新建从零显示，只有手选才导入历史池', () => {
+  const start = settingsViewSource.indexOf('function showSavedPoolCheckpoint(')
+  const end = settingsViewSource.indexOf('function showConfirmedPoolSave(', start)
+  assert.ok(start >= 0 && end > start)
+  const renderer = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const progress = { value: { count: 77 } }
+  const showCheckpoint = new Function('candidatePoolProgress', 'batchCandidatePoolFingerprint',
+    renderer + '\nreturn showSavedPoolCheckpoint')(progress, () => 'rules')
+  const settingsSnapshot = { candidateCollectorAccountIds: [4], candidatePoolTarget: 171 }
+  showCheckpoint({ batchId: 'history', state: 'abandoned', payload: { settingsSnapshot } })
+  assert.equal(progress.value, null)
+  showCheckpoint({ batchId: 'fresh', state: 'in_progress', payload: { settingsSnapshot } })
+  assert.equal(progress.value.count, 0)
+  assert.equal(progress.value.batchId, 'fresh')
+
+  const collectStart = settingsViewSource.indexOf('async function collectBatchCandidatePool(')
+  assert.ok(collectStart >= 0)
+  assert.match(settingsViewSource.slice(collectStart, collectStart + 1700),
+    /if \(snapshot && selectedSourceBatchId && !batch\.payload\.candidatePool\) \{\s*const reused = await runRecovery\(\['batch', 'pool-reuse'/)
+  assert.match(settingsViewSource, /const activeQuotaPool = computed\([\s\S]{0,170}state === 'abandoned' \? undefined/)
+  assert.match(settingsViewSource, /selectedLocalPoolBatchId\.value \? \{ candidatePoolReuseBatchId: selectedLocalPoolBatchId\.value \} : \{\}/)
+})
+
+test('准备批次时拒绝覆盖旧池，按引擎回执显示待恢复批次供结束', () => {
+  const refresh = settingsViewSource.indexOf("'batch', 'refresh-candidates', '--batch-id', batch.batchId")
+  const apply = settingsViewSource.indexOf('batch = requireRecoveryBatchResult(refreshed, batch.batchId)', refresh)
+  assert.ok(refresh >= 0 && apply > refresh)
+  const blocked = settingsViewSource.slice(refresh, apply)
+  assert.match(blocked, /typeof refreshed\.error === 'string' && refreshed\.batch/)
+  assert.match(blocked, /blocked\.state === 'needs_retry'[\s\S]*recoveryBatch\.value = blocked/)
+  assert.match(settingsViewSource, /recoveryBatch\?\.state === 'needs_retry'[^\n]+>结束上一批次/)
+  assert.match(settingsViewSource, /useAppRefresh\(async \(\) => \{[\s\S]{0,340}loadRecoveryStatus\(false\)/)
+})
+
+test('配额补采跳过旧零入池等待，同批可读来源优先，平台冷却到期才续', () => {
+  const start = settingsViewSource.indexOf('function candidatePoolResumeDelay(')
+  const end = settingsViewSource.indexOf('function scheduleCandidatePoolResume(', start)
+  assert.ok(start >= 0 && end > start)
+  const scheduler = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const resumeDelay = new Function(scheduler + '\nreturn candidatePoolResumeDelay')()
+  const now = Date.parse('2026-12-12T05:25:20Z')
+  const oldRetry = new Date(now + 20 * 60_000).toISOString()
+  const networkRetry = new Date(now + 5 * 60_000).toISOString()
+  const platformRetry = new Date(now + 60_000).toISOString()
+  const collector = {
+    ruleStates: {
+      hotSpot: { samePoolCount: 3, nextRetryAt: oldRetry },
+      allianceRank: { samePoolCount: 0, nextRetryAt: networkRetry },
+      selectionSquare: { samePoolCount: 0 }
+    }
+  }
+  const pool = {
+    mode: 'quota', collectorAccountIds: [4],
+    quotaRules: [
+      { id: 'hotSpot', target: 17 }, { id: 'allianceRank', target: 77 }, { id: 'selectionSquare', target: 77 }
+    ],
+    quotaProgress: [
+      { ruleId: 'hotSpot', deficit: 17 }, { ruleId: 'allianceRank', deficit: 77 },
+      { ruleId: 'selectionSquare', deficit: 0 }
+    ],
+    sourceState: { collectors: { '4': collector } }
+  }
+
+  assert.equal(resumeDelay(pool, NaN, false, now), 5_000)
+  collector.ruleStates.hotSpot.exhausted = true
+  assert.equal(resumeDelay(pool, NaN, false, now), 5 * 60_000)
+  collector.ruleStates.hotSpot.exhausted = false
+  collector.nextRetryAt = platformRetry
+  assert.equal(resumeDelay(pool, NaN, false, now), 60_000)
+  assert.equal(resumeDelay(pool, NaN, false, now + 60_000), 5_000)
+  delete collector.nextRetryAt
+  pool.sourceState.detailCooldownUntil = platformRetry
+  assert.equal(resumeDelay(pool, NaN, true, now), 60_000)
+})
+
+test('配额补采有待核验时继续轮转，完整复核后才判来源读尽', () => {
+  const start = settingsViewSource.indexOf('async function collectBatchCandidatePoolByQuota(')
+  const end = settingsViewSource.indexOf('async function collectBatchCandidatePool(', start)
+  assert.ok(start >= 0 && end > start)
+  const collector = settingsViewSource.slice(start, end)
+  assert.match(collector, /state\.nextRetryAt && state\.samePoolCount > 0/)
+  assert.match(collector, /!detailWorkPending && !sourceReadLimitReached/)
+  assert.match(collector, /deferredCategories\.length > 0 \|\| detailWorkPending\) \{\s*state\.samePoolCount = 0/)
+  assert.match(collector, /state\.exhausted = readComplete && state\.samePoolCount >= 2/)
+  assert.match(collector, /const shouldRetryRead = readFailed && !newlyAssignedCount && !reassignedCount && !offsetAdvanced/)
+  assert.match(collector, /state\.nextRetryAt = shouldRetryRead \? /)
+  assert.match(collector, /detailCooldownUntil = retryAt/)
+  assert.doesNotMatch(collector, /5 \* 2 \*\*/)
+})
+
 test('新建和恢复选品直接执行，登录校验与已保存的设置仍生效', () => {
   const start = settingsViewSource.indexOf('async function runSelectionBatch():')
   const end = settingsViewSource.indexOf('let selectionStartUserInitiated', start)

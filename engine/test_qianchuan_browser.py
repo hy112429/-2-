@@ -691,6 +691,230 @@ class QianchuanNoticeTests(unittest.TestCase):
         with patch.object(qc, "is_qianchuan_page", return_value=True):
             qc._check_page_gate(self.page, stage)
 
+    def run_upload_drawer_fixture(self, *, count=2, resume=False, receive_ids=True,
+                                  change_selection=False, enable_after_ms=800,
+                                  dialog_role=True, unexpected_file=False):
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        root = Path(temp_dir)
+        product_id = "1234567890123456789"
+        asset_dir = root / product_id
+        asset_dir.mkdir()
+        checkpoint = root / "checkpoint.db"
+        checkpoint.touch()
+        options = []
+        for index in range(1, count + 1):
+            asset_path = asset_dir / f"material-{index}.mp4"
+            asset_path.write_bytes(b"isolated file")
+            options.append(qc.UploadOptions(
+                root / qc.SHARED_PROFILE, 51040, 1, asset_path, f"TG-{index:024x}", root,
+                advertiser_id="123456789", product_id=product_id, account_id=1,
+                checkpoint_db=checkpoint, job_id=index, result_timeout_s=1,
+            ))
+        rows = "".join(f'<tr><td title="{item.asset_path.name}">{item.asset_path.name}</td>'
+                       '<td><span class="oc-upload-table-name-progress-success"></span></td></tr>'
+                       for item in options)
+        if unexpected_file:
+            rows += '<tr><td>other-batch.mp4</td><td>上传成功</td></tr>'
+        self.page.set_content(f"""
+          <button id="outside">确定</button>
+          <section id="upload" {'role="dialog"' if dialog_role else ''}>
+            <table>{rows}</table>
+            {'<input placeholder="素材名称">' if count == 1 else ''}
+            <footer><span id="selected">已选择 {count}/500</span><button id="confirm" disabled>确定</button></footer>
+          </section>
+          <script>
+            window.confirmClicks = [];
+            document.querySelector('#outside').onclick = () => window.confirmClicks.push('outside');
+            document.querySelector('#confirm').onclick = () => {{
+              window.confirmClicks.push('upload');
+              window.confirmedName = document.querySelector('input[placeholder="素材名称"]')?.value;
+              document.querySelector('#upload').remove();
+            }};
+          </script>
+        """)
+
+        def schedule_enable(*_args):
+            self.page.evaluate("""([delay, change, count]) => {
+              if (window.enableScheduled) return;
+              window.enableScheduled = true;
+              if (change) setTimeout(() => {
+                document.querySelector('#selected').textContent = '已选择 ' + (count - 1) + '/500';
+              }, 100);
+              if (delay !== null) setTimeout(() => {
+                document.querySelector('#confirm').disabled = false;
+              }, delay);
+            }""", [enable_after_ms, change_selection, count])
+
+        def hand_off(_page, paths, _timeout, mark_handoff):
+            self.assertEqual(paths, [item.asset_path for item in options])
+            mark_handoff()
+
+        # Let the upload and receipt code run against the isolated page.
+        # Substitute only profile discovery, the file picker, and the platform receipt.
+        guards = self.enterContext(patch.object(qc, "check_qianchuan_task_page"))
+        guard_calls_before_submit = 0 if resume else 1
+
+        def when_checked(*args):
+            if guards.call_count > guard_calls_before_submit:
+                schedule_enable(*args)
+
+        guards.side_effect = when_checked
+        self.enterContext(patch("playwright.sync_api.sync_playwright"))
+        self.enterContext(patch.object(qc, "read_verified_port", return_value=51040))
+        self.enterContext(patch.object(qc, "_upload_workbench", return_value=types.SimpleNamespace(
+            context=self.page.context)))
+        self.enterContext(patch.object(qc, "_claim_task_page", return_value=self.page))
+        self.enterContext(patch.object(qc, "_open_material_area"))
+        self.enterContext(patch.object(qc, "_check_page_gate"))
+        self.enterContext(patch.object(qc, "_choose_files", side_effect=hand_off))
+        self.enterContext(patch.object(qc, "_resume_saved_upload_panel", return_value=(self.page, options)))
+        self.enterContext(patch("qianchuan_upload.mark_batch_upload_handoff"))
+        self.enterContext(patch.object(qc, "_mark_upload_task_page"))
+        self.enterContext(patch.object(qc, "_finish_task_page"))
+        self.enterContext(patch.object(qc, "_save_evidence", side_effect=lambda _page, _options, result, **_: result))
+        receipts = {item.asset_path.name: f"material_{item.job_id}" for item in options} if receive_ids else {}
+        self.enterContext(patch.object(qc, "_batch_receipts", return_value=receipts))
+        self.enterContext(patch.object(qc, "_wait_confirmation", return_value=(
+            receipts.get(options[0].asset_path.name), None)))
+        return qc.upload_material_batch(options, fill_to_ten=resume, resume_saved_panel=resume)
+
+    def test_upload_drawer_waits_for_confirm_and_clicks_only_inside(self):
+        result = self.run_upload_drawer_fixture(dialog_role=False)
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["upload"])
+
+    def test_single_file_upload_keeps_verification_name_when_confirm_is_delayed(self):
+        result = self.run_upload_drawer_fixture(count=1)
+        self.assertEqual(result["status"], "succeeded", result)
+        self.assertTrue(result["items"][0]["verificationNameApplied"])
+        self.assertEqual(self.page.evaluate("window.confirmedName"), f"TG-{1:024x}")
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["upload"])
+
+    def test_upload_drawer_stops_when_it_contains_an_unexpected_file(self):
+        result = self.run_upload_drawer_fixture(unexpected_file=True)
+        self.assertEqual(result["status"], "needs_review", result)
+        self.assertIn("出现本轮以外的文件", result["reason"])
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), [])
+
+    def test_resumed_upload_drawer_waits_for_confirm_and_keeps_missing_receipts_pending(self):
+        result = self.run_upload_drawer_fixture(count=10, resume=True, receive_ids=False)
+        self.assertEqual(result["stage"], "verify", result)
+        self.assertTrue(all(item["status"] == "needs_review" and item["submitAttempted"]
+                            for item in result["items"]))
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["upload"])
+
+    def test_upload_drawer_stops_when_selection_changes_while_waiting(self):
+        result = self.run_upload_drawer_fixture(change_selection=True)
+        self.assertEqual(result["status"], "needs_review", result)
+        self.assertEqual(result["stage"], "submit", result)
+        self.assertIn("上传结果或选中数量发生变化", result["reason"])
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), [])
+        self.assertTrue(self.page.locator("#upload").is_visible())
+
+    def test_upload_drawer_keeps_panel_when_confirm_stays_disabled(self):
+        with patch.object(qc, "BATCH_CONFIRM_WAIT_S", 0.35):
+            result = self.run_upload_drawer_fixture(enable_after_ms=None)
+        self.assertEqual(result["status"], "needs_review", result)
+        self.assertEqual(result["stage"], "submit", result)
+        self.assertIn("确定按钮仍不可用", result["reason"])
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), [])
+        self.assertTrue(self.page.locator("#upload").is_visible())
+
+    def show_plan_video_drawer(self, *, selected_before=0, button_delay=500,
+                               refresh_delay=400, outside_confirm=False, change_selection=False,
+                               dialog_role=True):
+        self.page.set_content(f"""
+          <button id="add">添加视频</button>
+          <span id="total">视频 ({selected_before})</span>
+          {'<button id="outside">确定</button>' if outside_confirm else ''}
+          <section id="picker" {'role="dialog"' if dialog_role else ''} hidden>
+            <div>我的视频</div>
+            <div class="ovui-select">来源：</div>
+            <div>本地上传</div>
+            <div>抖音号主页素材</div>
+            <input placeholder="视频名称/ID搜索">
+            <div class="oc-create-material-card-wrapper" title="视频一"><span>视频一</span></div>
+            <div class="oc-create-material-card-wrapper" title="视频二"><span>视频二</span></div>
+            <footer><span id="selection">已选择 0/10</span><button id="confirm" disabled>确定</button></footer>
+          </section>
+          <script>
+            const picker = document.getElementById('picker');
+            const counter = document.getElementById('selection');
+            const confirm = document.getElementById('confirm');
+            let count = {selected_before};
+            let enableTimer;
+            window.confirmClicks = [];
+            document.getElementById('add').onclick = () => {{ picker.hidden = false; }};
+            if (document.getElementById('outside')) {{
+              document.getElementById('outside').onclick = () => window.confirmClicks.push('outside');
+            }}
+            for (const card of picker.querySelectorAll('.oc-create-material-card-wrapper')) {{
+              card.onclick = () => {{
+                count += 1;
+                counter.textContent = '已选择 ' + count + '/10';
+                clearTimeout(enableTimer);
+                const delay = {json.dumps(button_delay)};
+                confirm.disabled = delay !== 0;
+                if (delay !== null && delay !== 0) {{
+                  enableTimer = setTimeout(() => {{ confirm.disabled = false; }}, delay);
+                }}
+                if ({json.dumps(change_selection)}) {{
+                  setTimeout(() => {{ counter.textContent = '已选择 ' + (count - 1) + '/10'; }}, 150);
+                }}
+              }};
+            }}
+            confirm.onclick = () => {{
+              window.confirmClicks.push('picker');
+              picker.hidden = true;
+              const delay = {json.dumps(refresh_delay)};
+              if (delay !== null) setTimeout(() => {{
+                document.getElementById('total').textContent = '视频（' + count + '）';
+              }}, delay);
+            }};
+          </script>
+        """)
+
+    def test_plan_video_drawer_waits_for_single_confirm_to_enable(self):
+        from qianchuan_plan_browser import video_drawer
+
+        self.show_plan_video_drawer(refresh_delay=0)
+        self.assertTrue(video_drawer(self.page, "my_video", "视频一", "", 1))
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["picker"])
+
+    def test_plan_video_drawer_confirms_batch_inside_the_picker_only(self):
+        from qianchuan_plan_browser import video_drawer_batch
+
+        self.show_plan_video_drawer(selected_before=1, outside_confirm=True, dialog_role=False)
+        materials = [("11111111", "视频一"), ("22222222", "视频二")]
+        self.assertEqual(video_drawer_batch(self.page, materials, 1), (["11111111", "22222222"], []))
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["picker"])
+
+    def test_plan_video_drawer_waits_for_plan_count_after_confirm(self):
+        from qianchuan_plan_browser import video_drawer
+
+        self.show_plan_video_drawer(button_delay=0)
+        self.assertTrue(video_drawer(self.page, "my_video", "视频一", "", 1))
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["picker"])
+
+    def test_plan_video_drawer_stops_if_selection_changes_before_click(self):
+        from qianchuan_plan_browser import video_drawer
+
+        self.show_plan_video_drawer(change_selection=True)
+        with self.assertRaisesRegex(qc.UploadStopped, "选中数量已变化"):
+            video_drawer(self.page, "my_video", "视频一", "", 1)
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), [])
+        self.assertTrue(self.page.locator("#picker").is_visible())
+
+    def test_plan_video_drawer_does_not_repeat_click_when_plan_count_is_missing(self):
+        from qianchuan_plan_browser import video_drawer
+
+        self.show_plan_video_drawer(button_delay=0, refresh_delay=None)
+        with patch("qianchuan_plan_browser.PLAN_VIDEO_COUNT_WAIT_MS", 500):
+            with self.assertRaisesRegex(qc.UploadStopped, "未回读到计划中的 1 条视频") as error:
+                video_drawer(self.page, "my_video", "视频一", "", 1)
+        self.assertEqual(error.exception.stage, "video_confirm")
+        self.assertEqual(self.page.evaluate("window.confirmClicks"), ["picker"])
+
     def test_page_gate_closes_notice_then_continues(self):
         self.show_notice()
         self.run_page_gate()

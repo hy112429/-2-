@@ -8,6 +8,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 import selection_recovery
@@ -345,6 +346,57 @@ class SelectionRecoveryTests(unittest.TestCase):
     def test_abandon_rejects_active_or_running_batch(self):
         with self.assertRaisesRegex(ValueError, "仅允许结束 needs_retry"):
             selection_recovery.abandon_batch(self.connection, "batch-a", "过时批次")
+
+    def test_new_pool_starts_empty_unless_history_is_explicitly_selected(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        snapshot = {"candidatePoolTarget": 2, "candidateCollectorAccountIds": [11]}
+        payload = {"settingsSnapshot": snapshot, "accounts": [{"id": 11, "name": "测试账号"}]}
+        product = {"productId": "3856971732535607580", "commodityId": "3856971732535607581",
+                   "title": "吹风机", "categoryStatus": "source_level", "sourceCategoryIds": ["1"]}
+        captured_at = datetime.now(timezone.utc).isoformat()
+        selection_recovery.create_batch(self.connection, "history", payload)
+        selection_recovery.save_candidate_pool(self.connection, "history", {
+            "target": 2, "collectorAccountIds": [11], "collectorAccountId": 11,
+            "filterFingerprint": "rules", "capturedAt": captured_at, "rows": [product],
+            "sourceState": {"collectors": {"11": {"tabOffsets": {"selectionSquare": 5}}}},
+        })
+        current_payload = {**payload, "settingsSnapshot": {**snapshot, "candidateCollectorAccountIds": [11, 12]}}
+        selection_recovery.update_account(self.connection, "history", 11, {
+            "state": "in_progress", "stage": "candidate_fetch",
+        })
+        with self.assertRaises(selection_recovery.CandidatePoolSettingsConflict) as active_conflict:
+            selection_recovery.refresh_candidate_fetch_batch(self.connection, "history", current_payload)
+        self.assertIsNone(active_conflict.exception.batch)
+        self.assertEqual(selection_recovery.latest_incomplete_batch(self.connection)["state"], "in_progress")
+
+        selection_recovery.update_account(self.connection, "history", 11, {"state": "queued", "stage": "queued"})
+        with self.assertRaises(selection_recovery.CandidatePoolSettingsConflict) as idle_conflict:
+            selection_recovery.refresh_candidate_fetch_batch(self.connection, "history", current_payload)
+        blocked = idle_conflict.exception.batch
+        self.assertEqual(blocked["state"], "needs_retry")
+        self.assertEqual(blocked["payload"]["settingsSnapshot"], snapshot)
+        self.assertEqual(len(blocked["payload"]["candidatePool"]["rows"]), 1)
+        ended = selection_recovery.abandon_batch(self.connection, "history", "确认从零新建")
+        self.assertEqual(len(ended["payload"]["candidatePool"]["rows"]), 1)
+
+        selection_recovery.create_batch(self.connection, "fresh", current_payload)
+        self.assertEqual(selection_recovery.reuse_candidate_pool(self.connection, "fresh", "rules"),
+                         {"count": 0, "reason": "no_history_pool_selected"})
+        fresh_payload = selection_recovery.latest_incomplete_batch(self.connection)["payload"]
+        self.assertNotIn("candidatePool", fresh_payload)
+        self.assertNotIn("candidatePoolReuseHints", fresh_payload)
+        self.assertEqual(fresh_payload["settingsSnapshot"]["candidateCollectorAccountIds"], [11, 12])
+
+        selection_recovery.update_batch(self.connection, "fresh", "needs_retry")
+        selection_recovery.abandon_batch(self.connection, "fresh", "验证手选历史池")
+        selection_recovery.create_batch(self.connection, "manual", {**payload, "candidatePoolReuseBatchId": "history"})
+        imported = selection_recovery.reuse_candidate_pool(self.connection, "manual", "rules", "history")
+        self.assertEqual(imported["count"], 1)
+        self.assertEqual(imported["sourceBatchIds"], ["history"])
+        self.assertEqual(imported["importedCount"], 1)
+        pool = selection_recovery.latest_incomplete_batch(self.connection)["payload"]["candidatePool"]
+        self.assertEqual(pool["rows"][0]["reusedFromBatchId"], "history")
+        self.assertEqual(pool["sourceState"]["collectors"], {})
 
 
 if __name__ == "__main__":

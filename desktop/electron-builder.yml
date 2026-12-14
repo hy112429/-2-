@@ -57,7 +57,7 @@ win:
   executableName: touguang-client
 
 nsis:
-  include: build/legacy-cleanup.nsh
+  deleteAppDataOnUninstall: false  # 普通卸载保留客户端数据
   oneClick: false          # 使用向导安装，提供安装目录选择页
   perMachine: false        # 当前 Windows 用户安装，不要求管理员权限
   allowToChangeInstallationDirectory: true

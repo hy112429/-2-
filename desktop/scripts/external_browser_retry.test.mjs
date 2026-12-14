@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { test } from 'node:test'
+import { EventEmitter, once } from 'node:events'
+import { PassThrough } from 'node:stream'
 import ts from 'typescript'
 
 const require = createRequire(import.meta.url)
@@ -75,6 +77,228 @@ test('Windows 客户端退出时按进程树清理桥接 Python，但不结束 C
   })
   assert.equal(bridgeProcessTreeTermination('win32', undefined), null)
   assert.equal(bridgeProcessTreeTermination('linux', 1234), null)
+})
+
+function selectionBridgeFixture() {
+  const timers = new Map()
+  const children = []
+  const events = new EventEmitter()
+  const options = { profileKey: 'account-1' }
+  const kills = []
+  const spawn = (command, args) => {
+    if (command === 'taskkill') {
+      kills.push(Number(args[1]))
+      return Object.assign(new EventEmitter(), { unref() {} })
+    }
+    assert.equal(args[1], 'watch')
+    const child = Object.assign(new EventEmitter(), {
+      pid: 100 + children.length, exitCode: null,
+      stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+      kill() { kills.push(child.pid) },
+      emitLine(data) { child.stdout.write(JSON.stringify(data) + '\n') },
+      finish() { child.exitCode = 1; child.emit('exit', 1); child.emit('close', 1) }
+    })
+    children.push(child)
+    child.stdin.on('data', (line) => events.emit('command', child, JSON.parse(line)))
+    queueMicrotask(() => child.emitLine({ type: 'ready' }))
+    return child
+  }
+  const client = loadBrowserModule((name) => {
+    if (name === 'fs') return { existsSync: () => true, mkdirSync() {}, readFileSync: () => '50000' }
+    if (name === 'child_process') return { spawn }
+    return localRequire(name)
+  }, {
+    fetch: async () => ({ ok: true, json: async () => ({ webSocketDebuggerUrl: 'ws://127.0.0.1:50000' }) }),
+    setTimeout: (fn, ms) => { const key = {}; timers.set(key, { fn, ms }); return key },
+    clearTimeout: (key) => timers.delete(key)
+  })
+  const fire = (ms) => {
+    const entry = [...timers].find(([, timer]) => timer.ms === ms)
+    assert.ok(entry, '未找到定时器 ' + ms)
+    timers.delete(entry[0])
+    entry[1].fn()
+  }
+  const run = (data = { previewOnly: true }, progress) =>
+    client.commandManagedBrowser('run-selection', data, options, progress)
+  return { run, next: () => once(events, 'command'), children, kills, fire, timers,
+    close: () => client.closeManagedAccountBrowser(options) }
+}
+
+test('只读连接卡住先等桥接退出，再重试一次，第二次失败显示卡点', async () => {
+  const f = selectionBridgeFixture()
+  const first = f.next()
+  const result = f.run()
+  const [child, command] = await first
+  child.emitLine({ id: command.id, type: 'progress', stage: '检查百应选品标签' })
+  f.fire(600_000)
+  assert.deepEqual(f.kills, [child.pid])
+  child.emitLine({ id: command.id, type: 'result', ok: true })
+  await assert.rejects(f.close(), /仍有执行中的操作/)
+  assert.equal(f.children.length, 1)
+  const second = f.next()
+  child.finish()
+  const [retry, request] = await second
+  assert.equal(request.previewOnly, true)
+  retry.emitLine({ id: request.id, type: 'progress', stage: '创建百应选品后台页' })
+  f.fire(600_000)
+  retry.finish()
+  await assert.rejects(result, /重连一次.*创建百应选品后台页/)
+  assert.deepEqual(f.kills, [child.pid, retry.pid])
+  assert.equal(f.children.length, 2)
+  assert.equal(f.timers.size, 0)
+})
+
+test('同一账号只读重连后返回新桥接结果，原筛选和来源游标不变', async () => {
+  const f = selectionBridgeFixture()
+  const sent = f.next()
+  const settings = { _candidatePoolCollectOnly: true, _sourceCategoryTabOffsets: { hotSpot: 3 } }
+  const progress = []
+  const result = f.run({ previewOnly: true, settings }, (item) => progress.push(item))
+  const [child] = await sent
+  f.fire(600_000)
+  const next = f.next()
+  child.finish()
+  const [retry, command] = await next
+  assert.deepEqual(command.settings, settings)
+  assert.equal(progress.at(-1).stage, '重新连接百应选品页')
+  retry.emitLine({ type: 'result', id: command.id, ok: true, candidateCount: 3 })
+  assert.equal((await result).candidateCount, 3)
+  assert.deepEqual(f.kills, [child.pid])
+  assert.equal(f.timers.size, 0)
+})
+
+test('只读选品每次超时都先回收该次命令登记的标签，再决定是否重试', async () => {
+  const f = selectionBridgeFixture()
+  const first = f.next()
+  const result = f.run()
+  const [child, command] = await first
+  const targetId = '1'.repeat(32)
+  const retryTargetId = '2'.repeat(32)
+  child.emitLine({ id: 'other-command', type: 'selection-tab', targetId: '3'.repeat(32) })
+  child.emitLine({ id: command.id, type: 'selection-tab', targetId: 'invalid' })
+  child.emitLine({ id: command.id, type: 'selection-tab', targetId })
+  f.fire(600_000)
+  const cleanup = f.next()
+  child.finish()
+  const [nextChild, cleanupCommand] = await cleanup
+  assert.equal(cleanupCommand.action, 'cleanup-selection-tabs')
+  assert.deepEqual(cleanupCommand.targetIds, [targetId])
+
+  const retried = f.next()
+  nextChild.emitLine({ id: cleanupCommand.id, type: 'result', ok: true, retainedTargetIds: [] })
+  const [retryChild, retry] = await retried
+  assert.equal(retryChild, nextChild)
+  assert.equal(retry.action, 'run-selection')
+  retryChild.emitLine({ id: retry.id, type: 'selection-tab', targetId: retryTargetId })
+  f.fire(600_000)
+  const lastCleanup = f.next()
+  retryChild.finish()
+  const [cleanupChild, cleanupRetryCommand] = await lastCleanup
+  assert.equal(cleanupRetryCommand.action, 'cleanup-selection-tabs')
+  assert.deepEqual(cleanupRetryCommand.targetIds, [retryTargetId])
+  cleanupChild.emitLine({ id: cleanupRetryCommand.id, type: 'result', ok: true, retainedTargetIds: [] })
+  await assert.rejects(result, /只读选品已重连一次/)
+  assert.deepEqual(f.kills, [child.pid, retryChild.pid])
+  assert.equal(f.timers.size, 0)
+})
+
+test('超时诊断需保留已登记页面时不重放选品命令', async () => {
+  const f = selectionBridgeFixture()
+  const first = f.next()
+  const result = f.run()
+  const [child, command] = await first
+  const targetId = 'a'.repeat(32)
+  child.emitLine({ id: command.id, type: 'selection-tab', targetId })
+  f.fire(600_000)
+  const cleanup = f.next()
+  child.finish()
+  const [nextChild, cleanupCommand] = await cleanup
+  assert.equal(cleanupCommand.action, 'cleanup-selection-tabs')
+  const commandsAfterCleanup = []
+  nextChild.stdin.on('data', (line) => commandsAfterCleanup.push(JSON.parse(line)))
+  nextChild.emitLine({ id: cleanupCommand.id, type: 'result', ok: true, retainedTargetIds: [targetId] })
+  await assert.rejects(result, /有选品标签需核查，已保留原页面/)
+  assert.deepEqual(commandsAfterCleanup, [])
+  assert.equal(f.timers.size, 0)
+})
+
+test('正式消费超时仍保留已尝试商品，不进入只读重放', async () => {
+  const f = selectionBridgeFixture()
+  const sent = f.next()
+  const result = f.run({
+    previewOnly: false, settings: { _poolConsumerOnly: true, _visibleSourcesOnly: true },
+    selectedIndexes: [0, 1], candidateSnapshot: [{ cardIndex: 0, productId: '1' }, { cardIndex: 1, productId: '2' }]
+  })
+  const [child, { id }] = await sent
+  for (const phase of ['ready', 'started', 'attempting']) {
+    child.emitLine({ type: 'selection-checkpoint', id, phase, productId: '1' })
+  }
+  f.fire(600_000)
+  child.finish()
+  const response = await result
+  assert.equal(response.poolConsumerTimedOut, true)
+  assert.equal(response.completed[0].cartAttempted, true)
+  assert.equal(response.completed[0].cartAdded, false)
+  assert.deepEqual(response.preCartUntouchedProductIds, ['2'])
+  assert.equal(f.children.length, 1)
+})
+
+test('只读选品从发出命令起使用交接版固定时限，阶段变化不重设计时', async () => {
+  const f = selectionBridgeFixture()
+  const sent = f.next()
+  const result = f.run()
+  const [child, { id }] = await sent
+  const report = (stage, index) => child.emitLine({ id, type: 'progress', stage, index, total: 209 })
+  const timer = () => [...f.timers.keys()][0]
+  const start = timer()
+  assert.equal(f.timers.get(start).ms, 600_000)
+  for (const [stage, index] of [
+    ['检查百应选品标签'], ['创建百应选品后台页'], ['读取优先选品来源'],
+    ['打开百应选品广场'], ['只读核验候选条件', 11], ['只读核验候选条件', 12]
+  ]) {
+    report(stage, index)
+    assert.equal(timer(), start)
+    assert.equal(f.timers.get(start).ms, 600_000)
+  }
+  assert.ok([...f.timers.values()].every(({ ms }) => ms > 61_000))
+  child.emitLine({ type: 'result', id, ok: true, candidateCount: 2 })
+  assert.equal((await result).candidateCount, 2)
+  assert.equal(f.timers.size, 0)
+  assert.deepEqual(f.kills, [])
+})
+
+test('只读超时无法确认桥接退出时不重放、不关闭浏览器', async () => {
+  const f = selectionBridgeFixture()
+  const sent = f.next()
+  const result = f.run()
+  const [child] = await sent
+  f.fire(600_000)
+  f.fire(10_000)
+  await assert.rejects(result, /尚未确认选品桥接退出/)
+  await assert.rejects(f.run(), /等待超时的选品桥接退出/)
+  await assert.rejects(f.close(), /仍有执行中的操作/)
+  assert.equal(f.children.length, 1)
+  child.finish()
+})
+
+test('桥接上另有加车请求时不结束进程，也不自动重放', async () => {
+  const f = selectionBridgeFixture()
+  const sent = f.next()
+  const result = f.run()
+  const [child, read] = await sent
+  const next = f.next()
+  const cart = f.run({ previewOnly: false })
+  const [, action] = await next
+  f.fire(600_000)
+  await assert.rejects(result, /浏览器还有其他请求/)
+  child.emitLine({ type: 'progress', id: read.id, stage: '只读核验候选条件', index: 1, total: 5 })
+  child.emitLine({ type: 'result', id: read.id, ok: true })
+  f.fire(600_000)
+  await assert.rejects(cart, /操作超时/)
+  assert.equal(action.previewOnly, false)
+  assert.deepEqual(f.kills, [])
+  assert.equal(f.children.length, 1)
+  assert.equal(f.timers.size, 0)
 })
 
 function browserCloseFixture({ onConnect, onCloseCommand, onProbe } = {}) {

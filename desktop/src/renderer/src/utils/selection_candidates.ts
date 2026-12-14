@@ -2,6 +2,7 @@ export interface SelectionCandidateRankInput {
   productId: string
   leafCategoryId?: string
   categoryIds?: string[]
+  sourceCategoryIds?: string[]
   categoryStatus?: string
   unifiedScore?: number | null
   analysisScore?: number | null
@@ -41,10 +42,13 @@ export function selectionFilterFingerprint(settings: Record<string, unknown>): s
     ? settings.filters as Record<string, unknown> : {}
   return JSON.stringify(stable({
     sources: {
+      ...sources,
       hotSpotEnabled: sources.hotSpotEnabled !== false,
       allianceRankEnabled: sources.allianceRankEnabled !== false,
+      selectionSquareEnabled: sources.selectionSquareEnabled !== false,
       priority: Array.isArray(sources.priority) ? sources.priority : []
     },
+    searchKeyword: String(settings.searchKeyword ?? '').trim(),
     selectionMode: settings.selectionMode ?? 'general',
     categoryMode: settings.categoryMode ?? 'auto',
     categorySelection: settings.categorySelection ?? {},
@@ -63,21 +67,38 @@ export function selectionPoolVisibilityFingerprint(profilePath?: string): string
   return String(profilePath ?? '').trim().replace(/[\\/]+/g, '\\').replace(/[\\]+$/, '').toLowerCase()
 }
 
+function validCategoryId(value: string): boolean {
+  return typeof value === 'string' && /^\d+(?:__RC_CASCADER_SPLIT__\d+)*$/.test(value) &&
+    value.split('__RC_CASCADER_SPLIT__').every((part) => Number(part) > 0)
+}
+
 export function candidateLeafCategoryId(candidate: SelectionCandidateRankInput): string {
   if (candidate.categoryStatus === 'unknown' || candidate.categoryStatus === 'ambiguous') return ''
-  const path = candidate.categoryIds?.map((value) => String(value).trim()) ?? []
-  if (path.length !== 3 || path.some((value) => !/^\d+(?:__RC_CASCADER_SPLIT__\d+)*$/.test(value) ||
-    value.split('__RC_CASCADER_SPLIT__').some((part) => Number(part) <= 0))) return ''
+  const path = Array.isArray(candidate.categoryIds) ? candidate.categoryIds.map(value => String(value).trim()) : []
+  if (path.length !== 3 || !path.every(validCategoryId)) return ''
   const explicit = String(candidate.leafCategoryId ?? '').trim()
   return explicit && explicit !== path[2] ? '' : path[2]
+}
+
+// 引擎已按本次设置核对来源筛选及排除分支。来源路径只用于核验，不能填作商品末级类目。
+function hasVerifiedSourceCategory(candidate: SelectionCandidateRankInput, leafId: string): boolean {
+  if (candidate.categoryStatus !== 'source_level' && !(candidate.categoryStatus === 'known' && leafId)) return false
+  const source = candidate.sourceCategoryIds
+  if (!Array.isArray(source) || source.length < 1 || source.length > 3 || !source.every(validCategoryId)) return false
+  const product = candidate.categoryIds ?? []
+  if (!Array.isArray(product) || product.length > 3 || !product.every(validCategoryId)) return false
+  if (candidate.leafCategoryId && !leafId) return false
+  return source.every((id, index) => index >= product.length ||
+    id.split('__RC_CASCADER_SPLIT__').at(-1) === product[index].split('__RC_CASCADER_SPLIT__').at(-1))
 }
 
 export function filterCandidatesByRegistry<T extends SelectionCandidateRankInput>(
   rows: T[],
   snapshot: SelectionRegistrySnapshot,
-  allowUnknownCategory = false,
-  enforceCategoryUniqueness = true
+  selectionMode: 'general' | 'category' = 'category',
+  deferCategoryToConsumer = false
 ): { eligible: T[]; excluded: Array<{ candidate: T; reason: string }> } {
+  const enforceCategoryUniqueness = selectionMode === 'category'
   const usedProducts = new Set(snapshot.usedProductIds.map(String))
   const usedCategories = new Set(snapshot.accountUsedCategoryIds.map(String))
   const eligible: T[] = []
@@ -88,7 +109,9 @@ export function filterCandidatesByRegistry<T extends SelectionCandidateRankInput
       excluded.push({ candidate, reason: '来源数据缺少商品 ID' })
     } else if (usedProducts.has(candidate.productId)) {
       excluded.push({ candidate, reason: '商品 ID 已在全账号池登记' })
-    } else if (!categoryId && !allowUnknownCategory) {
+    } else if (!deferCategoryToConsumer && selectionMode === 'general' && !hasVerifiedSourceCategory(candidate, categoryId)) {
+      excluded.push({ candidate, reason: '通用模式下来源类目未核实或与商品类目冲突' })
+    } else if (!deferCategoryToConsumer && enforceCategoryUniqueness && !categoryId) {
       excluded.push({ candidate, reason: '品类模式下来源数据缺少三级类目 ID' })
     } else if (enforceCategoryUniqueness && categoryId && usedCategories.has(categoryId)) {
       excluded.push({ candidate, reason: '该账号历史或本轮已使用此末级类目' })
@@ -168,19 +191,20 @@ export interface UnifiedCandidateScoreInput extends SelectionCandidateRankInput 
   dataMetrics?: Record<string, number | null | undefined>
   trendKnown?: boolean
   trendStatus?: string
+  analysisReasons?: string[]
   hotOrRankBoost?: number
   businessPriorityBoost?: number
 }
 
-const UNIFIED_METRIC_WEIGHTS: Record<string, number> = {
-  salesAmount: 0.23,
-  salesCount: 0.18,
-  conversionRate: 0.18,
-  views: 0.09,
-  commissionRate: 0.09,
-  experienceScore: 0.08,
-  trend: 0.15
-}
+const UNIFIED_METRICS = [
+  { key: 'salesAmount', weight: 0.23, label: '销售额' },
+  { key: 'salesCount', weight: 0.18, label: '销量' },
+  { key: 'conversionRate', weight: 0.18, label: '转化率' },
+  { key: 'views', weight: 0.09, label: '浏览量' },
+  { key: 'commissionRate', weight: 0.09, label: '佣金率' },
+  { key: 'experienceScore', weight: 0.08, label: '体验分' },
+  { key: 'trend', weight: 0.15, label: '趋势走势' }
+]
 
 function finiteMetric(value: unknown): number | null {
   const parsed = Number(value)
@@ -189,7 +213,8 @@ function finiteMetric(value: unknown): number | null {
 
 /** 在给定候选池之间用同一套百分位权重计算分数；正式批次传入全部账号候选池。 */
 export function scoreUnifiedCandidatePools<T extends UnifiedCandidateScoreInput>(
-  pools: ReadonlyMap<number, readonly T[]>
+  pools: ReadonlyMap<number, readonly T[]>,
+  trendPreferenceFor?: (accountId: number) => unknown
 ): Map<number, T[]> {
   const uniqueById = new Map<string, T>()
   for (const rows of pools.values()) {
@@ -220,7 +245,8 @@ export function scoreUnifiedCandidatePools<T extends UnifiedCandidateScoreInput>
     }
   }
   const valuesByMetric = new Map<string, number[]>()
-  for (const metric of Object.keys(UNIFIED_METRIC_WEIGHTS).filter((key) => key !== 'trend')) {
+  for (const { key: metric } of UNIFIED_METRICS) {
+    if (metric === 'trend') continue
     valuesByMetric.set(metric, [...uniqueById.values()]
       .map((candidate) => finiteMetric(candidate.dataMetrics?.[metric]))
       .filter((value): value is number => value !== null))
@@ -234,27 +260,36 @@ export function scoreUnifiedCandidatePools<T extends UnifiedCandidateScoreInput>
 
   const result = new Map<number, T[]>()
   for (const [accountId, rows] of pools) {
+    const useTrend = (trendPreferenceFor?.(accountId) ?? '上升优先') === '上升优先'
+    const metrics = UNIFIED_METRICS.filter(({ key }) => useTrend || key !== 'trend')
     result.set(accountId, rows.map((candidate) => {
       const canonical = uniqueById.get(candidate.productId) ?? candidate
       let weighted = 0
       let weightUsed = 0
-      let metricCount = 0
-      for (const [metric, weight] of Object.entries(UNIFIED_METRIC_WEIGHTS)) {
-        if (metric === 'trend') {
-          if (canonical.trendKnown !== true) continue
-          const status = String(canonical.trendStatus ?? '')
+      const missing: typeof UNIFIED_METRICS = []
+      let trendReason = ''
+      for (const metric of metrics) {
+        const { key, weight } = metric
+        if (key === 'trend') {
+          if (canonical.trendKnown !== true) {
+            missing.push(metric)
+            continue
+          }
+          const status = canonical.trendStatus
           weighted += (status === 'rising' ? 100 : status === 'flat' ? 50 : 0) * weight
-          weightUsed += weight
-          metricCount += 1
-          continue
+          trendReason = status === 'rising' ? '走势上升' : status === 'flat' ? '走势持平' : '走势下降'
+        } else {
+          const value = finiteMetric(canonical.dataMetrics?.[key])
+          if (value === null) {
+            missing.push(metric)
+            continue
+          }
+          weighted += percentile(value, valuesByMetric.get(key) ?? []) * weight
         }
-        const value = finiteMetric(canonical.dataMetrics?.[metric])
-        if (value === null) continue
-        weighted += percentile(value, valuesByMetric.get(metric) ?? []) * weight
         weightUsed += weight
-        metricCount += 1
       }
-      const coverage = metricCount / Object.keys(UNIFIED_METRIC_WEIGHTS).length
+      const metricCount = metrics.length - missing.length
+      const coverage = metricCount / metrics.length
       const raw = weightUsed ? weighted / weightUsed : 0
       const sourceSet = new Set(canonical.sources ?? [])
       const boost = Math.min(10, (sourceSet.has('hotSpot') ? 5 : 0) + (sourceSet.has('allianceRank') ? 5 : 0))
@@ -264,20 +299,26 @@ export function scoreUnifiedCandidatePools<T extends UnifiedCandidateScoreInput>
       const commissionRate = finiteMetric(canonical.dataMetrics?.commissionRate)
       const commissionBoost = commissionRate !== null && commissionRate >= 20 ? 4 : 0
       const experienceScore = finiteMetric(canonical.dataMetrics?.experienceScore)
-      const experienceBoost = experienceScore !== null && experienceScore >= 4.6 ? 3 : 0
+      // 4.6 是五分制推荐线，百分制仍参与同类指标排名，不套用此奖励。
+      const experienceBoost = experienceScore !== null && experienceScore >= 4.6 && experienceScore <= 5 ? 3 : 0
       const businessPriorityBoost = Number((poolPriorityBoost + commissionBoost + experienceBoost).toFixed(1))
       const unifiedScore = Number(Math.min(100, raw * coverage + boost + businessPriorityBoost).toFixed(1))
-      const previousReasons = Array.isArray((candidate as T & { analysisReasons?: string[] }).analysisReasons)
-        ? (candidate as T & { analysisReasons: string[] }).analysisReasons
+      const previousReasons = Array.isArray(candidate.analysisReasons)
+        ? candidate.analysisReasons
           .filter((reason) =>
             !reason.startsWith('候选内综合评分') &&
             !reason.startsWith('跨账号统一评分') &&
             !reason.startsWith('经营建议加权：') &&
+            !reason.startsWith('热点/联盟参考加权 +') &&
+            !reason.startsWith('未提供实测指标：') &&
+            !/^走势(上升|持平|下降)$/.test(reason) &&
             reason !== '热点/榜单来源优先'
           )
         : []
       const unifiedReasons = [
-        `跨账号统一评分 ${unifiedScore}/100（统一候选池相对分 ${raw.toFixed(1)}，覆盖 ${metricCount}/${Object.keys(UNIFIED_METRIC_WEIGHTS).length} 项）`,
+        `跨账号统一评分 ${unifiedScore}/100（统一候选池相对分 ${raw.toFixed(1)}，覆盖 ${metricCount}/${metrics.length} 项）`,
+        ...(missing.length ? [`未提供实测指标：${missing.map(metric => metric.label).join('、')}`] : []),
+        ...(trendReason ? [trendReason] : []),
         ...(boost ? [`热点/联盟参考加权 +${boost}`] : []),
         ...(poolPriorityBoost ? [`经营建议加权：选品池优先级第 ${poolPriorityIndex! + 1} 位 +${poolPriorityBoost}`] : []),
         ...(commissionBoost ? [`经营建议加权：佣金率 ${commissionRate}% 达到推荐线 20%，+${commissionBoost}`] : []),
@@ -290,11 +331,31 @@ export function scoreUnifiedCandidatePools<T extends UnifiedCandidateScoreInput>
         hotOrRankBoost: boost,
         businessPriorityBoost,
         unifiedScore,
+        analysisCoverage: metricCount,
+        analysisMetricCount: metrics.length,
+        analysisMissingMetrics: missing.map(metric => metric.key),
         analysisReasons: unifiedReasons
       }
     }))
   }
   return result
+}
+
+/** 检查点按 cardIndex 定位原商品。新增行只在现有最大索引之后编号。 */
+export function newRefillCandidates<T extends { productId: string; cardIndex: number }>(
+  existing: readonly T[],
+  incoming: readonly T[]
+): T[] {
+  const known = new Set(existing.map(row => String(row.productId ?? '').trim()))
+  let nextIndex = Math.max(-1, ...existing.map(row => row.cardIndex)) + 1
+  const added: T[] = []
+  for (const row of incoming) {
+    const productId = String(row.productId ?? '').trim()
+    if (!productId || known.has(productId)) continue
+    known.add(productId)
+    added.push({ ...row, productId, cardIndex: nextIndex++ })
+  }
+  return added
 }
 
 function stableRandomUnit(value: string): number {

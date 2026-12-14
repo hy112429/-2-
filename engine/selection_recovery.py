@@ -395,16 +395,16 @@ def configured_pool_platform_filters(settings: Dict[str, Any]) -> dict[str, list
 def _pool_number(value: Any) -> Optional[float]:
     if value is None or isinstance(value, bool):
         return None
-    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([千万元亿%％]?)\s*", str(value).replace(",", ""))
+    match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*([千万元亿%％wW]?)\s*", str(value).replace(",", ""))
     if not match:
         return None
-    number = float(match[1]) * {"千": 1000, "万": 10000, "亿": 100000000}.get(match[2], 1)
+    number = float(match[1]) * {"千": 1000, "万": 10000, "w": 10000, "W": 10000, "亿": 100000000}.get(match[2], 1)
     return number if math.isfinite(number) else None
 
 
 def _pool_metric_range(option: str) -> Optional[tuple[float, float]]:
     option = re.sub(r"\s+", "", option)
-    comparison = re.fullmatch(r"(≥|>=|>|≤|<=|<)?([\d,.]+[千万元亿%％分]?)(以上|以下)?", option)
+    comparison = re.fullmatch(r"(≥|>=|>|≤|<=|<)?([\d,.]+[千万元亿%％分wW]?)(以上|以下)?", option)
     if comparison:
         prefix, value, suffix = comparison.groups()
         boundary = _pool_number(value.removesuffix("分"))
@@ -437,6 +437,10 @@ def match_candidate_pool_filters(
     tags = set(item for item in tags if isinstance(item, str)) if isinstance(tags, list) else set()
     failed: list[str] = []
     missing: list[str] = []
+    if settings.get("poolFallback") is False:
+        priority = settings.get("poolPriority") or []
+        if not tags.intersection(priority):
+            missing.append("未核实优先商品类型，已关闭其他商品补足")
     for label, options in configured_pool_platform_filters(settings).items():
         display = " / ".join(options)
         actual = _pool_number(data.get(POOL_FILTER_METRICS.get(label, "")))
@@ -833,6 +837,12 @@ def save_candidate_pool(
                 if rule_id in rule_targets and isinstance(rule_state, dict)
             } if isinstance(collector.get("ruleStates"), dict) else {},
         }
+        deferred_details = collector.get("deferredDetailIds")
+        if isinstance(deferred_details, list):
+            clean_collectors[str(account_id)]["deferredDetailIds"] = list(dict.fromkeys(
+                str(product_id) for product_id in deferred_details
+                if type(product_id) in {str, int} and str(product_id).isdigit() and len(str(product_id)) <= 20
+            ))[-2000:]
         next_rule_index = collector.get("nextQuotaRuleIndex")
         if type(next_rule_index) is int and 0 <= next_rule_index < len(rule_targets):
             clean_collectors[str(account_id)]["nextQuotaRuleIndex"] = next_rule_index
@@ -862,6 +872,8 @@ def save_candidate_pool(
         "sourceState": {
             "autoResumeAllowed": state.get("autoResumeAllowed") is not False,
             "collectors": clean_collectors,
+            **({"detailCooldownUntil": state["detailCooldownUntil"][:40]}
+               if isinstance(state.get("detailCooldownUntil"), str) and state["detailCooldownUntil"] else {}),
         },
         "status": "ready" if (all(item["deficit"] == 0 for item in quota_progress) if mode == "quota" else len(by_product) >= target) else "collecting",
         "capturedAt": str(value.get("capturedAt") or now_text())[:40],
@@ -1146,7 +1158,7 @@ def _reuse_manual_candidate_pool(
 def reuse_candidate_pool(
     connection: sqlite3.Connection, batch_id: str, fingerprint: Any, source_batch_id: str = ""
 ) -> Dict[str, Any]:
-    """手选时只复用该历史池，普通批次可合并本机旧候选。"""
+    """只导入显式选中的历史池。"""
     if not isinstance(fingerprint, str) or not fingerprint or len(fingerprint) > 100_000:
         raise ValueError("候选池复用缺少有效的筛选指纹")
     current_row = connection.execute(
@@ -1162,9 +1174,8 @@ def reuse_candidate_pool(
     if saved_source_id and source_batch_id and source_batch_id != saved_source_id:
         raise ValueError("手选候选池来源与当前批次检查点不一致")
     source_batch_id = saved_source_id or source_batch_id
-    existing = current.get("candidatePool")
-    if isinstance(existing, dict) and not source_batch_id:
-        return {"count": 0, "reason": "current_pool_exists"}
+    if not source_batch_id:
+        return {"count": 0, "reason": "no_history_pool_selected"}
     settings = current.get("settingsSnapshot")
     if not isinstance(settings, dict):
         raise ValueError("候选池复用的目标批次缺少设置快照")
@@ -1176,138 +1187,18 @@ def reuse_candidate_pool(
     mode = settings.get("candidatePoolMode", "total")
     if mode not in {"total", "quota"}:
         raise ValueError("候选池复用的模式无效")
-    current_time = datetime.now(timezone.utc)
-    earliest = current_time - timedelta(hours=24)
-    comparable_fields = (
-        ("sources", "thresholds", "filters", "bannedWords", "excludedCategorySelection")
-        if mode == "quota" else
-        ("sources", "thresholds", "filters", "bannedWords", "selectionMode", "categoryMode",
-         "categorySelection", "excludedCategorySelection", "candidatePoolMode", "candidatePoolQuotas")
+    selected = connection.execute(
+        "SELECT batch_id,payload_json FROM selection_run_batches WHERE batch_id=? AND batch_id<>?",
+        (source_batch_id, batch_id),
+    ).fetchone()
+    selected_payload = decode_json(selected["payload_json"], {}) if selected else None
+    selected_pool = selected_payload.get("candidatePool") if isinstance(selected_payload, dict) else None
+    if (not isinstance(selected_pool, dict) or selected_pool.get("status") not in {"ready", "collecting"} or
+            not isinstance(selected_pool.get("rows"), list)):
+        return {"count": 0, "reason": "selected_pool_unavailable"}
+    return _reuse_manual_candidate_pool(
+        connection, batch_id, current, current_row["payload_json"], selected_pool, source_batch_id, fingerprint,
     )
-    if source_batch_id:
-        selected = connection.execute(
-            "SELECT batch_id,payload_json FROM selection_run_batches WHERE batch_id=? AND batch_id<>?",
-            (source_batch_id, batch_id),
-        ).fetchone()
-        selected_payload = decode_json(selected["payload_json"], {}) if selected else None
-        selected_pool = selected_payload.get("candidatePool") if isinstance(selected_payload, dict) else None
-        if (not isinstance(selected_pool, dict) or selected_pool.get("status") not in {"ready", "collecting"} or
-                not isinstance(selected_pool.get("rows"), list)):
-            return {"count": 0, "reason": "selected_pool_unavailable"}
-        return _reuse_manual_candidate_pool(
-            connection, batch_id, current, current_row["payload_json"], selected_pool, source_batch_id, fingerprint,
-        )
-    historical_rows = connection.execute(
-        "SELECT batch_id,payload_json FROM selection_run_batches "
-        "WHERE batch_id<>? AND payload_json LIKE '%\"candidatePool\"%' "
-        "ORDER BY updated_at DESC", (batch_id,),
-    ).fetchall()
-    rule_targets = {
-        str(rule.get("id")): rule.get("target")
-        for rule in settings.get("candidatePoolQuotas", []) if isinstance(rule, dict)
-    } if mode == "quota" else {}
-    rule_counts = {rule_id: 0 for rule_id in rule_targets}
-    direct_rows: list[dict[str, Any]] = []
-    recheck_ids: list[str] = []
-    seen_ids: set[str] = set()
-    source_batches: list[str] = []
-    target = int(settings.get("candidatePoolTarget") or 0)
-    history_candidates: list[tuple[datetime, dict[str, Any], bool, bool, str]] = []
-    for historical in historical_rows:
-        previous = decode_json(historical["payload_json"], {})
-        if not isinstance(previous, dict):
-            continue
-        old_pool = previous.get("candidatePool")
-        old_settings = previous.get("settingsSnapshot")
-        if not isinstance(old_pool, dict) or not isinstance(old_settings, dict):
-            continue
-        if old_pool.get("status") not in {"ready", "collecting"}:
-            continue
-        old_rows = old_pool.get("rows")
-        if not isinstance(old_rows, list):
-            continue
-        pending_rows = old_pool.get("revalidationRows") if isinstance(old_pool.get("revalidationRows"), list) else []
-        same_rules = (
-            old_pool.get("filterFingerprint") == fingerprint and old_pool.get("mode", "total") == mode and
-            all(settings.get(field) == old_settings.get(field) for field in comparable_fields) and
-            settings.get("categoryTree") == old_settings.get("categoryTree") and
-            old_pool.get("collectorAccountIds") == collector_ids and
-            _same_collector_profiles(current, previous, collector_ids)
-        )
-        for candidate, is_pending in ([(item, False) for item in old_rows] +
-                                      [(item, True) for item in pending_rows]):
-            if not isinstance(candidate, dict):
-                continue
-            captured = _candidate_captured_at(candidate.get("capturedAt"))
-            history_candidates.append((captured or datetime.min.replace(tzinfo=timezone.utc),
-                                       candidate, is_pending, same_rules, historical["batch_id"]))
-    history_candidates.sort(key=lambda entry: entry[0], reverse=True)
-    for captured, candidate, is_pending, same_rules, source_id in history_candidates:
-        product_id = str(candidate.get("productId") or "").strip()
-        if not product_id.isdigit() or product_id in seen_ids:
-            continue
-        seen_ids.add(product_id)
-        if source_id not in source_batches:
-            source_batches.append(source_id)
-        source_path = candidate.get("sourceCategoryIds")
-        path_confirmed = isinstance(source_path, list) and 1 <= len(source_path) <= 3 and not any(
-            _pool_category_id(part) in {"", "0"} for part in source_path
-        ) and candidate.get("categoryStatus") in {"source_level", "known"}
-        direct = (not is_pending and same_rules and captured is not None and
-                  earliest <= captured <= current_time and path_confirmed and len(direct_rows) < target)
-        if direct and fingerprint.startswith(POOL_FILTER_VERSION):
-            failed, missing = match_candidate_pool_filters(candidate, settings)
-            direct = not failed and not missing
-        if direct and mode == "quota":
-            rule_id = str(candidate.get("quotaRuleId") or "")
-            rule_target = rule_targets.get(rule_id)
-            direct = isinstance(rule_target, int) and rule_counts.get(rule_id, 0) < rule_target
-        if direct:
-            if mode == "quota":
-                rule_id = str(candidate["quotaRuleId"])
-                rule_counts[rule_id] += 1
-            direct_rows.append({**candidate, "reusedFromBatchId": source_id})
-        elif len(recheck_ids) < 2000:
-            recheck_ids.append(product_id)
-    if not direct_rows and not recheck_ids:
-        return {"count": 0, "reason": "no_saved_pool_items"}
-    # 重核线索必须先随批次落盘；即使随后采集进程中断，下次仍能优先核对旧 ID。
-    current["candidatePoolReuseHints"] = recheck_ids
-    with connection:
-        connection.execute(
-            "UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=?",
-            (json.dumps(current, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id),
-        )
-    validation_error = ""
-    if direct_rows:
-        value = {
-            "target": settings.get("candidatePoolTarget"),
-            "mode": mode,
-            "quotaRules": settings.get("candidatePoolQuotas") if mode == "quota" else [],
-            "quotaTransfers": [],
-            "collectorAccountIds": collector_ids,
-            "collectorAccountId": collector_ids[0],
-            "filterFingerprint": fingerprint,
-            "capturedAt": current_time.isoformat(),
-            "rows": direct_rows,
-            "sourceState": {"collectors": {}},
-        }
-        try:
-            saved = save_candidate_pool(connection, batch_id, value)
-            return {"count": saved["count"], "status": saved["status"],
-                    "recheckCount": len(recheck_ids), "sourceBatchIds": source_batches}
-        except ValueError as cause:
-            # 旧版来源路径不满足当前保存规则时，保留旧 ID 等待当前来源重核。
-            validation_error = str(cause)[:240]
-            recheck_ids = list(dict.fromkeys([*recheck_ids, *(str(item["productId"]) for item in direct_rows)]))[:2000]
-            current["candidatePoolReuseHints"] = recheck_ids
-            with connection:
-                connection.execute(
-                    "UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=?",
-                    (json.dumps(current, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id),
-                )
-    return {"count": 0, "status": "collecting", "recheckCount": len(recheck_ids),
-            "sourceBatchIds": source_batches, "detail": validation_error}
 
 
 def latest_incomplete_batch(connection: sqlite3.Connection) -> Optional[Dict[str, Any]]:
@@ -2316,6 +2207,12 @@ def abandon_batch(connection: sqlite3.Connection, batch_id: str, reason: str) ->
     return batch_dict(connection, updated)
 
 
+class CandidatePoolSettingsConflict(ValueError):
+    def __init__(self, batch: Optional[Dict[str, Any]]):
+        super().__init__("当前未完成批次已有候选，无法替换筛选条件或采集账号。结束该批次后，普通新建将从 0 开始采集。")
+        self.batch = batch
+
+
 def refresh_candidate_fetch_batch(
     connection: sqlite3.Connection, batch_id: str, payload: Any
 ) -> Dict[str, Any]:
@@ -2336,6 +2233,7 @@ def refresh_candidate_fetch_batch(
         "sources", "thresholds", "filters", "bannedWords", "selectionMode", "categoryMode",
         "categorySelection", "excludedCategorySelection", "candidatePoolMode", "candidatePoolQuotas",
         "candidatePoolTarget", "candidateCollectorAccountIds", "categoryTree",
+        "poolFallback", "poolPriority", "searchKeyword",
     )
     collector_ids = old_settings.get("candidateCollectorAccountIds") if isinstance(old_settings, dict) else None
     same_pool_inputs = (
@@ -2343,8 +2241,6 @@ def refresh_candidate_fetch_batch(
         all(old_settings.get(field) == new_settings.get(field) for field in pool_fields) and
         isinstance(collector_ids, list) and _same_collector_profiles(payload, previous_payload, collector_ids)
     )
-    if isinstance(previous_pool, dict) and (previous_pool.get("rows") or previous_pool.get("revalidationRows")) and not same_pool_inputs:
-        raise ValueError("原批次已有候选商品；筛选条件或采集账号资料变化时不能覆盖原池，请结束旧批次后新建批次重核已存 ID")
     requested_accounts = payload.get("accounts", [])
     if not isinstance(previous_accounts, list) or not isinstance(requested_accounts, list):
         raise ValueError("批次账号快照无效，不能刷新")
@@ -2367,6 +2263,22 @@ def refresh_candidate_fetch_batch(
             value = decode_json(account[column], None)
             if value:
                 raise ValueError("任务已保存候选或执行结果，不能刷新原批次设置")
+
+    if isinstance(previous_pool, dict) and (previous_pool.get("rows") or previous_pool.get("revalidationRows")) and not same_pool_inputs:
+        # 准备阶段拒绝改写旧池时，只有检查点未变化且没有账号在执行，才让该批次可结束。
+        with connection:
+            connection.execute(
+                "UPDATE selection_run_batches SET state = 'needs_retry', updated_at = ? "
+                "WHERE batch_id = ? AND state = 'in_progress' AND updated_at = ? AND payload_json = ? "
+                "AND NOT EXISTS (SELECT 1 FROM selection_run_accounts WHERE batch_id = ? AND state = 'in_progress')",
+                (now_text(), batch_id, row["updated_at"], row["payload_json"], batch_id),
+            )
+            blocked = connection.execute(
+                "SELECT * FROM selection_run_batches WHERE batch_id = ? AND state = 'needs_retry' AND payload_json = ? "
+                "AND NOT EXISTS (SELECT 1 FROM selection_run_accounts WHERE batch_id = ? AND state = 'in_progress')",
+                (batch_id, row["payload_json"], batch_id),
+            ).fetchone()
+        raise CandidatePoolSettingsConflict(batch_dict(connection, blocked) if blocked else None)
 
     refreshed_payload = dict(payload)
     if previous_payload.get("candidatePoolReuseBatchId"):
@@ -2772,7 +2684,10 @@ def main() -> int:
                 return emit({"batch": create_batch(connection, args.batch_id, payload)})
             if args.command == "batch" and args.action == "refresh-candidates":
                 payload = json.load(sys.stdin)
-                return emit({"batch": refresh_candidate_fetch_batch(connection, args.batch_id, payload)})
+                try:
+                    return emit({"batch": refresh_candidate_fetch_batch(connection, args.batch_id, payload)})
+                except CandidatePoolSettingsConflict as error:
+                    return emit({"error": str(error), "batch": error.batch}, 1)
             if args.command == "batch" and args.action == "pool-save":
                 payload = json.load(sys.stdin)
                 return emit({"pool": save_candidate_pool(connection, args.batch_id, payload)})

@@ -35,6 +35,7 @@ interface BridgeSession {
     reject: (error: Error) => void
     onProgress?: (value: ManagedBrowserProgress) => void
     onSelectionCheckpoint?: (value: Record<string, unknown>) => void
+    onSelectionTab?: (targetId: string) => void
   }>
   stoppingSelection?: boolean
   ready: boolean
@@ -289,6 +290,13 @@ function parseBridgeLine(line: string, session: BridgeSession, readyResolve: (va
     session.pending.get(String(payload['id'] ?? ''))?.onSelectionCheckpoint?.(payload)
     return
   }
+  if (payload['type'] === 'selection-tab') {
+    const targetId = payload['targetId']
+    if (typeof targetId === 'string' && /^[a-f0-9]{32}$/i.test(targetId)) {
+      session.pending.get(String(payload['id'] ?? ''))?.onSelectionTab?.(targetId)
+    }
+    return
+  }
   if (payload['type'] === 'progress') {
     const id = String(payload['id'] ?? '')
     const pending = session.pending.get(id)
@@ -531,6 +539,13 @@ async function getSession(profilePath: string): Promise<BridgeSession> {
   }
 }
 
+// 仅在只读任务独占的桥接已确认退出后构造，不能凭错误文案重放命令。
+class ReadOnlySelectionBridgeStopped extends Error {
+  constructor(message: string, readonly targetIds: string[]) {
+    super(message)
+  }
+}
+
 async function sendManagedCommand(
   profilePath: string,
   action: string,
@@ -545,8 +560,28 @@ async function sendManagedCommand(
       return { session, result }
     } catch (error) {
       lastError = error
-      const disconnected = isBrowserDisconnectedError(error)
-      if (!disconnected) throw error
+      if (error instanceof ReadOnlySelectionBridgeStopped) {
+        if (error.targetIds.length && await readActivePort(profilePath) === session.port) {
+          try {
+            const cleanupSession = await getSession(profilePath)
+            const cleanup = cleanupSession.port === session.port
+              ? await sendBridgeCommand(cleanupSession, 'cleanup-selection-tabs', { targetIds: error.targetIds })
+              : { retainedTargetIds: [] }
+            if (!Array.isArray(cleanup['retainedTargetIds'])) {
+              throw new Error('选品标签回收未确认')
+            }
+            if (cleanup['retainedTargetIds'].length) {
+              throw new Error('有选品标签需核查，已保留原页面')
+            }
+          } catch (cleanupError) {
+            throw new Error(`${error.message}；${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`)
+          }
+        }
+        if (attempt > 0) throw new Error(`只读选品已重连一次，仍未完成。请求失败：${error.message}`)
+        onProgress?.({ stage: '重新连接百应选品页', message: `${error.message}，正在重试一次` })
+        continue
+      }
+      if (!isBrowserDisconnectedError(error)) throw error
       // 断线后桥接上下文已不可信；先释放旧连接，避免后续命令继续复用失效会话。
       retireSession(profilePath, session)
       const retryData = prepareManagedBrowserRetry(action, data)
@@ -596,6 +631,7 @@ function sendBridgeCommand(
   }
   const id = `cdp-${++bridgeSequence}`
   const settings = data['settings'] as Record<string, unknown> | undefined
+  const readOnlySelection = action === 'run-selection' && data['previewOnly'] === true
   const poolSelection = action === 'run-selection' && data['previewOnly'] !== true &&
     data['recoverExistingCart'] !== true && settings?._poolConsumerOnly === true && settings?._visibleSourcesOnly === true
   const selectedIndexes = new Set(poolSelection && Array.isArray(data['selectedIndexes']) ? data['selectedIndexes'] : [])
@@ -614,6 +650,7 @@ function sendBridgeCommand(
     const started = new Set<string>()
     const attempted = new Set<string>()
     const results = new Map<string, Record<string, unknown>>()
+    const selectionTargetIds = new Set<string>()
     let checkpointReady = false
     let stopping = false
     let timer: ReturnType<typeof setTimeout>
@@ -622,20 +659,32 @@ function sendBridgeCommand(
       clearTimeout(timer)
       timer = setTimeout(onTimeout, duration)
     }
+    let lastStage = ''
+    const onReadProgress = (progress: ManagedBrowserProgress): void => {
+      if (stopping) return
+      lastStage = progress.stage
+      onProgress?.(progress)
+    }
     const onTimeout = (): void => {
-      const error = new Error(`Chrome 操作超时（${action}）`)
-      if (!poolSelection) {
+      const stage = readOnlySelection ? `，停在${lastStage || '等待选品桥接响应'}` : ''
+      const error = new Error(`Chrome 操作超时（${action}）${stage}`)
+      if (!poolSelection && !readOnlySelection) {
         session.pending.delete(id)
         rejectPromise(error)
         return
       }
       // Keep the command pending until it exits. A second command on the same bridge may have side effects.
       if (session.pending.size !== 1) {
+        stopping = true
         rejectPromise(new Error(`${error.message}；浏览器还有其他请求，尚未确认选品已停止`))
         return
       }
       stopping = true
       void stopTimedOutSelectionBridge(session).then((stopped) => {
+        if (readOnlySelection && stopped) {
+          rejectPromise(new ReadOnlySelectionBridgeStopped(`${error.message}，只读桥接已退出`, [...selectionTargetIds]))
+          return
+        }
         if (!stopped || !checkpointReady) {
           rejectPromise(new Error(`${error.message}；${stopped ? '桥接已退出，缺少逐商品检查点' : '尚未确认选品桥接退出'}`))
           return
@@ -669,7 +718,8 @@ function sendBridgeCommand(
         clearTimeout(timer)
         if (!stopping) rejectPromise(error)
       },
-      onProgress,
+      onProgress: readOnlySelection ? onReadProgress : onProgress,
+      onSelectionTab: readOnlySelection ? (targetId) => selectionTargetIds.add(targetId) : undefined,
       onSelectionCheckpoint: poolSelection ? (payload) => {
         if (payload['phase'] === 'ready') {
           checkpointReady = true

@@ -11,7 +11,9 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from playwright.sync_api import expect, sync_playwright, TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import Error as PlaywrightError
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import expect, sync_playwright
 
 from qianchuan_plan import (
     COST_MODE, SCALE_MODE, SMART_SOURCE, UPLOAD_SOURCES, _account_target_snapshot,
@@ -469,12 +471,66 @@ def select_material_product(page, product_id: str):
         raise UploadStopped("素材所属商品尚未选中", stage="video")
 
 
+_VIDEO_DRAWER_COUNT = re.compile(r"^已选择\s*\d+\s*/\s*\d+\s*[:：]?$")
+_PLAN_VIDEO_COUNT = re.compile(r"^视频\s*[(（]\s*\d+\s*[)）]$")
+PLAN_VIDEO_COUNT_WAIT_MS = 10_000
+
+
+def _video_selection_panel(page, tab):
+    # 选材抽屉有时没有 dialog 标签；用页签、来源筛选和选中计数界定抽屉。
+    return tab.locator("xpath=ancestor::*[not(self::body or self::html)]").filter(
+        has=page.locator(".ovui-select").filter(has_text="来源："),
+    ).filter(has=page.get_by_text(_VIDEO_DRAWER_COUNT).filter(visible=True)).last
+
+
+def _video_selected_pattern(count: int) -> re.Pattern[str]:
+    return re.compile(rf"^已选择\s*{count}\s*/\s*\d+\s*[:：]?$")
+
+
+def _wait_video_selection_count(panel, expected: int):
+    counter = panel.get_by_text(_VIDEO_DRAWER_COUNT).filter(visible=True)
+    try:
+        expect(counter).to_have_text(_video_selected_pattern(expected), timeout=5_000)
+    except (AssertionError, PlaywrightError) as error:
+        raise UploadStopped(f"未核对到选材抽屉中已选择 {expected} 条视频", stage="video_confirm") from error
+    return counter
+
+
+def _confirm_video_selection(page, panel, tab, selected_count: int, plan_count: int):
+    counter = _wait_video_selection_count(panel, selected_count)
+    button = panel.get_by_role("button", name="确定", exact=True).filter(visible=True)
+    try:
+        expect(button).to_be_enabled(timeout=8_000)
+    except (AssertionError, PlaywrightError) as error:
+        raise UploadStopped("选材抽屉没有唯一可用的确定按钮，已保留当前选择", stage="video_confirm") from error
+    try:
+        count_matches = counter.count() == 1 and _video_selected_pattern(selected_count).fullmatch(
+            counter.inner_text(timeout=1_000).strip()
+        )
+    except PlaywrightError:
+        count_matches = False
+    if not count_matches:
+        raise UploadStopped("选材抽屉的选中数量已变化，已停在确定前", stage="video_confirm")
+    try:
+        button.click(timeout=8_000)
+    except PlaywrightError as error:
+        raise UploadStopped("选材确认结果待核查，请核对计划中的视频", stage="video_confirm") from error
+    try:
+        tab.wait_for(state="hidden", timeout=PLAN_VIDEO_COUNT_WAIT_MS)
+        total = page.get_by_text(_PLAN_VIDEO_COUNT).filter(visible=True)
+        expected_total = re.compile(rf"^视频\s*[(（]\s*{plan_count}\s*[)）]$")
+        expect(total).to_have_text(expected_total, timeout=PLAN_VIDEO_COUNT_WAIT_MS)
+    except (AssertionError, PlaywrightError) as error:
+        raise UploadStopped(f"已点击选材确定，未回读到计划中的 {plan_count} 条视频，请核对当前页面",
+                            stage="video_confirm") from error
+
+
 def video_drawer(page, source: str, search_term: str, remote_id: str,
                  required_count: int, allow_missing: bool = False) -> bool:
     exact(page, "添加视频").click(timeout=8_000)
     tab = page.get_by_text("我的视频", exact=True)
     tab.first.wait_for(state="visible", timeout=10_000)
-    one(tab, "我的视频页签")
+    tab = one(tab, "我的视频页签")
     page.get_by_text("来源", exact=False).first.wait_for(state="visible", timeout=10_000)
     one(page.locator(".ovui-select").filter(has_text="来源："), "素材来源筛选").click(timeout=8_000)
     category = "本地上传" if source == "uploaded" else "抖音号主页素材"
@@ -523,19 +579,8 @@ def video_drawer(page, source: str, search_term: str, remote_id: str,
     if source == "uploaded" and card.get_attribute("title") != term:
         raise UploadStopped("平台素材名称与本机文件名不一致", stage="video")
     card.click(timeout=8_000)
-    # 每次重新打开选择框只勾选当前视频；分母会随计划中已添加的视频减少。
-    page.get_by_text(re.compile(r"已选择\s*1/\d+")).first.wait_for(state="visible", timeout=5_000)
-    confirm = exact(page, "确定")
-    if not confirm.is_enabled():
-        raise UploadStopped("平台未接受视频卡片选择", stage="video")
-    confirm.click(timeout=8_000)
-    # 发布前还会核对页面选择数量；本次必须严格增加，避免重复点击同一视频。
-    count_text = page.get_by_text(re.compile(r"视频\s*\(\s*\d+\s*\)"))
-    numbers = [int(match.group(1)) for match in
-               (re.search(r"视频\s*\(\s*(\d+)\s*\)", count_text.nth(i).inner_text())
-                for i in range(count_text.count())) if match]
-    if required_count not in numbers:
-        raise UploadStopped(f"平台视频数量未达到 {required_count} 条", stage="video")
+    # 单条入口每次打开抽屉只勾选当前视频。
+    _confirm_video_selection(page, _video_selection_panel(page, tab), tab, 1, required_count)
     return True
 
 
@@ -552,7 +597,7 @@ def video_drawer_batch(page, materials: list[tuple[str, str]],
     exact(page, "添加视频").click(timeout=8_000)
     tab = page.get_by_text("我的视频", exact=True)
     tab.first.wait_for(state="visible", timeout=10_000)
-    one(tab, "我的视频页签")
+    tab = one(tab, "我的视频页签")
     page.get_by_text("来源", exact=False).first.wait_for(state="visible", timeout=10_000)
     one(page.locator(".ovui-select").filter(has_text="来源："), "素材来源筛选").click(timeout=8_000)
     choice = page.get_by_text("本地上传", exact=True)
@@ -561,6 +606,7 @@ def video_drawer_batch(page, materials: list[tuple[str, str]],
 
     search = page.locator('input[placeholder*="视频名称/ID搜索"]').first
     search.wait_for(state="visible", timeout=10_000)
+    panel = _video_selection_panel(page, tab)
     selected: list[str] = []
     skipped: list[str] = []
     for remote_id, material_name in materials:
@@ -591,8 +637,7 @@ def video_drawer_batch(page, materials: list[tuple[str, str]],
             raise UploadStopped("平台素材名称与本机文件名不一致", stage="video")
         card.click(timeout=8_000)
         expected = selected_before + len(selected) + 1
-        page.get_by_text(re.compile(rf"已选择\s*{expected}/\d+")).first.wait_for(
-            state="visible", timeout=5_000)
+        _wait_video_selection_count(panel, expected)
         selected.append(remote_id)
 
     if not selected:
@@ -601,17 +646,8 @@ def video_drawer_batch(page, materials: list[tuple[str, str]],
         if visible:
             visible[-1].click(timeout=8_000)
         return selected, skipped
-    confirm = exact(page, "确定")
-    if not confirm.is_enabled():
-        raise UploadStopped("平台未接受批量视频选择", stage="video")
-    confirm.click(timeout=8_000)
     final_count = selected_before + len(selected)
-    count_text = page.get_by_text(re.compile(r"视频\s*\(\s*\d+\s*\)"))
-    numbers = [int(match.group(1)) for match in
-               (re.search(r"视频\s*\(\s*(\d+)\s*\)", count_text.nth(i).inner_text())
-                for i in range(count_text.count())) if match]
-    if final_count not in numbers:
-        raise UploadStopped(f"平台视频数量未达到 {final_count} 条", stage="video")
+    _confirm_video_selection(page, panel, tab, final_count, final_count)
     return selected, skipped
 
 
@@ -710,8 +746,10 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
                 try:
                     video_drawer(page, "my_video", str(job["published_video_title"]), "", selected_count + 1)
                     selected_count += 1
-                except Exception:
-                    if source == "my_video":
+                except Exception as error:
+                    if source == "my_video" or (
+                        isinstance(error, UploadStopped) and error.stage == "video_confirm"
+                    ):
                         raise
                     # “两种来源”允许主页作品尚未进入千川列表；此时仍使用已上传素材。
                     cancel = page.get_by_role("button", name="取消", exact=True)
