@@ -41,6 +41,173 @@ class SharedPoolQualificationTests(unittest.TestCase):
         "_candidatePoolCollectOnly": True,
     }
 
+    def test_new_batch_uses_source_metrics_and_preserves_commission(self):
+        settings = {**self.settings, "sourceScopedFilters": True}
+        hot = {"sourceKey": "hotSpot", "dataMetrics": {"commissionRate": 18}}
+        rank = {"sourceKey": "allianceRank", "dataMetrics": {"commissionRate": 18, "experienceScore": 85}}
+        match = selection_recovery.match_candidate_pool_filters
+        self.assertEqual(match(hot, settings), ([], []))
+        self.assertEqual(match(rank, settings), ([], []))
+        for source in ("selectionSquare", "", None):
+            self.assertTrue(any("浏览量" in value for value in match({**hot, "sourceKey": source}, settings)[1]))
+        self.assertTrue(any("浏览量" in value for value in match(hot, self.settings)[1]))
+        self.assertIn("佣金率 5 低于设定下限 10", match(
+            {**hot, "dataMetrics": {"commissionRate": 5}}, settings
+        )[0])
+        self.assertIn("商家体验分 79 不符合设定 80分以上", match(
+            {**rank, "dataMetrics": {"commissionRate": 18, "experienceScore": 79}}, settings
+        )[0])
+        self.assertTrue(any("商家体验分" in value for value in match(
+            {**rank, "dataMetrics": {"commissionRate": 18, "experienceScore": 4.9}}, settings
+        )[1]))
+        for score, bound in ((85, 4.9), (4.9, 80)):
+            with self.subTest(score=score, bound=bound):
+                numeric_settings = {**settings, "filters": {}, "thresholds": {"experienceScore": bound}}
+                ranked_product = {**rank, "dataMetrics": {"experienceScore": score}}
+                self.assertEqual(match(ranked_product, numeric_settings), (
+                    [], [f"缺少同口径的体验分实测数据（要求 {bound}）"],
+                ))
+        self.assertEqual(browser_cdp._rank_experience_platform_floor(settings), "≥80")
+        self.assertEqual(browser_cdp._rank_experience_platform_floor(self.settings), "不限")
+
+    def test_new_batch_saved_pool_accepts_hotspot_and_rank_without_square_metrics(self):
+        settings = {**self.settings, "sourceScopedFilters": True, "candidateCollectorAccountIds": [4], "candidatePoolTarget": 3}
+        common = {"title": "测试台灯", "sourceCategoryIds": ["1"], "categoryStatus": "source_level"}
+        hot = {**common, "productId": "3856971732535607580", "commodityId": "3856971732535607580",
+               "sourceKey": "hotSpot", "dataMetrics": {"commissionRate": 18}}
+        rank = {**common, "productId": "3856971732535607581", "commodityId": "3856971732535607581",
+                "sourceKey": "allianceRank", "dataMetrics": {"commissionRate": 18, "experienceScore": 85}}
+        square = {**common, "productId": "3856971732535607582", "commodityId": "3856971732535607582",
+                  "sourceKey": "selectionSquare", "dataMetrics": {"commissionRate": 18}}
+        snapshot = {"accounts": [{"id": 4, "name": "采集"}], "settingsSnapshot": settings}
+        pool = {
+            "target": 3, "collectorAccountIds": [4], "collectorAccountId": 4,
+            "filterFingerprint": "v2:source-scoped", "capturedAt": datetime.now(timezone.utc).isoformat(),
+            "sourceState": {}, "rows": [hot, rank],
+        }
+        with TemporaryDirectory() as folder:
+            connection = selection_recovery.connect(Path(folder) / "pool.db")
+            try:
+                selection_recovery.create_batch(connection, "new", snapshot)
+                result = selection_recovery.save_candidate_pool(connection, "new", pool)
+                self.assertEqual(result["count"], 2)
+                with self.assertRaisesRegex(ValueError, "缺少「浏览量」"):
+                    selection_recovery.save_candidate_pool(connection, "new", {**pool, "rows": [square]})
+                selection_recovery.update_batch(connection, "new", "completed")
+                selection_recovery.create_batch(connection, "legacy", {
+                    **snapshot, "settingsSnapshot": {**settings, "sourceScopedFilters": False},
+                })
+                with self.assertRaisesRegex(ValueError, "缺少「浏览量」"):
+                    selection_recovery.save_candidate_pool(connection, "legacy", pool)
+                with self.assertRaisesRegex(ValueError, "恢复批次不能更换来源筛选口径"):
+                    selection_recovery.refresh_candidate_fetch_batch(connection, "legacy", snapshot)
+            finally:
+                connection.close()
+
+    def test_quota_reassignment_saves_new_source_evidence_for_subsequent_pool_saves(self):
+        rules = [
+            {"id": "rank", "sourceKey": "allianceRank", "categoryPath": [], "target": 1},
+            {"id": "hot", "sourceKey": "hotSpot", "categoryPath": [], "target": 1},
+        ]
+        settings = {
+            **self.settings, "sourceScopedFilters": True, "candidatePoolMode": "quota",
+            "candidatePoolQuotas": rules, "candidateCollectorAccountIds": [4, 5], "candidatePoolTarget": 2,
+        }
+        pool = {
+            "target": 2, "mode": "quota", "quotaRules": rules,
+            "collectorAccountIds": [4, 5], "collectorAccountId": 5,
+            "filterFingerprint": "v2:source-scoped-quota", "sourceState": {"collectors": {
+                "4": {"listVerificationSeenIds": {"hotSpot": ["101", "101", "invalid"]},
+                      "ruleStates": {"hot": {"listVerificationSeenIds": ["101", "101", "invalid"]}}}
+            }},
+        }
+        hot = {
+            "title": "测试台灯", "productId": "3856971732535607580",
+            "sourceCategoryIds": ["1"], "categoryStatus": "source_level", "quotaRuleId": "hot",
+            "sourceKey": "hotSpot", "sources": ["hotSpot"],
+            "sourceRecords": [{"sourceKey": "hotSpot", "categoryPath": [], "sourceCategoryId": "1"}],
+            "collectedByAccountId": 4, "capturedAt": "2026-12-13T14:30:00Z",
+            "dataMetrics": {"commissionRate": 18}, "sourceCategoryName": "热点类目",
+            "verifiedPlatformFilters": {"浏览量": ["≥500"]},
+        }
+        rank = {
+            **hot, "quotaRuleId": "rank", "sourceKey": "allianceRank", "sources": ["allianceRank"],
+            "sourceRecords": [{"sourceKey": "allianceRank", "categoryPath": [], "sourceCategoryId": "1"}],
+            "collectedByAccountId": 5, "capturedAt": "2026-12-13T14:35:00Z",
+            "verifiedPlatformFilters": {},
+        }
+        del rank["sourceCategoryName"]
+        with TemporaryDirectory() as folder:
+            connection = selection_recovery.connect(Path(folder) / "pool.db")
+            try:
+                selection_recovery.create_batch(connection, "quota", {
+                    "accounts": [{"id": 4, "name": "采集"}, {"id": 5, "name": "复核"}],
+                    "settingsSnapshot": settings,
+                })
+                save = selection_recovery.save_candidate_pool
+                self.assertEqual(save(connection, "quota", {**pool, "rows": [hot]})["count"], 1)
+                with self.assertRaisesRegex(ValueError, "缺少「商家体验分」"):
+                    save(connection, "quota", {**pool, "rows": [rank]})
+                hot_checkpoint = selection_recovery.recent_batch(connection)["payload"]["candidatePool"]
+                self.assertEqual(hot_checkpoint["rows"][0]["quotaRuleId"], "hot")
+
+                rank["dataMetrics"] = {"commissionRate": 20, "experienceScore": 85}
+                self.assertEqual(save(connection, "quota", {**pool, "rows": [rank]})["count"], 1)
+                self.assertEqual(save(connection, "quota", {**pool, "rows": []})["count"], 1)
+                checkpoint = selection_recovery.recent_batch(connection)["payload"]["candidatePool"]
+                self.assertEqual([item["collected"] for item in checkpoint["quotaProgress"]], [1, 0])
+                stored = checkpoint["rows"][0]
+                for field in ("quotaRuleId", "sourceKey", "dataMetrics", "verifiedPlatformFilters",
+                              "collectedByAccountId", "capturedAt"):
+                    self.assertEqual(stored[field], rank[field])
+                self.assertNotIn("sourceCategoryName", stored)
+                self.assertEqual(stored["sources"], ["hotSpot", "allianceRank"])
+                self.assertEqual(stored["sourceRecords"], [*hot["sourceRecords"], *rank["sourceRecords"]])
+                restored = checkpoint["sourceState"]["collectors"]["4"]
+                self.assertEqual(restored["listVerificationSeenIds"], {"hotSpot": ["101"]})
+                self.assertEqual(restored["ruleStates"]["hot"]["listVerificationSeenIds"], ["101"])
+            finally:
+                connection.close()
+
+    def test_source_specific_collection_keeps_only_candidates_that_pass_their_own_rules(self):
+        source_rows = {
+            "hotSpot": [promotion_row("hot", ("1", "2", "3"), 18, None),
+                        promotion_row("low-commission", ("1", "2", "3"), 5, None)],
+            "allianceRank": [promotion_row("rank", ("1", "2", "3"), 18, 85),
+                             promotion_row("low-experience", ("1", "2", "3"), 18, 77)],
+            "selectionSquare": [promotion_row("square", ("1", "2", "3"), 18, 85)],
+        }
+        membership = {key: {row["product_id"] for row in rows} for key, rows in source_rows.items()}
+        settings = {**self.settings, "sourceScopedFilters": True}
+        accepted, _warnings, rejected = browser_cdp._candidate_rows_by_source_policy(source_rows, membership, settings, 10)
+        self.assertEqual({row["productId"] for row in accepted}, {"hot", "rank"})
+        self.assertTrue(all(selection_recovery.match_candidate_pool_filters(row, settings) == ([], []) for row in accepted))
+        reasons = {row["productId"]: "；".join(row["thresholdReasons"]) for row in rejected}
+        self.assertIn("佣金率 5", reasons["low-commission"])
+        self.assertIn("商家体验分 77", reasons["low-experience"])
+        self.assertIn("缺少「浏览量」", reasons["square"])
+
+    def test_only_rising_requires_observed_sales_trend_and_keeps_other_filters(self):
+        strict = {
+            "trendPreference": "只选上升",
+            "filters": {"delivery": {"月销": "≥500"}},
+        }
+        rising = {
+            "trendKnown": True, "trendStatus": "rising", "trendSlope": 2.0, "trendPoints": 3,
+            "dataMetrics": {"monthlySales": 600},
+        }
+        match = selection_recovery.match_candidate_pool_filters
+        self.assertEqual(match(rising, strict), ([], []))
+        self.assertEqual(match({**rising, "trendSlope": 0}, strict), (["销量走势未明确上升"], []))
+        self.assertEqual(match({**rising, "trendPoints": 2}, strict), ([], ["缺少可核验的销量走势"]))
+        self.assertEqual(match({**rising, "trendSlope": float("inf")}, strict), ([], ["缺少可核验的销量走势"]))
+        self.assertEqual(match({"trendRising": True, "dataMetrics": rising["dataMetrics"]}, strict),
+                         ([], ["缺少可核验的销量走势"]))
+        self.assertEqual(match({**rising, "dataMetrics": {"monthlySales": 21}}, strict),
+                         (["月销 21 不符合设定 ≥500"], []))
+        self.assertEqual(match({**rising, "trendStatus": "falling", "trendSlope": -2},
+                               {**strict, "trendPreference": "上升优先"}), ([], []))
+
     def test_low_monthly_sales_is_rejected_even_with_verified_page_filter(self):
         row = promotion_row("3856971732535607580", None, 18, 92)
         row["base_model"]["product_info"]["month_sale"] = 21
@@ -90,7 +257,9 @@ class SharedPoolQualificationTests(unittest.TestCase):
 
     def test_pool_save_requires_full_filter_evidence(self):
         product_id = "3856971732535607580"
-        settings = {**self.settings, "candidateCollectorAccountIds": [4], "candidatePoolTarget": 1}
+        settings = {
+            **self.settings, "candidateCollectorAccountIds": [4], "candidatePoolTarget": 1, "trendPreference": "只选上升",
+        }
         candidate = {
             "productId": product_id, "commodityId": product_id, "title": "吹风机",
             "sourceCategoryIds": ["1"], "categoryStatus": "source_level", "sourceKey": "selectionSquare",
@@ -110,8 +279,50 @@ class SharedPoolQualificationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "月销 21 不符合设定 ≥500"):
                     selection_recovery.save_candidate_pool(connection, "batch", pool)
                 candidate["dataMetrics"]["monthlySales"] = 500
+                with self.assertRaisesRegex(ValueError, "缺少可核验的销量走势"):
+                    selection_recovery.save_candidate_pool(connection, "batch", pool)
+                candidate.update(trendKnown=True, trendStatus="falling", trendSlope=-2.0, trendPoints=3)
+                with self.assertRaisesRegex(ValueError, "销量走势未明确上升"):
+                    selection_recovery.save_candidate_pool(connection, "batch", pool)
+                candidate.update(trendStatus="rising", trendSlope=2.0)
                 saved = selection_recovery.save_candidate_pool(connection, "batch", pool)
                 self.assertEqual(saved["count"], 1)
+            finally:
+                connection.close()
+
+    def test_quota_transfer_only_to_matching_square_preserves_total_and_history(self):
+        rules = [
+            {"id": key, "sourceKey": source, "categoryPath": path, "target": count}
+            for key, source, path, count in (("s", "selectionSquare", [], 77), ("h", "hotSpot", [], 17),
+                                            ("r", "allianceRank", [], 77), ("s2", "selectionSquare", ["1"], 1))
+        ]
+        settings = {"candidatePoolMode": "quota", "candidatePoolTarget": 172,
+                    "candidateCollectorAccountIds": [4], "candidatePoolQuotas": rules}
+        request = {"mode": "quota", "target": 172, "collectorAccountIds": [4], "collectorAccountId": 4,
+                   "filterFingerprint": "v2:quota", "quotaRules": rules, "rows": [], "sourceState": {"collectors": {
+                       "4": {"ruleStates": {"h": {"categoryTabOffset": 8,
+                                                 "unconfirmedHotSpotCategoryIds": ["18", "18", "not-a-category"]}}}
+                   }}}
+        transfer = {"fromRuleId": "h", "toRuleId": "s", "count": 17}
+        with TemporaryDirectory() as folder:
+            connection = selection_recovery.connect(Path(folder) / "quota.db")
+            try:
+                selection_recovery.create_batch(connection, "quota", {
+                    "accounts": [{"id": 4, "name": "采集"}], "settingsSnapshot": settings,
+                })
+                for other in ({"toRuleId": "s2"}, {"toRuleId": "r"}, {"count": 18}):
+                    with self.assertRaises(ValueError):
+                        selection_recovery.save_candidate_pool(connection, "quota", {
+                            **request, "quotaTransfers": [{**transfer, **other}],
+                        })
+                selection_recovery.save_candidate_pool(connection, "quota", {**request, "quotaTransfers": [transfer]})
+                with self.assertRaises(ValueError):
+                    selection_recovery.save_candidate_pool(connection, "quota", {**request, "quotaTransfers": []})
+                pool = selection_recovery.recent_batch(connection)["payload"]["candidatePool"]
+                self.assertEqual([item["effectiveTarget"] for item in pool["quotaProgress"]], [94, 0, 77, 1])
+                hotspot = pool["sourceState"]["collectors"]["4"]["ruleStates"]["h"]
+                self.assertEqual(hotspot["categoryTabOffset"], 8)
+                self.assertEqual(hotspot["unconfirmedHotSpotCategoryIds"], ["18"])
             finally:
                 connection.close()
 
@@ -134,6 +345,15 @@ class SharedPoolQualificationTests(unittest.TestCase):
                     "accounts": [{"id": 4, "name": "用y"}],
                     "settingsSnapshot": settings,
                 })
+                fresh = selection_recovery.reuse_candidate_pool(connection, "current", "v2:rules")
+                self.assertEqual(fresh, {"count": 0, "reason": "new_pool"})
+                connection.execute("UPDATE selection_run_batches SET created_at=?, updated_at=?", ("2026-12-13T00:00:01",) * 2)
+                connection.commit()
+                recent = selection_recovery.recent_batch(connection)
+                self.assertEqual(recent["batchId"], "current")
+                payload = recent["payload"]
+                self.assertNotIn("candidatePool", payload)
+                self.assertNotIn("candidatePoolReuseHints", payload)
                 result = selection_recovery.reuse_candidate_pool(connection, "current", "v2:rules", "previous")
                 self.assertEqual(result["count"], 0)
                 self.assertEqual(result["recheckCount"], 1)
@@ -193,6 +413,38 @@ class HotspotCategoryListTests(unittest.TestCase):
                 self.assertRaisesRegex(RuntimeError, "验证码或安全验证"),
             ):
                 browser_cdp._wait_for_hotspot_category_list(page, None, [], "15")
+
+    def test_hotspot_idle_blank_skips_without_waiting_for_the_full_deadline(self):
+        page = MagicMock()
+        before = {"present": True, "signature": "old", "productNodes": 1}
+        blank = {"regionPresent": True, "loading": False, "productNodes": 0}
+        now = [0.0]
+        page.wait_for_timeout.side_effect = lambda ms: now.__setitem__(0, now[0] + ms / 1000)
+        with (
+            patch.object(browser_cdp.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", return_value=blank),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+        ):
+            result = browser_cdp._wait_for_hotspot_category_list(
+                page, before, [], "18", list_is_idle=lambda: True
+            )
+        self.assertEqual(result["emptyReason"], "stable_blank_list")
+        self.assertEqual(now[0], browser_cdp.HOTSPOT_EMPTY_LIST_SETTLE_SECONDS)
+
+    def test_hotspot_blank_during_pending_request_is_not_skipped(self):
+        page = MagicMock()
+        blank = {"regionPresent": True, "loading": False, "productNodes": 0}
+        now = [0.0]
+        page.wait_for_timeout.side_effect = lambda ms: now.__setitem__(0, now[0] + ms / 1000)
+        with (
+            patch.object(browser_cdp.time, "monotonic", side_effect=lambda: now[0]),
+            patch.object(browser_cdp, "BAIYING_PRIORITY_READY_TIMEOUT_MS", 5000),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", return_value=blank),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            self.assertRaises(browser_cdp.HotspotCategoryListTimeout),
+        ):
+            browser_cdp._wait_for_hotspot_category_list(page, None, [], "18", list_is_idle=lambda: False)
+        self.assertEqual(now[0], 5)
 
     def test_confirmed_empty_category_finishes_without_parsing_product_ids(self):
         page = MagicMock()
@@ -395,6 +647,48 @@ class SelectionCandidateFilterTests(unittest.TestCase):
                 with self.assertRaises(TypeError):
                     readback(KeywordOnlyPage(TypeError("invalid Playwright call")), "佣金区间", "10%-50%")
 
+    def test_commission_menu_rechecks_late_fields_without_reopening(self):
+        for becomes_ready in (True, False):
+            with self.subTest(becomes_ready=becomes_ready):
+                page = MagicMock()
+                control = MagicMock()
+                menu = MagicMock()
+                page.evaluate.return_value = {"width": 1200, "height": 780}
+                with patch.object(browser_cdp, "_visible_commission_filter_menu", return_value=None), \
+                     patch.object(browser_cdp, "_wait_filter_dropdown_closed"), \
+                     patch.object(browser_cdp, "_commission_filter_control_hit_state", return_value={
+                         "labelMatches": True, "visible": True, "unobscured": True,
+                     }), patch.object(browser_cdp, "_wait_commission_filter_menu", side_effect=[
+                         None, menu if becomes_ready else None,
+                     ]) as wait, patch.object(browser_cdp, "_commission_filter_menu_diagnostic",
+                                              return_value='[{"minimumInputs":1,"maximumInputs":1}]'), \
+                     patch.object(browser_cdp, "_visible_filter_dom_click") as fallback:
+                    if becomes_ready:
+                        self.assertIs(browser_cdp._open_commission_filter_dropdown(page, control), menu)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "重新定位后仍未找到唯一"):
+                            browser_cdp._open_commission_filter_dropdown(page, control)
+                self.assertEqual([entry.kwargs["timeout_ms"] for entry in wait.call_args_list], [5000, 1200])
+                control.click.assert_called_once()
+                fallback.assert_not_called()
+
+    def test_commission_menu_reads_unique_visible_fields_at_wait_boundary(self):
+        page = MagicMock()
+        page.wait_for_function.side_effect = browser_cdp.PlaywrightTimeoutError("menu still rendering")
+        dropdowns = page.locator.return_value
+        dropdown = dropdowns.nth.return_value
+        dropdowns.count.return_value = 1
+        dropdown.get_attribute.return_value = "aurora-select-dropdown"
+        dropdown.is_visible.return_value = True
+        dropdown.locator.return_value.count.return_value = 1
+        dropdown.locator.return_value.is_visible.return_value = False
+        self.assertIsNone(browser_cdp._wait_commission_filter_menu(page))
+        dropdown.locator.return_value.is_visible.return_value = True
+        self.assertIs(browser_cdp._wait_commission_filter_menu(page), dropdown)
+        dropdowns.count.return_value = 2
+        with self.assertRaisesRegex(RuntimeError, "多个可见自定义菜单"):
+            browser_cdp._wait_commission_filter_menu(page)
+
     def test_commission_range_reuses_verified_result_chip_without_reopening_menu(self):
         page = MagicMock()
         with patch.object(browser_cdp, "_wait_filter_dropdown_closed"), \
@@ -507,6 +801,38 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertTrue(rejected["square-blocked"]["thresholdReasons"])
         self.assertEqual(result["candidates"][0]["sourceKey"], "hotSpot")
         self.assertEqual(result["candidates"][0]["sourcePolicy"], "hotspot_category_and_shared_threshold_recheck")
+
+    def test_read_only_pool_checks_at_most_budget_and_resumes_remaining_rows(self):
+        product_ids = [str(100000000 + index) for index in range(7)]
+        settings = self.settings(
+            _candidatePoolCollectOnly=True, _candidateListVerificationLimit=3,
+            excludedCategorySelection={"level1": [], "level2": [], "level3": []},
+            categoryTree=[{"id": "1", "children": [{"id": "201", "children": [{"id": "301"}]}]}],
+            sources={"hotSpotEnabled": True, "allianceRankEnabled": False, "selectionSquareEnabled": False},
+        )
+        rows = [promotion_row(product_id, ("1", "201", "301"), 5 if index == 0 else 18, 85)
+                for index, product_id in enumerate(product_ids)]
+        for row in rows:
+            row["_sourceCategory"] = {
+                "categoryIds": ["1", "201", "301"], "id": "301", "level": 3,
+                "selected": True, "selectionConfirmed": True,
+            }
+        already_checked = []
+        with patch.object(browser_cdp, "_save_category_enrichment_report", return_value="isolated"), \
+             patch.object(browser_cdp, "_read_candidate_category_from_detail", side_effect=AssertionError("detail opened")):
+            for step, advance in enumerate((True, True, False)):
+                result = browser_cdp._visible_source_candidate_result(
+                    None, {"hotSpot": rows}, {"hotSpot": set(product_ids)},
+                    [{"sourceKey": "hotSpot", "label": "热点", "status": "read", "productCount": len(rows)}],
+                    [], {}, [], {**settings, "_candidateListVerificationSkipIds": already_checked},
+                )
+                expected = product_ids[step * 3:step * 3 + 3]
+                self.assertEqual(result["listVerification"], {"checkedIds": expected, "hasMore": advance})
+                self.assertEqual(result["categoryEnrichment"]["processedCount"], len(expected))
+                self.assertEqual(result["categoryEnrichment"]["detailReadBudget"], 0)
+                accepted = {item["productId"] for item in result["candidates"]}
+                self.assertEqual(accepted, set(expected) - {product_ids[0]})
+                already_checked.extend(expected)
 
     def test_missing_threshold_is_not_silently_allowed_after_detail_failure(self):
         rows = {"allianceRank": [promotion_row("missing", ("1", "201", "301"), None, None)]}
@@ -868,6 +1194,19 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertEqual(rows[0]["_categorySourceHint"], "react_card")
         self.assertEqual(reads[0]["reactNewProductIds"], 1)
 
+    def test_square_does_not_scroll_when_visible_rows_already_cover_verification_budget(self):
+        page = MagicMock()
+        settings = self.settings(_candidatePoolCollectOnly=True, _candidateListVerificationLimit=2,
+                                 _candidateListVerificationSkipIds=["100000001"])
+        with patch.object(browser_cdp, "_page_applied_filter_signature", return_value=""):
+            rows, reads, incomplete = browser_cdp._scroll_selection_square_rows(
+                page, settings, {"100000001", "100000002", "100000003"},
+            )
+        self.assertEqual(rows, [])
+        self.assertTrue(incomplete)
+        self.assertEqual(reads, [{"step": 1, "status": "verification_budget"}])
+        page.evaluate.assert_not_called()
+
     def test_source_tabs_resume_from_saved_offset_in_bounded_group(self):
         tabs = [
             {"index": index, "name": str(index), "categoryId": str(index + 1),
@@ -907,6 +1246,158 @@ class SelectionCandidateFilterTests(unittest.TestCase):
                 [], {}, [], self.settings(),
             )
         self.assertEqual(detail.call_count, 1)
+
+    def test_list_risk_and_http_429_never_fall_through_to_another_source(self):
+        for reason in ("当前环境存在风险，请稍后重试", "HTTP 429"):
+            with patch.object(browser_cdp, "_collect_priority_source_ids", return_value=({}, [], [], {})), \
+                 patch.object(browser_cdp, "_collect_selection_square_rows", side_effect=RuntimeError(reason)):
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    browser_cdp.apply_settings_and_collect_candidates(
+                        MagicMock(), self.settings(_visibleSourcesOnly=True, _candidatePoolCollectOnly=True),
+                    )
+
+    def test_pool_only_rising_requires_list_trend_and_never_visits_detail(self):
+        for source in ("selectionSquare", "hotSpot", "allianceRank"):
+            with self.subTest(source=source):
+                rows = [promotion_row(str(n), ("1", "201", "301"), 12, 4.8) for n in range(1, 4)]
+                for row, values in zip(rows, ([2, 3, 9], [9, 3, 2], [])):
+                    row["base_model"]["product_info"]["sale_axis"] = [
+                        {"x": index, "y": value} for index, value in enumerate(values)
+                    ]
+                    row["_sourceCategory"] = {"categoryIds": ["1"], "id": "1", "level": 1,
+                                              "selected": True, "selectionConfirmed": True}
+                settings = self.settings(thresholds={}, _candidatePoolCollectOnly=True, _collectorSourceKey=source,
+                                         trendPreference="只选上升")
+                with patch.object(browser_cdp, "_read_candidate_category_from_detail") as read, \
+                     patch.object(browser_cdp, "_cached_detail_payload") as cache:
+                    result = browser_cdp._visible_source_candidate_result(
+                        MagicMock(), {source: rows}, {source: {"1", "2", "3"}},
+                        [{"sourceKey": source, "label": source, "status": "read", "productCount": 3}],
+                        rows if source == "selectionSquare" else [], {}, [], settings,
+                    )
+                read.assert_not_called()
+                cache.assert_not_called()
+                self.assertEqual(result["categoryEnrichment"]["detailReadBudget"], 0)
+                self.assertEqual(result["categoryEnrichment"]["detailAttemptedProductIds"], [])
+                self.assertEqual([item["productId"] for item in result["candidates"]], ["1"])
+                self.assertEqual([item["productId"] for item in result["pendingListRows"]], ["3"])
+                self.assertIn("销量走势未明确上升", result["rejectedCandidates"][0]["thresholdReasons"])
+
+    def test_only_rising_propagates_confirmed_detail_rate_limit(self):
+        rows = [promotion_row(str(index), ("1", "201", "301"), 12, 4.8) for index in range(1, 3)]
+        for row in rows:
+            row["_sourceCategory"] = {
+                "categoryIds": ["1"], "id": "1", "level": 1, "selected": True, "selectionConfirmed": True,
+            }
+        page = type("FakePage", (), {"context": object()})()
+        with patch.object(browser_cdp, "_read_candidate_category_from_detail", return_value={
+            "productId": "1", "categoryIds": [], "reason": "百应商品详情限流（HTTP 429）", "fatal": True,
+        }) as read, patch.object(browser_cdp, "_cached_detail_payload", return_value=None):
+            with self.assertRaisesRegex(browser_cdp.BaiyingCollectorPageBlocked, "HTTP 429"):
+                browser_cdp._visible_source_candidate_result(
+                    page, {"selectionSquare": rows}, {"selectionSquare": {"1", "2"}},
+                    [{"sourceKey": "selectionSquare", "label": "选品广场", "status": "read", "productCount": 2}],
+                    rows, {}, [], self.settings(thresholds={}, trendPreference="只选上升"),
+                )
+        self.assertEqual(read.call_count, 1)
+
+    def test_detail_reports_http_rate_limit_and_visible_risk_as_fatal(self):
+        product_id = "123456789"
+        row = promotion_row(product_id, ("1", "201", "301"), 12, 4.8)
+        row["promotion_id"] = "987654321"
+        url = browser_cdp._baiying_category_detail_url(product_id, row)
+        self.assertTrue(url)
+        for status, visible_risk, reason in (
+            (429, False, "HTTP 429"), (200, True, "当前环境存在风险"),
+        ):
+            with self.subTest(status=status, visible_risk=visible_risk):
+                page = MagicMock(url=url)
+                page.goto.return_value.status = status
+                page.get_by_text.return_value.first.is_visible.return_value = visible_risk
+                with patch.object(browser_cdp, "_create_background_page", return_value=page):
+                    result = browser_cdp._read_candidate_category_from_detail(MagicMock(), row, product_id, [])
+                self.assertTrue(result["fatal"])
+                self.assertIn(reason, result["reason"])
+                page.wait_for_timeout.assert_not_called()
+                page.close.assert_called_once()
+
+    def test_partial_list_evidence_survives_restart_without_counting_and_merges_once(self):
+        square_id, verified_id, pending_id, failed_id = ("123456781", "123456782", "123456783", "123456784")
+        settings = self.settings(
+            thresholds={"commissionRate": 10, "experienceScore": 4.5}, _candidatePoolCollectOnly=True,
+            _listCollectorId=5, candidateCollectorAccountIds=[5], candidatePoolTarget=5,
+        )
+
+        def collect(source, rows, **overrides):
+            for row in rows:
+                row["_sourceCategory"] = {"categoryIds": ["1"], "id": "1", "level": 1,
+                                          "selected": True, "selectionConfirmed": True}
+            with patch.object(browser_cdp, "_read_candidate_category_from_detail") as read:
+                result = browser_cdp._visible_source_candidate_result(
+                    MagicMock(), {source: rows}, {source: {row["product_id"] for row in rows}},
+                    [{"sourceKey": source, "label": source, "status": "read", "productCount": len(rows)}],
+                    [], {}, [], {**settings, "_collectorSourceKey": source, **overrides},
+                )
+                read.assert_not_called()
+                return result
+
+        result = collect("hotSpot", [promotion_row(pid, ("1", "201", "301"), rate, 4.8)
+                                     for pid, rate in ((verified_id, 15), (pending_id, None), (failed_id, 2))])
+        self.assertEqual([row["productId"] for row in result["candidates"]], [verified_id])
+        self.assertEqual([row["productId"] for row in result["pendingListRows"]], [pending_id])
+        pending = [{**result["pendingListRows"][0], "capturedAt": datetime.now(timezone.utc).isoformat(),
+                    "collectedByAccountId": 5, "coverUrl": "should-not-persist"}]
+        square = {"productId": square_id, "title": "选品广场商品", "sourceKey": "selectionSquare",
+                  "dataMetrics": {"commissionRate": 15, "experienceScore": 4.8}}
+        state = {"autoResumeAllowed": False, "collectors": {
+            "5": {"tabOffsets": {"hotSpot": 2}, "scrollPositions": {"selectionSquare:sourceOrderIndex": 1}},
+        }}
+        request = {
+            "target": 5, "collectorAccountIds": [5], "collectorAccountId": 5,
+            "filterFingerprint": "v2:source-order", "sourceState": state,
+        }
+        with TemporaryDirectory() as folder:
+            db = Path(folder) / "selection.db"
+            connection = selection_recovery.connect(db)
+            try:
+                selection_recovery.create_batch(connection, "source-order", {
+                    "accounts": [{"id": 5, "name": "采集账号"}], "settingsSnapshot": settings,
+                })
+                first = selection_recovery.save_candidate_pool(connection, "source-order", {**request, "rows": [square]})
+                partial = selection_recovery.save_candidate_pool(
+                    connection, "source-order", {**request, "rows": result["candidates"], "pendingListRows": pending},
+                )
+                self.assertEqual((first["count"], partial["count"]), (1, 2))
+            finally:
+                connection.close()
+            connection = selection_recovery.connect(db)
+            try:
+                restored = selection_recovery.recent_batch(connection)["payload"]["candidatePool"]
+                self.assertCountEqual([row["productId"] for row in restored["rows"]], [square_id, verified_id])
+                self.assertEqual(restored["sourceState"]["collectors"]["5"]["tabOffsets"]["hotSpot"], 2)
+                self.assertEqual(restored["sourceState"]["collectors"]["5"]["scrollPositions"]["selectionSquare:sourceOrderIndex"], 1)
+                prior, = restored["pendingListRows"]
+                self.assertNotIn("coverUrl", prior)
+                row = promotion_row(pending_id, ("1", "201", "301"), 15, None)
+                for updates in ({"collectedByAccountId": 4}, {"capturedAt": "2020-01-01T00:00:00Z"},
+                                {"commodityId": "other"}, {"productId": "123456785"}, {"sourceCategoryIds": ["2"]}):
+                    mismatch = collect("allianceRank", [row], _pendingListRows=[{**prior, **updates}])
+                    self.assertFalse(mismatch["candidates"], updates)
+                low = collect("allianceRank", [promotion_row(pending_id, ("1", "201", "301"), 3, None)],
+                              _pendingListRows=[prior])
+                self.assertFalse(low["pendingListRows"] or low["candidates"])
+                merged = collect("allianceRank", [row], _pendingListRows=[prior])
+                accepted, = merged["candidates"]
+                self.assertCountEqual(accepted["sources"], ["hotSpot", "allianceRank"])
+                self.assertEqual(accepted["capturedAt"], prior["capturedAt"])
+                for _ in range(2):
+                    resumed = selection_recovery.save_candidate_pool(
+                        connection, "source-order", {**request, "rows": merged["candidates"]},
+                    )
+                    self.assertEqual(resumed["count"], 3)
+                self.assertFalse(selection_recovery.recent_batch(connection)["payload"]["candidatePool"]["pendingListRows"])
+            finally:
+                connection.close()
 
 
 if __name__ == "__main__":

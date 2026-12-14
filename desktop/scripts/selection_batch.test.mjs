@@ -40,6 +40,149 @@ const {
   resolveRecoveryCategorySelection
 } = moduleValue.exports
 
+test('新旧来源筛选口径生成不同的检查点指纹，旧批次前缀和设置保留', () => {
+  const start = settingsViewSource.indexOf('const POOL_FILTER_VERSION')
+  const end = settingsViewSource.indexOf('function staleSavedPoolIds', start)
+  assert.ok(start >= 0 && end > start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText
+  const fingerprint = new Function('stableJson', emitted + '\nreturn batchCandidatePoolFingerprint')(JSON.stringify)
+  for (const candidatePoolMode of ['quota', 'total']) {
+    const base = { candidatePoolMode, filters: { delivery: { 浏览量: '≥500' } } }
+    const legacy = fingerprint(base)
+    assert.equal(legacy, fingerprint({ ...base, sourceScopedFilters: false }))
+    assert.notEqual(legacy, fingerprint({ ...base, sourceScopedFilters: true }))
+    assert.match(legacy, /^v2:/)
+  }
+})
+
+test('配额归属变化采用同一次采集的候选、证据及账号，原归属重复命中沿用已有候选', () => {
+  const start = settingsViewSource.indexOf('const assignedCandidate = reassignToEarlierDeficit')
+  const end = settingsViewSource.indexOf('rowsById.set(row.productId, merged)', start)
+  assert.ok(start >= 0 && end > start)
+  const merge = new Function('existing', 'row', 'rule', 'collectorId', 'reassignToEarlierDeficit', 'sources',
+    'sourceRecords', settingsViewSource.slice(start, end) + '\nreturn merged')
+  const existing = {
+    sourceKey: 'hotSpot', dataMetrics: { commissionRate: 18 }, collectedByAccountId: 4,
+    reusedFromBatchId: 'previous', verifiedPlatformFilters: { 浏览量: ['≥500'] }
+  }
+  const row = { sourceKey: 'allianceRank', dataMetrics: { commissionRate: 20, experienceScore: 85 } }
+  const rule = { id: 'rank', sourceKey: 'allianceRank' }
+  const sources = ['hotSpot', 'allianceRank']
+  const records = sources.map((sourceKey) => ({ sourceKey, categoryPath: [] }))
+  assert.deepEqual(merge(existing, row, rule, 5, true, sources, records), {
+    ...row, quotaRuleId: 'rank', collectedByAccountId: 5, sources, sourceRecords: records
+  })
+  assert.deepEqual(merge(existing, row, rule, 5, false, sources, records), {
+    ...existing, sources, sourceRecords: records
+  })
+})
+
+test('三处候选池保存入口保留引擎原始拒绝原因', async () => {
+  const start = settingsViewSource.indexOf('async function runRecovery(')
+  const end = settingsViewSource.indexOf('function requireRecoveryBatchResult', start)
+  assert.ok(start >= 0 && end > start)
+  const code = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const payload = { error: '候选缺少商家体验分' }
+  const runRecovery = new Function('runEngine', 'DB_PATH', code + '\nreturn runRecovery')(
+    async () => payload, 'isolated.db'
+  )
+  assert.equal([...settingsViewSource.matchAll(/runRecovery\(\['batch', 'pool-save'/g)].length, 3)
+  await assert.rejects(runRecovery(['batch', 'pool-save', '--batch-id', 'test']), { message: payload.error })
+  assert.deepEqual(await runRecovery(['batch', 'latest']), payload)
+  payload.pool = { count: 1 }
+  delete payload.error
+  assert.deepEqual(await runRecovery(['batch', 'pool-save']), payload)
+})
+
+test('配额池和总量池同步剔除采集中才被标为已占用的商品', async () => {
+  const helperStart = settingsViewSource.indexOf('function excludeOccupiedPoolProducts(')
+  const helperEnd = settingsViewSource.indexOf('function resetHotSpotRootOnlyCursors', helperStart)
+  assert.ok(helperStart >= 0 && helperEnd > helperStart)
+  const helper = settingsViewSource.slice(helperStart, helperEnd)
+  const cases = [
+    ['async function collectBatchCandidatePoolByQuota(', 'const sourceRecord = {', ['1002', '1004']],
+    ['async function collectBatchCandidatePool(', 'if (boundedCollection && (remainingShare(collectorId)', ['1004']]
+  ]
+  for (const [entry, marker, eligibleIds] of cases) {
+    const entryStart = settingsViewSource.indexOf(entry)
+    const start = settingsViewSource.indexOf('const occupiedNewIds = await occupiedPoolProductIds', entryStart)
+    const end = settingsViewSource.indexOf(marker, start)
+    assert.ok(entryStart >= 0 && start > entryStart && end > start)
+    const code = ts.transpileModule(helper + settingsViewSource.slice(start, end) +
+      'eligible.push(row.productId); }', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+    const check = new Function('rowsById', 'excludedProductIds', 'capturedRows', 'occupiedPoolProductIds', 'collectorId',
+      'batch', 'eligible', 'return (async () => {' + code + '\n})()')
+    const captured = ['1001', '1002', '1003', '1004'].map((productId) => ({ productId, title: '测试商品' }))
+    const rows = new Map(captured.slice(0, 2).map((row) => [row.productId, row]))
+    const excluded = new Set(['1000'])
+    const eligible = []
+    await check(rows, excluded, captured, async () => new Set(['1001', '1003']), 4, { batchId: 'isolated' }, eligible)
+    assert.deepEqual([...rows.keys()], ['1002'])
+    assert.deepEqual([...excluded], ['1000', '1001', '1003'])
+    assert.deepEqual(eligible, eligibleIds)
+  }
+})
+
+test('候选池总量按采集账号均分，核验上限按尚缺份额的 150% 计算', () => {
+  const start = settingsViewSource.indexOf('const CANDIDATE_LIST_VERIFICATION_PERCENT')
+  const end = settingsViewSource.indexOf('const COLLECTOR_MANUAL_REVIEW_PATTERN', start)
+  assert.ok(start >= 0 && end > start)
+  const code = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const { collectorPoolShare, collectorPoolRemaining, candidateListVerificationLimit, requireListVerification } =
+    new Function(code + '\nreturn { collectorPoolShare, collectorPoolRemaining, candidateListVerificationLimit, requireListVerification }')()
+  const accountIds = [4, 5]
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(171, accountIds, id)), [86, 85])
+  assert.deepEqual(accountIds.map((id) => candidateListVerificationLimit(collectorPoolShare(80, accountIds, id))), [60, 60])
+  const stored = new Map(Array.from({ length: 35 }, (_, id) => [String(id), { collectedByAccountId: 4 }]))
+  assert.equal(candidateListVerificationLimit(collectorPoolRemaining(80, accountIds, 4, stored)), 8)
+  const many = Array.from({ length: 30 }, (_, index) => index + 1)
+  assert.deepEqual(many.map((id) => collectorPoolShare(170, many, id)), [
+    ...Array(20).fill(6), ...Array(10).fill(5)
+  ])
+  assert.deepEqual(requireListVerification({ listVerification: { checkedIds: ['101'], hasMore: true } }, 2),
+    { checkedIds: ['101'], hasMore: true })
+  assert.throws(() => requireListVerification({ listVerification: { checkedIds: ['101', '102', '103'], hasMore: false } }, 2),
+    /核验未返回有效的数量回执/)
+  assert.equal([...settingsViewSource.matchAll(/_candidateListVerificationLimit: verificationLimit/g)].length, 2)
+})
+
+test('热点直到类目扫描完成且没有未确认项才允许转移缺额', () => {
+  const phaseStart = settingsViewSource.indexOf('const deferredCategories = sourceResult?.deferredCategories')
+  const phaseEnd = settingsViewSource.indexOf('if (!verification?.hasMore && Number.isInteger(sourceResult?.categoryTabNextOffset))', phaseStart)
+  const transferStart = settingsViewSource.indexOf("ordinaryShortfall = (sourceResult?.status === 'read'", phaseEnd)
+  const transferEnd = settingsViewSource.indexOf('if (emptyHotSpotCategoryIds.length)', transferStart)
+  assert.ok(phaseStart >= 0 && phaseEnd > phaseStart && transferStart > phaseEnd && transferEnd > transferStart)
+  const canTransfer = new Function('rule', 'state', 'sourceResult', 'sourceReadLimitReached', 'pass', 'boundedCollection',
+    'let ordinaryShortfall = false;\n' +
+    settingsViewSource.slice(phaseStart, phaseEnd) +
+    settingsViewSource.slice(transferStart, transferEnd) +
+    'return { ordinaryShortfall, emptyHotSpotCategoryIds }')
+  const rule = { sourceKey: 'hotSpot' }
+  let state = {}
+  const partial = { status: 'read', productCount: 3, parsedCandidateCount: 3, categoryTabNextOffset: 8, categoryTabTotal: 12 }
+  assert.equal(canTransfer(rule, state, partial, true, 2).ordinaryShortfall, false)
+
+  assert.equal(canTransfer(rule, state, {
+    ...partial, deferredCategories: [{ categoryIds: ['18'], reason: '请求仍在传输' }]
+  }, true, 1).ordinaryShortfall, false)
+  state = JSON.parse(JSON.stringify(state))
+  assert.deepEqual(state.unconfirmedHotSpotCategoryIds, ['18'])
+  const last = { ...partial, categoryTabNextOffset: 12, categoryTabReads: [{ categoryIds: ['20'] }] }
+  assert.equal(canTransfer(rule, state, last, false, 2).ordinaryShortfall, false)
+  assert.deepEqual(canTransfer(rule, state, {
+    ...last, categoryTabReads: [{ categoryIds: ['18'], categoryVerification: { emptyReason: 'stable_blank_list' } }]
+  }, false, 2), { ordinaryShortfall: true, emptyHotSpotCategoryIds: ['18'] })
+  assert.deepEqual(state.unconfirmedHotSpotCategoryIds, [])
+  assert.equal(canTransfer({ sourceKey: 'allianceRank' }, {}, partial, true, 2).ordinaryShortfall, true)
+  assert.equal(canTransfer({ sourceKey: 'allianceRank' }, {}, partial, true, 2, true).ordinaryShortfall, false)
+})
+
 test('恢复批次只执行选中的未完成账号且不改写其他检查点', async () => {
   const batchAccounts = [
     { accountId: 1, accountName: '主号A', state: 'completed', stage: 'completed' },
