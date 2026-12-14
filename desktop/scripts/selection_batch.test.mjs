@@ -40,6 +40,59 @@ const {
   resolveRecoveryCategorySelection
 } = moduleValue.exports
 
+test('有效候选缓存直接返回，修改筛选、游标或账号待复核时读取来源', async () => {
+  const start = settingsViewSource.indexOf('async function readBatchCandidateList(')
+  const end = settingsViewSource.indexOf('async function collectBatchCandidatePoolByQuota(', start)
+  assert.ok(start >= 0 && end > start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const entries = new Map()
+  let browserCalls = 0
+  let liveReads = 0
+  const read = new Function('stableJson', 'runRecovery', 'window', 'reportSelectionProgress',
+    emitted + '\nreturn readBatchCandidateList')(
+    JSON.stringify,
+    async (_args, query) => {
+      if (query.preview) entries.set(query.key, { ...query.preview, listCacheHit: true })
+      return { preview: entries.get(query.key) }
+    },
+    { api: { browser: { runBaiyingSelection: async () => {
+      browserCalls++
+      return { ok: true, listCacheEligible: true, warnings: ['正常的采集统计'] }
+    } } } },
+    () => {}
+  )
+  const params = { accountId: 11, profileKey: 'a', profilePath: 'profile-a', settings: { offset: 1, keyword: '家居' } }
+  const run = (value, mayUseCache = true) => read('batch', 'selectionSquare', 0, value, mayUseCache, () => { liveReads++ })
+  assert.equal((await run(params)).listCacheHit, undefined)
+  assert.equal((await run(params)).listCacheHit, true)
+  assert.equal(browserCalls, 1)
+  await run({ ...params, settings: { ...params.settings, offset: 2 } })
+  await run({ ...params, settings: { ...params.settings, keyword: '运动' } })
+  await run(params, false)
+  assert.equal(browserCalls, 4)
+  assert.equal(liveReads, 4)
+})
+
+test('普通来源失败只在其余来源结束后补查一次，同来源的原重复轮次被跳过', () => {
+  const start = settingsViewSource.indexOf('function candidateSourceReadSchedule<')
+  const end = settingsViewSource.indexOf('async function collectBatchCandidatePoolByQuota(', start)
+  assert.ok(start >= 0 && end > start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const createSchedule = new Function(emitted + '\nreturn candidateSourceReadSchedule')()
+  const schedule = createSchedule(['广场', '广场', '热点', '榜单'], (key) => key)
+  const reads = []
+  for (const entry of schedule.queue) {
+    if (!schedule.shouldRead(entry)) continue
+    reads.push([entry.item, entry.retry])
+    if (entry.item === '广场') assert.equal(schedule.defer(entry.item), !entry.retry)
+  }
+  assert.deepEqual(reads, [['广场', false], ['热点', false], ['榜单', false], ['广场', true]])
+})
+
 test('新旧来源筛选口径生成不同的检查点指纹，旧批次前缀和设置保留', () => {
   const start = settingsViewSource.indexOf('const POOL_FILTER_VERSION')
   const end = settingsViewSource.indexOf('function staleSavedPoolIds', start)

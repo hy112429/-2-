@@ -482,6 +482,56 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         opened.assert_called_once()
         filters.assert_not_called()
 
+    def test_rank_source_readiness_failure_keeps_category_cursor(self):
+        settings = {"_collectorSourceKey": "allianceRank", "_sourceCategoryTabOffsets": {"allianceRank": 1}}
+        error = browser_cdp.RankSourceOptionsUnavailable("带货商品榜选项未加载")
+        with patch.object(browser_cdp, "_selection_square_allowed_category_paths",
+                          return_value=[("1",), ("2",), ("3",)]), \
+                patch.object(browser_cdp, "_read_priority_source_product_ids", side_effect=error) as read:
+            _, _, results, _ = _collect_priority_source_ids(MagicMock(), settings)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(results[0]["categoryTabNextOffset"], 1)
+        self.assertEqual(results[0]["failedCategoryPath"], ["2"])
+        self.assertEqual(results[0]["status"], "skipped")
+
+    def test_applied_experience_chip_and_commission_custom_menu_offline(self):
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if not chrome.exists():
+            self.skipTest("本机没有离线测试用 Chrome")
+        with sync_playwright() as playwright:
+            browser = playwright.chromium.launch(executable_path=str(chrome), headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content("""
+                  <button id="trigger">佣金区间</button>
+                  <p>已筛选</p><span>浏览量: ≥500</span><span>商家体验分: 80分以上</span>
+                  <p>为你推荐以下商品</p>
+                  <div class="aurora-select-dropdown" hidden>
+                    <button id="custom">自定义区间</button>
+                    <section hidden><input placeholder="最低"><input placeholder="最高"></section>
+                  </div>
+                  <script>
+                    window.triggerCount = 0; window.customCount = 0;
+                    const menu = document.querySelector('.aurora-select-dropdown');
+                    document.querySelector('#trigger').onclick = () => {
+                      triggerCount++; menu.hidden = false;
+                    };
+                    document.querySelector('#custom').onclick = () => {
+                      customCount++; menu.querySelector('section').hidden = false;
+                    };
+                  </script>
+                """)
+                self.assertTrue(browser_cdp._wait_filter_applied_chip(page, "商家体验分", "80分以上", 200))
+                self.assertFalse(browser_cdp._wait_filter_applied_chip(page, "浏览量", "≥5", 200))
+                real_wait = browser_cdp._wait_commission_filter_menu
+                with patch.object(browser_cdp, "_wait_commission_filter_menu",
+                                  side_effect=lambda page, timeout_ms: real_wait(page, min(timeout_ms, 250))):
+                    menu = browser_cdp._open_commission_filter_dropdown(page, page.locator("#trigger"))
+                self.assertTrue(menu.get_by_placeholder("最低").is_visible())
+                self.assertEqual(page.evaluate("() => [triggerCount, customCount]"), [1, 1])
+            finally:
+                browser.close()
+
     def test_unreadable_optional_priority_source_is_skipped_and_next_source_continues(self):
         page = MagicMock()
 
@@ -4843,6 +4893,8 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
             result = run_selection_command(MagicMock(), MagicMock(), {"accountId": 1, "settings": settings, "previewOnly": True})
         self.assertEqual(result["candidateCount"], 0)
         self.assertEqual(result["pendingListRows"][0]["productId"], "9000000001")
+        self.assertTrue(result["listCacheEligible"])
+        self.assertTrue(result["warnings"])  # 正常统计也在 warnings，不能单靠该字段判失败。
         for operation in (search, detail, category, capture, content, cart):
             operation.assert_not_called()
 

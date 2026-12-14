@@ -322,6 +322,10 @@ class RecoverablePrioritySourceReadError(RuntimeError):
     """来源页未能读到列表结构；按本轮候选策略安全跳过该来源。"""
 
 
+class RankSourceOptionsUnavailable(RecoverablePrioritySourceReadError):
+    """榜单公共控件未就绪，检查点停留在当前类目。"""
+
+
 class HotspotCategoryListTimeout(RecoverablePrioritySourceReadError):
     """热点类目已选中，但列表未能确认就绪。"""
 
@@ -7682,14 +7686,13 @@ def _click_filter_option(
         click_error = error
 
     def is_confirmed() -> bool:
-        if verify_selected and _wait_filter_option_selected(option):
-            return True
         if confirmation_check is not None:
             try:
-                return bool(confirmation_check())
+                if confirmation_check():
+                    return True
             except Exception:
-                return False
-        return not verify_selected
+                pass
+        return _wait_filter_option_selected(option) if verify_selected else confirmation_check is None
 
     if click_error is None:
         if is_confirmed():
@@ -7756,40 +7759,7 @@ def _commission_error_requires_pause(error: BaseException) -> bool:
 
 
 def _wait_filter_applied_chip(page: Page, label: str, value: str, timeout_ms: int = 1_000) -> bool:
-    """在可见的“已筛选”摘要区回读单选条件，避免依赖关闭菜单后已卸载的 option 节点。"""
-    try:
-        page.wait_for_function("""({label, value}) => {
-          const visible = (node) => {
-            const rect = node.getBoundingClientRect();
-            const style = getComputedStyle(node);
-            return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
-          };
-          const clean = (text) => String(text || '').replace(/\\s+/g, '')
-            .replace(/[：:]/g, ':').replace(/[‐‑‒–—−]/g, '-');
-          const cleanLabel = (text) => clean(text).replace(/(数量|人数)/g, '');
-          const leaves = Array.from(document.querySelectorAll('body *')).filter((node) =>
-            node.children.length === 0 && visible(node));
-          const heading = leaves.find((node) => clean(node.innerText || node.textContent) === '已筛选');
-          const end = leaves.find((node) => clean(node.innerText || node.textContent) === '为你推荐以下商品');
-          const startY = heading ? heading.getBoundingClientRect().top : -Infinity;
-          const endY = end ? end.getBoundingClientRect().top : Infinity;
-          const wantedLabel = cleanLabel(label);
-          const wantedValue = clean(value);
-          for (const leaf of leaves) {
-            const rect = leaf.getBoundingClientRect();
-            if (rect.top < startY || rect.top >= endY) continue;
-            for (let node = leaf, depth = 0; node && depth < 4; node = node.parentElement, depth += 1) {
-              const text = clean(node.innerText || node.textContent);
-              if (text.length > 180) continue;
-              if (cleanLabel(text).includes(wantedLabel) && text.includes(wantedValue)) return true;
-            }
-          }
-          return false;
-        }""", arg={"label": label, "value": value}, timeout=timeout_ms, polling=100)
-        return True
-    except PlaywrightTimeoutError:
-        return False
-
+    return _wait_filter_summary_text(page, label, value, timeout_ms)
 
 def _wait_filter_summary_text(page: Page, label: str, value: str, timeout_ms: int = 1_000) -> bool:
     """仅回读“已筛选”结果区；弹窗中的输入与选项不能充当已应用证据。"""
@@ -7797,7 +7767,9 @@ def _wait_filter_summary_text(page: Page, label: str, value: str, timeout_ms: in
         page.wait_for_function("""({label, value}) => {
           const clean = (text) => String(text || '').replace(/\\s+/g, '')
             .replace(/[：:]/g, ':').replace(/[‐‑‒–—−]/g, '-');
-          const wanted = `${clean(label)}:${clean(value)}`;
+          const normalizeLabel = text => text.replace(/^带货达人(?:人数|数量)?$/, '带货达人');
+          const wantedLabel = normalizeLabel(clean(label));
+          const wantedValue = clean(value);
           const visible = (node) => {
             const rect = node.getBoundingClientRect();
             const style = getComputedStyle(node);
@@ -7816,7 +7788,9 @@ def _wait_filter_summary_text(page: Page, label: str, value: str, timeout_ms: in
             if (y < startY || y >= endY) return false;
             for (let node = leaf, depth = 0; node && depth < 8; node = node.parentElement, depth++) {
               const text = clean(node.innerText || node.textContent);
-              if (text.length <= 160 && text.includes(wanted)) return true;
+              const separator = text.indexOf(':');
+              if (separator >= 0 && normalizeLabel(text.slice(0, separator)) === wantedLabel &&
+                  text.slice(separator + 1).replace(/[×✕]$/, '') === wantedValue) return true;
             }
             return false;
           });
@@ -8148,15 +8122,20 @@ def _stabilize_background_filter_dropdown(page: Page) -> None:
     """后台标签页可能暂停 Aurora 入场动画，将菜单的起始缩放状态固定为可定位状态。"""
     page.evaluate("""() => {
       const styleId = 'touguang-background-filter-dropdown-fix';
-      if (document.getElementById(styleId)) return;
-      const style = document.createElement('style');
+      const existing = document.getElementById(styleId);
+      if (existing && existing.dataset.version === '2') return;
+      const style = existing || document.createElement('style');
       style.id = styleId;
+      style.dataset.version = '2';
       style.textContent = '.aurora-select-dropdown.aurora-slide-up-enter-start {' +
+        ' transform: none !important; opacity: 1 !important; }' +
+        '.aurora-select-dropdown:has(input[placeholder*="最低"]):has(input[placeholder*="最高"])' +
+        ':is(.aurora-slide-up-appear, .aurora-slide-up-enter) {' +
         ' transform: none !important; opacity: 1 !important; }' +
         // 后台页的首次出现和再次入场都可能延迟。固定多选的可点击区域，保留动画结束事件。
         '.aurora-select-dropdown[data-touguang-traffic-boost]:is(.aurora-slide-up-appear, .aurora-slide-up-enter) {' +
         ' transform: none !important; opacity: 1 !important; }';
-      (document.head || document.documentElement).appendChild(style);
+      if (!existing) (document.head || document.documentElement).appendChild(style);
     }""")
 
 
@@ -8285,7 +8264,22 @@ def _open_commission_filter_dropdown(page: Page, control: Any) -> Any:
         visible_menus = _commission_filter_menu_diagnostic(page)
         if not visible_menus.startswith("[") or visible_menus == "[]":
             return None
-        # 已看到菜单，只等待原页面稳定并重新唯一定位，不再次点击控件。
+        # 某些菜单先显示预设档位，自定义输入框已挂载但不可见。
+        # 只允许打开同一个菜单里的唯一自定义项，不重复切换佣金下拉框。
+        custom_menu = page.locator(
+            '.aurora-select-dropdown:not(.aurora-cascader-dropdown):not(.aurora-select-dropdown-hidden)'
+            ':not([class*="aurora-slide-up-leave"]):has(input[placeholder*="最低"])'
+            ':has(input[placeholder*="最高"]):visible'
+        )
+        if custom_menu.count() == 1:
+            custom = custom_menu.get_by_text(re.compile(r"^自定义(?:区间)?$"))
+            if custom.count() == 1 and custom.is_visible():
+                try:
+                    custom.click(timeout=1_200, no_wait_after=True)
+                except PlaywrightTimeoutError:
+                    # 点击可能已经发出，以下通过输入框回读。
+                    pass
+        # 无唯一可操作项目时只等待原菜单重新定位。
         menu = _wait_commission_filter_menu(page, timeout_ms=1_200)
         if menu is None:
             latest_menus = _commission_filter_menu_diagnostic(page)
@@ -10537,10 +10531,17 @@ def _rank_row_matches_price(row: Dict[str, Any], value: str) -> bool:
 
 def _select_rank_source_options(page: Page, settings: Dict[str, Any]) -> Dict[str, str]:
     config = settings.get("sources") if isinstance(settings.get("sources"), dict) else {}
+    board = page.get_by_text(str(config.get("rankBoard") or "爆款榜"), exact=True).first
     try:
-        page.get_by_text("爆款榜", exact=True).first.wait_for(state="visible", timeout=8_000)
-    except PlaywrightTimeoutError as error:
-        raise RecoverablePrioritySourceReadError("带货商品榜选项未加载，不能确认榜单类型") from error
+        board.wait_for(state="visible", timeout=8_000)
+    except PlaywrightTimeoutError:
+        kind, prompt = _visible_baiying_prompt(page)
+        if kind:
+            raise BaiyingCollectorPageBlocked(f"带货商品榜页面存在待处理提示：{prompt}")
+        try:
+            board.wait_for(state="visible", timeout=2_000)
+        except PlaywrightTimeoutError as error:
+            raise RankSourceOptionsUnavailable("带货商品榜选项未加载，不能确认榜单类型") from error
     def visible_options(names: Sequence[str]) -> list[Any]:
         options: list[Any] = []
         for name in names:
@@ -10587,7 +10588,7 @@ def _select_rank_source_options(page: Page, settings: Dict[str, Any]) -> Dict[st
 
 def _candidate_source_scroll_checkpoint_key(settings: Optional[Dict[str, Any]], source_key: str) -> str:
     config = settings if isinstance(settings, dict) else {}
-    raw_path = config.get("_quotaCategoryPath") or config.get("_sourceCategoryPath")
+    raw_path = config.get("_sourceCategoryPath") or config.get("_quotaCategoryPath")
     if not isinstance(raw_path, list):
         selection = config.get("categorySelection")
         raw_path = [
@@ -10964,13 +10965,18 @@ def _read_priority_source_product_ids_once(
 
         rank_selection: Dict[str, Any] = {}
         if source_key == "allianceRank":
-            rank_selection = _select_rank_source_options(source_page, settings or {})
+            try:
+                rank_selection = _select_rank_source_options(source_page, settings or {})
+            except RankSourceOptionsUnavailable as error:
+                if rate_limit_errors:
+                    raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求") from error
+                raise
             config = settings.get("sources") if isinstance(settings, dict) and isinstance(settings.get("sources"), dict) else {}
             quota_path = settings.get("_quotaCategoryPath") if isinstance(settings, dict) else None
             source_path = settings.get("_sourceCategoryPath") if isinstance(settings, dict) else None
             requested_path = (
-                quota_path if isinstance(quota_path, list) and quota_path else
                 source_path if isinstance(source_path, list) and source_path else
+                quota_path if isinstance(quota_path, list) and quota_path else
                 config.get("rankCategoryPath", [])
             )
             requested_path = _rank_category_ids(requested_path)
@@ -12115,6 +12121,7 @@ def _collect_priority_source_ids(
                     rank_rows_by_product: Dict[str, Dict[str, Any]] = {}
                     rank_reads: list[Dict[str, Any]] = []
                     rank_read_warnings: list[str] = []
+                    rank_failed_path: Optional[list[str]] = None
                     rank_attempted = 0
                     for category_path in rank_batch:
                         if list_check_limit is not None and len(rank_rows_by_product.keys() - list_check_skip_ids) >= list_check_limit:
@@ -12147,6 +12154,11 @@ def _collect_priority_source_ids(
                                     )
                                 else:
                                     rank_rows_by_product[product_id] = row
+                        except RankSourceOptionsUnavailable as error:
+                            rank_attempted -= 1
+                            rank_failed_path = list(category_path)
+                            rank_read_warnings.append(_safe_diagnostic_text(error, 180))
+                            break
                         except Exception as error:
                             if _selection_error_requires_pause(error):
                                 raise
@@ -12163,6 +12175,7 @@ def _collect_priority_source_ids(
                         "sourceKey": source_key, "label": label,
                         "status": "read" if product_ids else ("skipped" if rank_read_warnings else "empty"),
                         **({"readError": "；".join(rank_read_warnings)[:600]} if rank_read_warnings else {}),
+                        **({"failedCategoryPath": rank_failed_path} if rank_failed_path else {}),
                         "productCount": len(product_ids), "parsedCandidateCount": len(product_rows),
                         "categoryTabReads": rank_reads,
                         "categoryTabNextOffset": rank_offset + rank_attempted,
@@ -14487,6 +14500,9 @@ def _visible_source_candidate_result(
         "recommendedCategories": recommendations,
         "categoryEnrichment": category_enrichment,
         "pendingListRows": pending_list_rows,
+        "listCacheEligible": list_only and not (
+            warnings or fatal_category_error or source_category_unavailable
+        ),
         "selectionStrategy": "visible_priority_sources",
         "sourceProductCount": source_product_count,
         "sourceStatistics": {
@@ -16238,6 +16254,10 @@ def _apply_one_category_and_collect_candidates(
             f"诊断文件 {diagnostic.get('jsonPath', '未能保存')}；"
             f"截图 {diagnostic.get('screenshotPath', '未能保存')}。"
         )
+        if rate_limit_error:
+            raise RuntimeError(f"{request_status}{artifact_status}") from error
+        if login_error:
+            raise BaiyingLoginRequired(f"{error}；{request_status}{artifact_status}") from error
         if isinstance(error, CommissionFilterUnconfirmed):
             raise CommissionFilterUnconfirmed(
                 f"COMMISSION_FILTER_UNCONFIRMED：选品广场佣金筛选状态不明；{request_status}{artifact_status}"
@@ -16525,6 +16545,8 @@ def _selection_item_requires_browser(item: Any) -> bool:
 
 def _selection_error_requires_pause(error: BaseException) -> bool:
     """账号/浏览器/限流状态不确定时暂停；普通类目查询错误允许跳过该类目。"""
+    if isinstance(error, (BaiyingCollectorPageBlocked, BaiyingLoginRequired)):
+        return True
     if isinstance(error, CommissionFilterUnconfirmed):
         return False
     if isinstance(error, (CandidateCartSkip, HotspotCategoryMenuObstruction)):

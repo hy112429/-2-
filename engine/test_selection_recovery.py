@@ -30,6 +30,39 @@ class SelectionRecoveryTests(unittest.TestCase):
         self.connection.close()
         self.temp_dir.cleanup()
 
+    def test_candidate_list_cache_is_short_lived_and_batch_scoped(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        selection_recovery.create_batch(self.connection, "cached", self._collector_batch(120, capped=True))
+        key = {"accountId": 11, "sourceKey": "selectionSquare", "key": "profile/filter/cursor", "verificationLimit": 2}
+        read = selection_recovery.candidate_list_cache
+        self.assertIsNone(read(self.connection, "cached", key))
+        candidate = {**self._collected_candidate(0), "imageUrl": "https://example.invalid/token"}
+        preview = {
+            "ok": True,
+            "listCacheEligible": True,
+            "prioritySourceResults": [{"sourceKey": "selectionSquare", "status": "read", "pagePath": "/private"}],
+            "candidates": [candidate],
+            "listVerification": {"checkedIds": [candidate["productId"]], "hasMore": True},
+        }
+        for error in ({"collectorStopReason": "平台验证"}, {"listCacheEligible": False},
+                      {"listVerification": None}, {"candidates": []}):
+            read(self.connection, "cached", {**key, "preview": {**preview, **error}})
+            self.assertIsNone(read(self.connection, "cached", key))
+        read(self.connection, "cached", {**key, "preview": preview})
+        with selection_recovery.connect(self.db_path) as reopened:
+            cached = read(reopened, "cached", key)
+            self.assertTrue(cached["listCacheHit"])
+            self.assertEqual(cached["listVerification"], preview["listVerification"])
+            self.assertTrue(cached["candidates"][0]["capturedAt"])
+            self.assertNotIn("imageUrl", cached["candidates"][0])
+            self.assertNotIn("pagePath", cached["prioritySourceResults"][0])
+            for changed in ({"accountId": 12}, {"sourceKey": "allianceRank"}, {"key": "profile/filter/new-cursor"}):
+                self.assertIsNone(read(reopened, "cached", {**key, **changed}))
+            self.assertIsNone(read(reopened, "batch-a", key))
+            reopened.execute("UPDATE selection_list_cache SET captured_at=0")
+            self.assertIsNone(read(reopened, "cached", key))
+        reopened.close()
+
     def test_new_candidate_pool_rejects_a_target_above_collector_capacity(self):
         selection_recovery.update_batch(self.connection, "batch-a", "completed")
         batch = self._collector_batch(121, capped=True)
@@ -38,6 +71,39 @@ class SelectionRecoveryTests(unittest.TestCase):
         self.assertIsNone(self.connection.execute(
             "SELECT 1 FROM selection_run_batches WHERE batch_id='over-capacity'"
         ).fetchone())
+
+    def test_pool_checkpoint_keeps_unsuccessful_source_cursor_and_other_source_progress(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        batch = self._collector_batch(120, capped=True)
+        rules = [
+            {"id": rule_id, "sourceKey": source_key, "categoryPath": ["101"], "target": 60}
+            for rule_id, source_key in (("rank", "allianceRank"), ("square", "selectionSquare"))
+        ]
+        batch["settingsSnapshot"].update(candidatePoolMode="quota", candidatePoolQuotas=rules)
+        selection_recovery.create_batch(self.connection, "source-progress", batch)
+        selection_recovery.save_candidate_pool(self.connection, "source-progress", {
+            "target": 120, "mode": "quota", "quotaRules": rules,
+            "collectorAccountIds": [11, 12], "collectorAccountId": 11,
+            "filterFingerprint": "source-progress",
+            "rows": [{**self._collected_candidate(0), "quotaRuleId": "square"}],
+            "sourceState": {"collectors": {"11": {
+                "tabOffsets": {"allianceRank": 5, "selectionSquare": 2},
+                "ruleStates": {
+                    "rank": {"categoryTabOffset": 5, "exhausted": False, "nextRetryAt": "2026-12-15T00:10:00"},
+                    "square": {"categoryTabOffset": 2, "exhausted": True},
+                },
+            }}},
+        })
+        snapshot = json.loads(self.connection.execute(
+            "SELECT payload_json FROM selection_run_batches WHERE batch_id='source-progress'"
+        ).fetchone()["payload_json"])["candidatePool"]
+        state = snapshot["sourceState"]
+        self.assertTrue(state["autoResumeAllowed"])
+        self.assertEqual(len(snapshot["rows"]), 1)
+        collector = state["collectors"]["11"]
+        self.assertEqual(collector["tabOffsets"], {"allianceRank": 5, "selectionSquare": 2})
+        self.assertEqual(collector["ruleStates"]["rank"]["nextRetryAt"], "2026-12-15T00:10:00")
+        self.assertTrue(collector["ruleStates"]["square"]["exhausted"])
 
     def test_capped_pool_counts_unique_products_and_rejects_account_overflow(self):
         selection_recovery.update_batch(self.connection, "batch-a", "completed")

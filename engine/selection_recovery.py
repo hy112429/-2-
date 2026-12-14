@@ -43,6 +43,10 @@ def connect(db_path: Path) -> sqlite3.Connection:
     connection.execute("PRAGMA journal_mode = WAL")
     connection.execute("PRAGMA busy_timeout = 30000")
     connection.executescript(
+        "CREATE TABLE IF NOT EXISTS selection_list_cache ("
+        "batch_id TEXT NOT NULL, cache_key TEXT NOT NULL, "
+        "captured_at INTEGER NOT NULL, result_json TEXT NOT NULL, "
+        "PRIMARY KEY(batch_id, cache_key));"
         "CREATE TABLE IF NOT EXISTS selection_run_batches ("
         "batch_id TEXT PRIMARY KEY, state TEXT NOT NULL, payload_json TEXT NOT NULL, "
         "created_at TEXT NOT NULL, updated_at TEXT NOT NULL);"
@@ -410,6 +414,121 @@ POOL_CANDIDATE_FIELDS = frozenset({
 
 
 POOL_FILTER_VERSION = "v2:"
+LIST_CACHE_TTL_SECONDS = 15 * 60
+LIST_CACHE_MAX_ENTRIES = 64
+
+
+def candidate_list_cache(connection: sqlite3.Connection, batch_id: str, value: dict) -> Optional[dict]:
+    key = value.get("key")
+    source = value.get("sourceKey")
+    if type(value.get("accountId")) is not int or not isinstance(key, str) or not key or len(key) > 1_000_000 or source not in {
+        "hotSpot", "allianceRank", "selectionSquare"
+    }:
+        return None
+    batch = connection.execute(
+        "SELECT payload_json FROM selection_run_batches WHERE batch_id=? AND state IN ('in_progress','needs_retry')",
+        (batch_id,),
+    ).fetchone()
+    if not batch:
+        return None
+    settings = decode_json(batch["payload_json"], {}).get("settingsSnapshot") or {}
+    if value.get("accountId") not in (settings.get("candidateCollectorAccountIds") or []):
+        return None
+    cache_key = hashlib.sha256(json.dumps([value["accountId"], source, key]).encode()).hexdigest()
+    now = datetime.now(timezone.utc)
+    lower_bound = int(now.timestamp()) - LIST_CACHE_TTL_SECONDS
+    if "preview" not in value:
+        cached = connection.execute(
+            "SELECT result_json FROM selection_list_cache WHERE batch_id=? AND cache_key=? AND captured_at>? AND captured_at<=?",
+            (batch_id, cache_key, lower_bound, int(now.timestamp())),
+        ).fetchone()
+        return decode_json(cached["result_json"], None) if cached else None
+
+    preview = value["preview"]
+    if (not isinstance(preview, dict) or preview.get("ok") is not True or
+            preview.get("listCacheEligible") is not True or preview.get("collectorStopReason")):
+        return None
+    sources = preview.get("prioritySourceResults")
+    if not isinstance(sources, list) or not all(isinstance(row, dict) for row in sources):
+        return None
+    if any(row.get("readError") or row.get("status") == "skipped" or row.get("deferredCategories") for row in sources):
+        return None
+    if sum(row.get("sourceKey") == source and row.get("status") == "read" for row in sources) != 1:
+        return None
+    candidates = preview.get("candidates")
+    if not isinstance(candidates, list) or not 1 <= len(candidates) <= 2000:
+        return None
+    captured_at = now.isoformat()
+    safe_candidates = []
+    for row in candidates:
+        if not isinstance(row, dict) or not re.fullmatch(r"\d{8,20}", str(row.get("productId", ""))) or not row.get("title"):
+            return None
+        safe = {field: row[field] for field in POOL_CANDIDATE_FIELDS if field in row}
+        safe["capturedAt"] = row.get("capturedAt") or captured_at
+        safe_candidates.append(safe)
+    # 只缓存本地流程使用的结构化回执，避免保留诊断、页面地址和原始响应。
+    source_fields = {
+        "sourceKey", "label", "status", "productCount", "sourceFilterRejected",
+        "scrollPosition", "scrollPositions", "categoryTabNextOffset", "categoryTabTotal",
+        "categoryTabReadLimitReached", "sourceReadLimitReached",
+    }
+    safe_sources = []
+    for row in sources:
+        safe_source = {field: row[field] for field in source_fields if field in row}
+        if row.get("categoryTabReads"):
+            safe_source["categoryTabReads"] = [
+                {"categoryIds": entry.get("categoryIds") or [],
+                 "categoryVerification": {"emptyReason": "本次列表确认无商品"}
+                 if (entry.get("categoryVerification") or {}).get("emptyReason") else {}}
+                for entry in row["categoryTabReads"] if isinstance(entry, dict)
+            ]
+        safe_sources.append(safe_source)
+    result = {
+        "ok": True, "candidates": safe_candidates, "listCacheHit": True,
+        "prioritySourceResults": safe_sources,
+    }
+    if (preview.get("categoryEnrichment") or {}).get("detailAttemptedProductIds"):
+        return None
+    result["pendingListRows"] = [
+        list_evidence_row({**row, "capturedAt": row.get("capturedAt") or captured_at}, row["missingReasons"])
+        for row in preview.get("pendingListRows") or [] if isinstance(row, dict) and
+        isinstance(row.get("missingReasons"), list)
+    ][:2000]
+    result["rejectedCandidates"] = [
+        {"productId": row.get("productId"), "thresholdReasons": (row.get("thresholdReasons") or [])[:1],
+         "analysisStatus": row.get("analysisStatus")}
+        for row in preview.get("rejectedCandidates") or [] if isinstance(row, dict)
+    ]
+    verification = preview.get("listVerification")
+    verification_limit = value.get("verificationLimit")
+    if verification_limit is not None and (
+        type(verification_limit) is not int or not 1 <= verification_limit <= 2000 or verification is None
+    ):
+        return None
+    if verification is not None:
+        if not isinstance(verification, dict) or type(verification.get("hasMore")) is not bool:
+            return None
+        checked = verification.get("checkedIds")
+        if not isinstance(checked, list) or len(checked) > (verification_limit or 2000) or any(
+            not isinstance(item, str) or not item.isdigit() for item in checked
+        ) or len(set(checked)) != len(checked):
+            return None
+        result["listVerification"] = {"checkedIds": checked, "hasMore": verification["hasMore"]}
+    serialized = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if len(serialized.encode()) > 512_000:
+        return None
+    with connection:
+        connection.execute("DELETE FROM selection_list_cache WHERE captured_at<=?", (lower_bound,))
+        connection.execute(
+            "INSERT OR REPLACE INTO selection_list_cache VALUES (?, ?, ?, ?)",
+            (batch_id, cache_key, int(now.timestamp()), serialized),
+        )
+        connection.execute(
+            "DELETE FROM selection_list_cache WHERE rowid IN ("
+            "SELECT rowid FROM selection_list_cache ORDER BY captured_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+            (LIST_CACHE_MAX_ENTRIES,),
+        )
+    return None
 POOL_RISING_TREND_PREFERENCE = "只选上升"
 POOL_FILTER_METRICS = {
     "月销": "monthlySales", "浏览量": "views", "带货达人数": "creatorCount",
@@ -2781,6 +2900,8 @@ def build_parser() -> argparse.ArgumentParser:
     refresh.add_argument("--batch-id", required=True)
     save_pool = batch_sub.add_parser("pool-save")
     save_pool.add_argument("--batch-id", required=True)
+    list_cache = batch_sub.add_parser("pool-list-cache")
+    list_cache.add_argument("--batch-id", required=True)
     batch_sub.add_parser("pool-match")
     reuse_pool = batch_sub.add_parser("pool-reuse")
     reuse_pool.add_argument("--batch-id", required=True)
@@ -2902,6 +3023,9 @@ def main() -> int:
             if args.command == "batch" and args.action == "pool-save":
                 payload = json.load(sys.stdin)
                 return emit({"pool": save_candidate_pool(connection, args.batch_id, payload)})
+            if args.command == "batch" and args.action == "pool-list-cache":
+                payload = json.load(sys.stdin)
+                return emit({"preview": candidate_list_cache(connection, args.batch_id, payload)})
             if args.command == "batch" and args.action == "pool-reuse":
                 payload = json.load(sys.stdin)
                 return emit({"pool": reuse_candidate_pool(
