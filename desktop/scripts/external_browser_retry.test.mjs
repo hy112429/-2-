@@ -369,3 +369,29 @@ test('同一账号的重复关闭请求共用一次关闭，会话确认前禁�
   }
   assert.deepEqual(commands, [{ id: 1, method: 'Browser.close' }])
 })
+
+
+test('选中商品的成功检查点及时发出展示回执，失败和未就绪事件不计数', () => {
+  const start = source.indexOf('onSelectionCheckpoint: poolSelection ? (payload) => {')
+  const end = source.indexOf('} : undefined', start)
+  const body = source.slice(start + 'onSelectionCheckpoint: poolSelection ? (payload) => {'.length, end)
+  const code = ts.transpileModule(body, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const events = []
+  const results = new Map()
+  const productId = '3437416736280974914'
+  const callback = new Function('selectedProducts', 'started', 'attempted', 'results', 'renewTimeout', 'timeoutMs', 'onProgress',
+    'let checkpointReady = false; return (payload) => {' + code + '}')(
+      new Set([productId]), new Set(), new Set(), results, () => {}, 60000, (event) => events.push(event))
+  callback({ phase: 'confirmed', productId, item: { productId, cartAdded: true } })
+  assert.equal(events.length, 0)
+  callback({ phase: 'ready' })
+  callback({ phase: 'finished', productId, item: { productId, cartAdded: false } })
+  assert.equal(events.length, 0)
+  callback({ phase: 'confirmed', productId, item: { productId, cartAdded: true } })
+  assert.equal(events.length, 1)
+  assert.equal(events[0].stage, '加车回读已确认')
+  assert.equal(events[0].productId, productId)
+  callback({ phase: 'confirmed', productId: '3820927851633443249', item: { productId: '3820927851633443249', cartAdded: true } })
+  assert.equal(events.length, 1)
+  assert.equal(results.get(productId).cartAdded, true)
+})

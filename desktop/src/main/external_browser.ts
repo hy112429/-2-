@@ -745,6 +745,10 @@ function sendBridgeCommand(
           if (item?.productId === productId && (results.get(productId)?.cartAdded !== true || item.cartAdded === true)) {
             const cartAttempted = attempted.has(productId)
             results.set(productId, cartAttempted ? { ...item, cartAttempted: true } : item)
+            if (item.cartAdded === true) {
+              onProgress?.({ stage: '加车回读已确认', productId,
+                message: `商品 ${productId} 已在当前账号选品车回读确认` })
+            }
           }
           if (payload['phase'] === 'finished') renewTimeout(60_000)
         }

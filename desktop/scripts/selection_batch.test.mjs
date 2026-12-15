@@ -51,6 +51,8 @@ test('有效候选缓存直接返回，修改筛选、游标或账号待复核�
   let browserCalls = 0
   let liveReads = 0
   const read = new Function('stableJson', 'runRecovery', 'window', 'reportSelectionProgress',
+    'candidatePoolNextReadAt', 'candidatePoolLastReadFinishedAt', 'CANDIDATE_POOL_READ_INTERVAL_MS',
+    'manualPausePending', 'selectionViewUnmounted',
     emitted + '\nreturn readBatchCandidateList')(
     JSON.stringify,
     async (_args, query) => {
@@ -61,7 +63,7 @@ test('有效候选缓存直接返回，修改筛选、游标或账号待复核�
       browserCalls++
       return { ok: true, listCacheEligible: true, warnings: ['正常的采集统计'] }
     } } } },
-    () => {}
+    () => {}, { value: null }, 0, 0, () => false, false
   )
   const params = { accountId: 11, profileKey: 'a', profilePath: 'profile-a', settings: { offset: 1, keyword: '家居' } }
   const run = (value, mayUseCache = true) => read('batch', 'selectionSquare', 0, value, mayUseCache, () => { liveReads++ })
@@ -73,6 +75,100 @@ test('有效候选缓存直接返回，修改筛选、游标或账号待复核�
   await run(params, false)
   assert.equal(browserCalls, 4)
   assert.equal(liveReads, 4)
+})
+
+test('慢速采集失败后仍间隔90秒，暂停等待不会发出下一次列表请求', async () => {
+  const start = settingsViewSource.indexOf('async function readBatchCandidateList(')
+  const end = settingsViewSource.indexOf('async function collectBatchCandidatePoolByQuota(', start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  let now = 100_000
+  let paused = false
+  const calls = []
+  const deadlines = { value: null }
+  const window = { setTimeout: (callback, ms) => { now += ms; callback() }, api: { browser: {
+    runBaiyingSelection: async (params) => {
+      calls.push({ at: now, params })
+      if (calls.length === 1) throw new Error('普通列表超时')
+      return { ok: true }
+    }
+  } } }
+  const read = new Function('stableJson', 'runRecovery', 'window', 'reportSelectionProgress',
+    'candidatePoolNextReadAt', 'candidatePoolLastReadFinishedAt', 'CANDIDATE_POOL_READ_INTERVAL_MS',
+    'manualPausePending', 'selectionViewUnmounted', 'Date', emitted + '\nreturn readBatchCandidateList')(
+    JSON.stringify, async () => null, window, () => {}, deadlines, 0, 90_000,
+    () => paused, false, { now: () => now }
+  )
+  const params = { accountId: 11, settings: { _candidateListVerificationLimit: 90 } }
+  const run = () => read('batch', 'hotSpot', 0, params, false, () => {})
+  await assert.rejects(run, /普通列表超时/)
+  await run()
+  assert.equal(calls[1].at - calls[0].at, 90_000)
+  assert.equal(calls[1].params.settings._candidateListVerificationLimit, 30)
+  assert.equal(calls[1].params.settings._candidatePoolScrollSteps, 1)
+  assert.equal(calls[1].params.settings._candidatePoolSlowCollection, true)
+  paused = true
+  await assert.rejects(run, /已暂停候选池采集/)
+  assert.equal(calls.length, 2)
+  assert.equal(deadlines.value, null)
+})
+
+test('选品入口候选不足只保存等待，不发起采集；已有池达标才放行消费', async () => {
+  const start = settingsViewSource.indexOf('    const ensureConsumerPoolReady = async')
+  const end = settingsViewSource.indexOf('    const firstSelectionPassFinished', start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  let available = 1
+  let admitted = 0
+  const batch = { batchId: 'batch', payload: { candidatePool: { target: 10, rows: [] } } }
+  const recoveryBatch = { value: batch }
+  const notice = { value: '' }
+  const names = ['recoveryBatch', 'candidatePoolRateLimitDeadline', 'runRecovery', 'requireRecoveryBatchResult',
+    'batchId', 'notice', 'persistedAccounts', 'activeTaskAccounts', 'poolMode', 'hasStartedSelectionConsumer',
+    'batch', 'readValidBatchPool', 'hasBatchCandidatePoolReachedThreshold', 'CANDIDATE_POOL_START_PERCENT',
+    'pauseBatchAtSafeBoundary', 'showSavedPoolCheckpoint', 'selectionProgress', 'persistAccount', 'appendBatchLog']
+  const check = new Function(...names, emitted + '\nreturn ensureConsumerPoolReady')(
+    recoveryBatch, () => 0, async () => ({ batch }), (result) => result.batch, 'batch', notice,
+    [{ accountId: 11, state: 'queued' }], [{ id: 11 }], true, () => false, batch,
+    async () => ({ pool: { target: 10 }, rows: Array(available).fill({}) }), (count, target) => count >= target * .8,
+    80, async () => false, () => {}, { value: {} }, async () => { admitted++ }, async () => {}
+  )
+  assert.equal(await check(), false)
+  assert.match(notice.value, /选品不会触发采集/)
+  assert.equal(admitted, 0)
+  available = 8
+  assert.equal(await check(), true)
+  assert.equal(admitted, 1)
+})
+
+test('独立候选池达到80%仍继续补到全部目标，仅安排采集不启动消费', async () => {
+  const start = settingsViewSource.indexOf('    if (preparePoolOnly) {')
+  const end = settingsViewSource.indexOf('    const ensureConsumerPoolReady', start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  for (const available of [2, 8, 10]) {
+    let collections = 0
+    let consumerStarts = 0
+    let scheduled = 0
+    const batch = { batchId: 'batch', payload: { candidatePool: { rows: [], target: 10 } } }
+    const notice = { value: '' }
+    const names = ['preparePoolOnly', 'poolMode', 'readValidBatchPool', 'hasBatchCandidatePoolReachedThreshold',
+      'collectPool', 'batch', 'pauseBatchAtSafeBoundary', 'batchId', 'requireRecoveryBatchResult', 'runRecovery',
+      'recoveryBatch', 'showSavedPoolCheckpoint', 'notice', 'CANDIDATE_POOL_START_PERCENT', 'selectionProgress',
+      'canResumePendingCandidatePool', 'scheduleCandidatePoolResume', 'consumerStart']
+    const run = new Function(...names, `return (async () => { ${emitted}\nconsumerStart() })()`)
+    await run(true, true, async () => ({ pool: { target: 10 }, rows: Array(available).fill({}) }),
+      (count, target) => count >= target * .8, async () => { collections++; return {} }, batch,
+      async () => false, 'batch', (result) => result.batch, async () => ({ batch }), { value: batch },
+      () => {}, notice, 80, { value: {} }, async () => true, () => { scheduled++ }, () => { consumerStarts++ })
+    assert.equal(consumerStarts, 0)
+    assert.equal(collections, available < 10 ? 1 : 0)
+    assert.equal(scheduled, available < 10 ? 1 : 0)
+    if (available >= 10) assert.match(notice.value, /手动点击/)
+  }
 })
 
 test('普通来源失败只在其余来源结束后补查一次，同来源的原重复轮次被跳过', () => {
@@ -858,4 +954,52 @@ test('缺失、重复或与目录冲突的候选来源路径会阻止恢复查�
       level3: ['1000000724__RC_CASCADER_SPLIT__1000009094']
     } }
   ], [14], recoveryCategoryTree).error, /无法映射到唯一查询路径/)
+})
+
+
+test('加车回执立即按批次账号商品去重，拒绝失败、预览和其他账号事件', () => {
+  const start = settingsViewSource.indexOf('function recordLiveCartReceipt(')
+  const end = settingsViewSource.indexOf('function liveConsumerStage(', start)
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const progress = { value: { mode: 'batch', state: 'running', accountId: 2 } }
+  const active = { value: 'batch-a' }
+  const batch = { value: { batchId: 'batch-a' } }
+  const receipts = { value: {} }
+  const record = new Function('selectionProgress', 'activeSelectionRunBatchId', 'recoveryBatch', 'liveCartReceipts',
+    emitted + '\nreturn recordLiveCartReceipt')(progress, active, batch, receipts)
+  const event = { accountId: 2, stage: '加车回读已确认', productId: '3437416736280974914' }
+  record({ ...event, stage: '开始加车' })
+  record({ ...event, accountId: 3 })
+  assert.deepEqual(receipts.value, {})
+  record(event)
+  record(event)
+  record({ ...event, productId: '3820927851633443249' })
+  assert.equal(receipts.value['batch-a:2'].length, 2)
+  progress.value.mode = 'preview'
+  record({ ...event, productId: '3707706438580306304' })
+  progress.value.mode = 'batch'
+  batch.value.batchId = 'batch-b'
+  record({ ...event, productId: '3707706438580306304' })
+  assert.equal(receipts.value['batch-a:2'].length, 2)
+})
+
+test('来源筛选提示只在消费候选池阶段改为定位加车，采集和预览保持原提示', () => {
+  const start = settingsViewSource.indexOf('function liveConsumerStage(')
+  const end = settingsViewSource.indexOf('\n}', start) + 2
+  const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const progress = { value: { mode: 'batch' } }
+  const phase = { value: 'account' }
+  const present = new Function('selectionProgress', 'batchProgressPhase', 'candidatePoolProgress',
+    emitted + '\nreturn liveConsumerStage')(progress, phase, { value: {} })
+  assert.match(present('应用当前类目及商品筛选'), /定位候选池商品.*加车/)
+  assert.equal(present('商品详情图转视频'), '商品详情图转视频')
+  phase.value = 'pool'
+  assert.equal(present('应用当前类目及商品筛选'), '应用当前类目及商品筛选')
+  phase.value = 'account'
+  progress.value.mode = 'preview'
+  assert.equal(present('应用当前类目及商品筛选'), '应用当前类目及商品筛选')
 })

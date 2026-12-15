@@ -27,6 +27,62 @@ interface CachedProduct {
 // ---------------------------------------------------------------- 搜索状态
 
 const productId = ref('')
+const productIdInput = ref<HTMLInputElement | null>(null)
+const PRODUCT_QUERY_HISTORY_KEY = 'product-query-history.v1'
+const PRODUCT_QUERY_HISTORY_LIMIT = 30
+interface ProductQueryHistoryItem {
+  productId: string
+  title: string
+  searchedAt: string
+}
+const productQueryHistoryNotice = ref('')
+const productQueryHistory = ref<ProductQueryHistoryItem[]>(loadProductQueryHistory())
+
+function loadProductQueryHistory(): ProductQueryHistoryItem[] {
+  try {
+    const stored: unknown = JSON.parse(window.localStorage.getItem(PRODUCT_QUERY_HISTORY_KEY) ?? '[]')
+    if (!Array.isArray(stored)) return []
+    const seen = new Set<string>()
+    return stored.filter((row): row is ProductQueryHistoryItem => {
+      if (!row || typeof row !== 'object' || typeof row.productId !== 'string' || !/^\d{8,20}$/.test(row.productId) ||
+          typeof row.searchedAt !== 'string' || !Number.isFinite(Date.parse(row.searchedAt)) ||
+          typeof row.title !== 'string' || seen.has(row.productId)) return false
+      seen.add(row.productId)
+      return true
+    }).slice(0, PRODUCT_QUERY_HISTORY_LIMIT)
+  } catch {
+    productQueryHistoryNotice.value = '暂时无法读取本地查询历史。'
+    return []
+  }
+}
+
+function rememberProductQuery(id: string, title?: string | null, updateTitleOnly = false): void {
+  const previous = productQueryHistory.value.find((row) => row.productId === id)
+  const row: ProductQueryHistoryItem = {
+    productId: id,
+    title: title?.trim().slice(0, 200) || previous?.title || '',
+    searchedAt: updateTitleOnly && previous ? previous.searchedAt : new Date().toISOString()
+  }
+  productQueryHistory.value = [row, ...productQueryHistory.value.filter((item) => item.productId !== id)]
+    .slice(0, PRODUCT_QUERY_HISTORY_LIMIT)
+  try {
+    window.localStorage.setItem(PRODUCT_QUERY_HISTORY_KEY, JSON.stringify(productQueryHistory.value))
+    productQueryHistoryNotice.value = ''
+  } catch {
+    productQueryHistoryNotice.value = '本次查询历史暂未保存，重启后可能不可见。'
+  }
+}
+
+function fillFromProductQueryHistory(id: string): void {
+  if (searchBusy.value || queueRunning.value) return
+  productId.value = id
+  productIdInput.value?.focus()
+}
+
+function formatQueryHistoryTime(value: string): string {
+  return new Date(value).toLocaleString('zh-CN', { hour12: false })
+}
+
 const searchBusy = ref(false)
 const error = ref('')
 const searchStatus = ref('')
@@ -187,6 +243,7 @@ async function search(): Promise<void> {
     error.value = '请输入 8–20 位数字商品 ID'
     return
   }
+  rememberProductQuery(id)
   searchBusy.value = true
   error.value = ''
   queueSummary.value = ''
@@ -206,6 +263,7 @@ async function search(): Promise<void> {
   try {
     const r = await queryCachedProduct(id)
     const product: CachedProduct = r.product ?? { product_id: id, captured_at: new Date().toISOString() }
+    rememberProductQuery(id, product.title, true)
     foundProduct.value = product
     const result = await window.api.baiying.promotionVideos({ productId: id })
     diagnosticId = result.diagnosticId
@@ -1466,6 +1524,7 @@ onBeforeUnmount(() => {
       <label class="fld">
         <span class="fld-label">商品 ID</span>
         <input
+          ref="productIdInput"
           v-model="productId"
           class="input id-input"
           placeholder="输入商品 ID，如 3829105980558409845"
@@ -1482,6 +1541,26 @@ onBeforeUnmount(() => {
         <span class="error">{{ error }}</span>
       </div>
     </div>
+
+    <section class="product-query-history" aria-label="商品 ID 最近查询">
+      <div class="product-query-history-heading">
+        <strong>最近查询<span v-if="productQueryHistory.length">（{{ productQueryHistory.length }}）</span></strong>
+        <span>点击回填商品 ID</span>
+      </div>
+      <ul v-if="productQueryHistory.length" class="product-query-history-list">
+        <li v-for="item in productQueryHistory" :key="item.productId">
+          <button type="button" :disabled="searchBusy || queueRunning"
+            :aria-label="`回填商品 ID ${item.productId}`"
+            @click="fillFromProductQueryHistory(item.productId)">
+            <span class="mono">{{ item.productId }}</span>
+            <span v-if="item.title" class="product-query-history-title" :title="item.title">{{ item.title }}</span>
+            <time :datetime="item.searchedAt">{{ formatQueryHistoryTime(item.searchedAt) }}</time>
+          </button>
+        </li>
+      </ul>
+      <p v-else class="hint">暂无商品 ID 查询记录，查询后会保存在这里。</p>
+      <p v-if="productQueryHistoryNotice" class="notice" role="status">{{ productQueryHistoryNotice }}</p>
+    </section>
 
     <details class="advanced-panel">
       <summary>账号额度与千川授权设置</summary>
@@ -1878,6 +1957,16 @@ onBeforeUnmount(() => {
 .query-head span { color: var(--text-muted); font-size: 11px; }
 
 /* ---------- 搜索区 ---------- */
+.product-query-history { border: 1px solid var(--border); border-radius: var(--radius-control); padding: 10px 12px; }
+.product-query-history-heading { display: flex; gap: 12px; align-items: baseline; margin-bottom: 6px; font-size: 12px; }
+.product-query-history-heading > span { color: var(--text-muted); }
+.product-query-history-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 6px; max-height: 170px; overflow-y: auto; margin: 0; padding: 0; list-style: none; }
+.product-query-history-list li { min-width: 0; }
+.product-query-history-list button { display: flex; flex-direction: column; gap: 3px; width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--surface); color: var(--text); text-align: left; cursor: pointer; }
+.product-query-history-list button:hover:not(:disabled) { border-color: var(--brand); }
+.product-query-history-list button:disabled { cursor: default; opacity: .6; }
+.product-query-history-title { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.product-query-history-list time { color: var(--text-muted); font-size: 11px; }
 .search-bar {
   display: flex;
   align-items: center;

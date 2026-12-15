@@ -278,6 +278,217 @@ class FakeMaterialRequest:
 
 
 class BrowserCdpRecoveryTests(unittest.TestCase):
+    def test_filter_summary_exact_set_offline(self):
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if not chrome.is_file():
+            self.skipTest("需要本机Chrome")
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=str(chrome), headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('<p>已筛选</p><span id="chip">流量助推：商家投千川, 自动投千川 ×</span>'
+                                 '<span>商品类目：美妆 ×</span><p>为你推荐以下商品</p>')
+                self.assertTrue(browser_cdp._wait_filter_summary_text(page, "流量助推", ["自动投千川", "商家投千川"]))
+                self.assertFalse(browser_cdp._wait_filter_summary_text(page, "流量助推", ["商家投千川"], 100))
+                self.assertTrue(browser_cdp._wait_filter_summary_text(page, "商品类目", "美妆"))
+                page.locator('#chip').evaluate("node => node.textContent='流量助推：商家投千川 ×'")
+                self.assertFalse(browser_cdp._wait_filter_summary_text(page, "流量助推", ["自动投千川", "商家投千川"], 100))
+                page.set_content('<p>已筛选</p><span>商品类目：美妆/口红 ×</span><p>为你推荐以下商品</p>')
+                self.assertFalse(browser_cdp._wait_filter_summary_text(page, "商品类目", "美妆", 100))
+            finally:
+                browser.close()
+
+    def test_traffic_timeout_confirmed_result_continues_without_reclick(self):
+        page = MagicMock()
+        warnings = []
+        with patch.object(browser_cdp, "_apply_configured_filter_field_once", side_effect=browser_cdp.PlaywrightTimeoutError('menu detached')) as apply, \
+                patch.object(browser_cdp, "_wait_pending_filter_request_before_retry"), \
+                patch.object(browser_cdp, "_require_baiying_collector_access"), \
+                patch.object(browser_cdp, "_wait_filter_summary_text", return_value=True):
+            browser_cdp._apply_configured_filter_field(page, "流量助推", ["商家投千川", "自动投千川"], [], warnings)
+        apply.assert_called_once()
+        self.assertTrue(any("已确认" in item for item in warnings))
+
+    def test_traffic_reopens_menu_and_skips_preselected_option(self):
+        page, control = MagicMock(), MagicMock()
+        first, second = MagicMock(), MagicMock()
+        for menu in (first, second):
+            menu.locator.return_value.all_inner_texts.return_value = ["商家投千川", "自动投千川"]
+            menu.get_attribute.return_value = "aurora-select-dropdown-multiple"
+            menu.get_by_text.return_value.count.return_value = 0
+        option = MagicMock()
+        option.locator.return_value.count.return_value = 1
+        with patch.object(browser_cdp, "_wait_filter_summary_text", side_effect=[False, False, False, True]), \
+                patch.object(browser_cdp, "_open_filter_dropdown", side_effect=[(control, first), (control, second)]) as opened, \
+                patch.object(browser_cdp, "_close_filter_dropdown"), \
+                patch.object(browser_cdp, "_traffic_boost_option_state", side_effect=[(option, True), (option, False)]) as state, \
+                patch.object(browser_cdp, "_click_traffic_boost_control") as click:
+            browser_cdp._apply_configured_filter_field_once(page, "流量助推", ["商家投千川", "自动投千川"], [], [], traffic_boost=True)
+        self.assertEqual(opened.call_count, 2)
+        self.assertIs(state.call_args_list[1].args[0], second)
+        click.assert_called_once()
+
+    def test_selected_root_skips_menu_and_timeout_recovers_from_exact_chip(self):
+        settings = {"categorySelection": {"level1": ["9"], "level2": [], "level3": []},
+                    "categoryTree": [{"id": "9", "name": "美妆", "children": [{"id": "91", "name": "护肤"}]}]}
+        page = MagicMock(url=browser_cdp.BAIYING_SELECTION_LIBRARY_URL)
+        page.locator.return_value.count.return_value = 1
+        for already_selected in (True, False):
+            with self.subTest(already_selected=already_selected), \
+                    patch.object(browser_cdp, "_wait_filter_summary_text", side_effect=[True] if already_selected else [False, True]), \
+                    patch.object(browser_cdp, "_open_category_dropdown", side_effect=browser_cdp.PlaywrightTimeoutError('stable timeout')) as opened, \
+                    patch.object(browser_cdp, "_close_category_dropdown"), \
+                    patch.object(browser_cdp, "_require_baiying_collector_landing"):
+                warnings = apply_category_settings(page, settings)
+                self.assertEqual(opened.call_count, int(not already_selected))
+                if not already_selected:
+                    self.assertIn("已确认选中", warnings[0])
+
+    def test_root_response_context_requires_tracked_switch_and_ui_confirmation(self):
+        settings = {"categorySelection": {"level1": ["9"], "level2": [], "level3": []},
+                    "categoryTree": [{"id": "9", "name": "美妆", "children": [
+                        {"id": "91", "children": [{"id": "911"}]}]}]}
+        collector = browser_cdp._MaterialListCollector(settings)
+        payload = {"code": 0, "data": {"summary_promotions": [{"product_id": "123"}]}}
+        old = FakeResponse(payload, {"search_text": ""})
+        old.request.url = old.url
+        collector.on_request(old.request)
+        collector.begin_page_category_context()
+        collector.on_response(old)
+        self.assertIsNone(collector.latest_success_since(0))
+        current = FakeResponse(payload, {"search_text": ""})
+        current.request.url = current.url
+        collector.on_request(current.request)
+        collector.on_response(current)
+        self.assertIsNone(collector.latest_success_since(0))
+        collector.confirm_page_category_context()
+        self.assertIsNotNone(collector.latest_success_since(0))
+
+    def test_category_list_binding_ignores_pre_switch_and_late_old_response(self):
+        def request(category):
+            value = MagicMock()
+            value.url = 'https://buyin.jinritemai.com/pc/selection/tools/hot_spot/list'
+            value.post_data_json = {"cate_id": category}
+            return value
+        binding = browser_cdp._SourceCategoryListBinding()
+        old, current = request("10"), request("20")
+        binding.request(old)
+        binding.select("20")
+        self.assertFalse(binding.ready())
+        binding.request(current)
+        binding.response(current, {"code": 0, "data": {"products": [{"product_id": "222"}]}}, 200)
+        self.assertFalse(binding.ready())
+        binding.finish(current)
+        self.assertFalse(binding.ready())  # 上一类目还在传输，不能读旧行。
+        binding.response(old, {"code": 0, "data": {"products": [{"product_id": "111"}]}}, 200)
+        binding.finish(old)
+        self.assertFalse(binding.ready())  # 迟到的旧响应最后落页，不冒充当前结果。
+        next_read = request("20")
+        binding.request(next_read)
+        binding.response(next_read, {"code": 0, "data": {"products": [{"product_id": "222"}]}}, 200)
+        binding.finish(next_read)
+        self.assertTrue(binding.ready())
+        self.assertEqual(binding.product_ids(), {"222"})
+        next_page = request("20")
+        binding.request(next_page)
+        binding.response(next_page, {"code": 0, "data": {"products": [{"product_id": "333"}]}}, 200)
+        binding.finish(next_page)
+        self.assertEqual(binding.product_ids(), {"222", "333"})
+        binding.select("20", fresh=False)  # 已选中的同一类目复用本页回执，不要求再发一次请求。
+        self.assertTrue(binding.ready())
+        self.assertEqual(binding.product_ids(), {"222", "333"})
+
+    def test_category_list_binding_rejects_wrong_category_failed_and_unknown_business_code(self):
+        for category, payload, status in (("10", {"code": 0}, 200), ("20", {"code": 11001}, 200),
+                                           ("20", {"data": {}}, 200), ("20", {"code": 0}, 500)):
+            with self.subTest(category=category, payload=payload, status=status):
+                binding = browser_cdp._SourceCategoryListBinding()
+                binding.select("20")
+                request = MagicMock(url='https://buyin.jinritemai.com/list', post_data_json={"cate_id": category})
+                binding.request(request)
+                binding.response(request, payload, status)
+                binding.finish(request)
+                self.assertFalse(binding.ready())
+
+    def test_slow_hotspot_reads_one_category_and_resumes_next_cursor(self):
+        tabs = [{"index": index, "name": name, "categoryId": str(index + 1),
+                 "categoryIds": [str(index + 1)], "level": 1, "status": "mapped", "selected": False}
+                for index, name in enumerate(("食品饮料", "运动户外", "图书教育"))]
+        calls = []
+
+        def read_source(_page, source, _tree, category_tab=None, **_kwargs):
+            if category_tab is None:
+                return set(), [], {"sourceCategoryTabs": tabs}
+            calls.append(category_tab["categoryId"])
+            product_id = "100" + category_tab["categoryId"]
+            return {product_id}, [{"product_id": product_id}], {}
+
+        settings = {"_candidatePoolSlowCollection": True, "_candidatePoolCollectOnly": True,
+                    "_quotaCategoryPath": [], "_candidatePoolLimit": 60,
+                    "categoryTree": [{"id": tab["categoryId"], "name": tab["name"]} for tab in tabs],
+                    "sources": {"priority": ["hotSpot"], "allianceRankEnabled": False}}
+        with patch.object(browser_cdp, "_read_priority_source_product_ids", side_effect=read_source):
+            _, _, results, _ = _collect_priority_source_ids(MagicMock(), settings)
+            self.assertEqual(calls, ["1"])
+            self.assertEqual(results[0]["categoryTabNextOffset"], 1)
+            settings["_sourceCategoryTabOffsets"] = {"hotSpot": 1}
+            _collect_priority_source_ids(MagicMock(), settings)
+        self.assertEqual(calls, ["1", "2"])
+
+    def test_source_rows_reject_known_low_monthly_sales_locally_without_missing_workflow(self):
+        settings = {"sourceScopedFilters": True, "filters": {"delivery": {"月销": "≥500"}}}
+        candidates = [{"productId": "1001", "dataMetrics": {"monthlySales": 90}},
+                      {"productId": "1002", "dataMetrics": {}}]
+        with patch.object(browser_cdp, "_candidate_rows", return_value=(candidates, [], [])) as parse:
+            accepted, _, rejected = browser_cdp._candidate_rows_by_source_policy(
+                {"hotSpot": [{"product_id": "1001"}, {"product_id": "1002"}]},
+                {"hotSpot": {"1001", "1002"}}, settings, 30)
+        parse.assert_called_once()
+        self.assertEqual([row["productId"] for row in accepted], ["1002"])
+        self.assertEqual([row["productId"] for row in rejected], ["1001"])
+        self.assertIn("90", rejected[0]["thresholdReasons"][0])
+
+    def test_hotspot_old_rows_wait_for_matching_request_before_acceptance(self):
+        tab = {"index": 0, "name": "运动户外", "categoryId": "10", "categoryIds": ["10"],
+               "selected": False, "level": 1, "status": "mapped"}
+        source_page = MagicMock(url=browser_cdp.BAIYING_PRIORITY_SOURCES["hotSpot"][1])
+        source_page.goto.return_value.status = 200
+        callbacks = {}
+        def listen(event, callback):
+            callbacks.setdefault(event, []).append(callback)
+        def emit(event, item):
+            for callback in callbacks.get(event, []):
+                callback(item)
+        source_page.on.side_effect = listen
+        request = MagicMock(url='https://buyin.jinritemai.com' + browser_cdp.HOTSPOT_LIST_REQUEST_PATH,
+                            resource_type='xhr', post_data_json={"cate_id": "10"})
+        response = MagicMock(request=request, url=request.url, status=200,
+                             headers={"content-type": "application/json"})
+        response.json.return_value = {"code": 0, "data": {"list": []}}
+        def click(*_args, **_kwargs):
+            emit('request', request)
+        def wait_for_list(_page, _previous, _errors, _category_id, *, list_is_idle):
+            self.assertFalse(list_is_idle())
+            emit('response', response)
+            self.assertFalse(list_is_idle())
+            emit('requestfinished', request)
+            self.assertTrue(list_is_idle())
+            return {"explicitEmpty": True, "emptyReason": "explicit_empty", "productNodes": 0}
+        with (
+            patch.object(browser_cdp, "_create_selection_work_page", return_value=source_page),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            patch.object(browser_cdp, "_source_category_tabs", side_effect=[[tab], [{**tab, "selected": True}]]),
+            patch.object(browser_cdp, "_hotspot_visible_list_state", return_value={"signature": "old", "productNodes": 3}),
+            patch.object(browser_cdp, "_click_hotspot_category_tab", side_effect=click),
+            patch.object(browser_cdp, "_wait_for_hotspot_category_list", side_effect=wait_for_list),
+        ):
+            ids, rows, _ = browser_cdp._read_priority_source_product_ids_once(
+                MagicMock(), "hotSpot", [{"id": "10", "name": "运动户外"}], category_tab=tab,
+                settings={"_candidatePoolSlowCollection": True})
+        self.assertEqual((ids, rows), (set(), []))
+        source_page.goto.assert_called_once()
+        source_page.reload.assert_not_called()
+
     def test_baiying_login_state_recognizes_workbench_navigation_without_filter_dom(self):
         body = MagicMock()
         body.inner_text.return_value = "首页 经营 选品 创作 营销 选品广场 热点趋势 联盟榜单"
@@ -3001,6 +3212,52 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_selection_top_menu_waits_for_delayed_mouseleave_without_click_or_refresh_offline(self):
+        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        if not chrome.is_file():
+            self.skipTest("需要本机Chrome")
+        fixture = """<style>body{margin:0} #menu{position:fixed;inset:60px 0 40%;background:white}
+          #filter{position:absolute;top:180px;left:100px}</style>
+          <header class="headerNav-item xuanpin"><span id="trigger"
+            class="auxo-dropdown-trigger auxo-dropdown-open">选品</span></header>
+          <div class="merch-filter-cate-cascader-item">食品饮料</div>
+          <div class="merch-filter-virtual-table"><div class="table-row">
+            <div class="table-cell label">商品信息</div><div class="combine-select-content">佣金区间</div>
+          </div></div><button id="filter">筛选</button>
+          <div id="menu" class="auxo-dropdown-menu"><div class="headerNav__submenu-column-wrapper">选品广场</div></div>
+          <script>window.clicks=0;document.addEventListener('click',()=>window.clicks++);
+          document.querySelector('#menu').addEventListener('mouseleave',()=>setTimeout(()=>{
+            document.querySelector('#trigger').classList.remove('auxo-dropdown-open');
+            document.querySelector('#menu').remove();},1200));</script>"""
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=str(chrome), headless=True)
+            try:
+                for preflight in (False, True):
+                    with self.subTest(preflight=preflight):
+                        page = browser.new_page(viewport={"width": 1280, "height": 900})
+                        documents = []
+                        def serve(route):
+                            if route.request.resource_type == "document":
+                                documents.append(route.request.url)
+                            route.fulfill(body=fixture, content_type="text/html; charset=utf-8")
+                        page.route("**/*", serve)
+                        page.goto(browser_cdp.BAIYING_SELECTION_LIBRARY_URL)
+                        page.mouse.move(200, 180)
+                        started = browser_cdp.time.monotonic()
+                        with patch.object(browser_cdp, "_require_baiying_collector_access"), \
+                                patch.object(browser_cdp, "_require_baiying_collector_landing"):
+                            self.assertTrue(browser_cdp.wait_for_selection_page_ready(
+                                page, timeout_ms=4000, collector_preflight=preflight,
+                                progress=MagicMock() if preflight else None,
+                            ))
+                        self.assertGreaterEqual(browser_cdp.time.monotonic() - started, 1.0)
+                        self.assertEqual(page.evaluate("window.clicks"), 0)
+                        self.assertEqual(page.locator("#menu").count(), 0)
+                        self.assertEqual(len(documents), 1)
+                        page.close()
+            finally:
+                browser.close()
+
     def test_background_selection_page_reused_after_js_marker_lost(self):
         background_page = MagicMock()
         background_page.url = f"{browser_cdp.BAIYING_SELECTION_LIBRARY_URL}?universal_page_params_id=fixture"
@@ -3535,7 +3792,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             option.click.assert_called_once_with(timeout=1_500, no_wait_after=True)
         self.assertTrue(any("按当前页面选项执行" in warning for warning in warnings))
 
-    def test_traffic_boost_click_timeout_is_not_accepted_or_toggled_again(self):
+    def test_traffic_boost_unconfirmed_timeout_has_only_one_bounded_recovery(self):
         page, control, menu = MagicMock(), MagicMock(), MagicMock()
         menu.locator.return_value.all_inner_texts.return_value = ["自动投千川", "商家投千川"]
         menu.get_attribute.return_value = "aurora-select-dropdown-multiple"
@@ -3544,16 +3801,19 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             with self.subTest(selected=selected), \
                     patch.object(browser_cdp, "_open_filter_dropdown", return_value=(control, menu)) as opened, \
                     patch.object(browser_cdp, "_close_filter_dropdown"), \
+                    patch.object(browser_cdp, "_wait_filter_summary_text", return_value=False), \
+                    patch.object(browser_cdp, "_require_baiying_collector_access"), \
+                    patch.object(browser_cdp, "_wait_pending_filter_request_before_retry"), \
                     patch.object(browser_cdp, "_traffic_boost_option_state", return_value=(control, False)), \
                     patch.object(browser_cdp, "_click_traffic_boost_control",
                                  side_effect=browser_cdp.PlaywrightTimeoutError("点击超时")) as click:
                 control.locator.return_value.count.return_value = 1
                 with self.assertRaisesRegex(RuntimeError, "流量助推操作失败.*点击超时"):
                     browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
-                opened.assert_called_once()
-                click.assert_called_once()
+                self.assertEqual(opened.call_count, 2)
+                self.assertEqual(click.call_count, 2)
 
-    def test_traffic_boost_clicks_once_without_reopening_or_waiting_for_selection_markers(self):
+    def test_traffic_boost_relocates_after_repaint_and_confirms_applied_results_offline(self):
         chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
         if not chrome.is_file():
             self.skipTest("本机没有可用于隔离 DOM 测试的 Chrome")
@@ -3569,6 +3829,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         <div class="merch-filter-virtual-table"><div class="table-row">
           <button class="combine-select-content" id="control">流量助推</button>
         </div></div>
+        <p>已筛选</p><span id="applied-summary"></span><p>为你推荐以下商品</p>
         <div id="menu" class="aurora-select-dropdown aurora-select-dropdown-multiple" hidden></div>
         <button id="cover" hidden>遮挡物</button>
         <div class="searchInput__input"><input role="combobox"></div>
@@ -3576,6 +3837,11 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         setup = """mode => {
           const automatic = '自动投千川', merchant = '商家投千川';
           const menu = document.querySelector('#menu');
+          let committed = [];
+          Object.defineProperty(window, 'committed', {configurable: true,
+            get: () => committed,
+            set: values => { committed = values; document.querySelector('#applied-summary').textContent =
+              values.length ? '流量助推：' + values.join(',') + ' ×' : ''; }});
           window.committed = mode === 'both' ? [automatic, merchant] : mode === 'preselected' ? [automatic] : [];
           window.requestList = step => fetch('/pc/selection/common/material_list?step=' + step, {
             method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -3712,10 +3978,11 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                                 browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
                             clicked = [] if mode in failures or mode == "both" else [merchant] if mode == "preselected" else selected
                             self.assertEqual(page.evaluate("window.chosen"), clicked)
-                            self.assertEqual(page.evaluate("window.confirmCount"), int(bool(clicked) and mode != "no_markers"))
+                            self.assertEqual(page.evaluate("window.confirmCount"), len(clicked) if mode != "no_markers" else 0)
                             self.assertEqual(page.evaluate("window.menuMoved"), mode == "moves_on_hover")
                             recovery = mode in {"covered", "dismissible"}
-                            self.assertEqual(page.evaluate("window.opens"), 2 if recovery else 1)
+                            self.assertLessEqual(page.evaluate("window.opens"), 4)
+                            self.assertEqual(page.evaluate("window.opens") == 0, mode == "both")
                             self.assertEqual(page.evaluate("window.blanks"), int(recovery))
                             self.assertEqual(page.evaluate("window.coverClicks"), 0)
                             if mode not in failures:
@@ -4157,7 +4424,8 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         }
         with patch.object(browser_cdp, "_open_category_dropdown", return_value=dropdown) as open_menu, \
                 patch.object(browser_cdp, "_require_baiying_collector_landing") as check_landing, \
-                patch.object(browser_cdp, "_close_category_dropdown"):
+                patch.object(browser_cdp, "_close_category_dropdown"), \
+                patch.object(browser_cdp, "_wait_filter_summary_text", side_effect=[False, False, False, True]):
             for count in (0, 2):
                 unrestricted.count.return_value = count
                 with self.assertRaisesRegex(browser_cdp.SquareCategoryUnconfirmed, "不限.*无法唯一确认"):
@@ -4187,10 +4455,11 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
           <div class="combine-select-content">食品饮料</div></div>
         <div id="target-menu"><div class="aurora-cascader-menu">
           <div class="aurora-cascader-menu-item" data-path-key=""><div
-            class="aurora-cascader-menu-item-content" onclick="window.selected='101'">不限</div></div>
+            class="aurora-cascader-menu-item-content" onclick="window.selected='101'; document.querySelector('#applied-root').textContent='商品类目：食品饮料'">不限</div></div>
           <div class="aurora-cascader-menu-item" data-path-key="201">休闲食品</div></div></div>
         <div id="other-menu"><div class="aurora-cascader-menu-item" data-path-key=""><div
-          class="aurora-cascader-menu-item-content" onclick="window.selected='wrong'">不限</div></div></div>"""
+          class="aurora-cascader-menu-item-content" onclick="window.selected='wrong'">不限</div></div></div>
+          <p>已筛选</p><span id="applied-root"></span><p>为你推荐以下商品</p>"""
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=str(chrome), headless=True)
             try:
@@ -4252,7 +4521,10 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         ]
         for response in responses:
             self.assertFalse(browser_cdp._response_matches_category(
-                response, settings, allow_page_filter_context=True))
+                response, settings))
+        self.assertTrue(browser_cdp._response_matches_category(responses[0], settings, allow_page_filter_context=True))
+        for response in responses[1:]:
+            self.assertFalse(browser_cdp._response_matches_category(response, settings, allow_page_filter_context=True))
         correct = FakeResponse(payload, {"filters": [{"key": "MendelCid", "value": {"value": ["101"]}}]})
         self.assertTrue(browser_cdp._response_matches_category(correct, settings))
 

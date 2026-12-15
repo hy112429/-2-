@@ -302,10 +302,23 @@ def batch_dict(connection: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, An
     ).fetchall()
     # 启动恢复只需近期日志；完整过程记录由 batch logs 单独查询。
     run_logs = list_run_logs(connection, row["batch_id"], limit=200)
+    payload = decode_json(row["payload_json"], {})
+    pool = payload.get("candidatePool")
+    settings = payload.get("settingsSnapshot", {})
+    # 仅复算已有证据，保留原记录和拒绝原因；读取检查点不写库、不请求平台。
+    if isinstance(pool, dict) and isinstance(settings, dict):
+        for candidate in pool.get("rows", []):
+            if isinstance(candidate, dict):
+                failures = known_candidate_pool_filter_failures(candidate, settings)
+                if failures:
+                    candidate["analysisRejected"] = True
+                    candidate["thresholdReasons"] = list(dict.fromkeys([
+                        *(candidate.get("thresholdReasons") or []), *failures,
+                    ]))
     return {
         "batchId": row["batch_id"],
         "state": row["state"],
-        "payload": decode_json(row["payload_json"], {}),
+        "payload": payload,
         "accounts": [account_dict(item) for item in accounts],
         "runLogs": run_logs,
         "failureLogs": run_logs,
@@ -633,6 +646,7 @@ def match_candidate_pool_filters(
     candidate: Dict[str, Any], settings: Dict[str, Any], *, use_commission: bool = True,
 ) -> tuple[list[str], list[str]]:
     """核对已启用条件，区分明确不符与需要补证据。"""
+    original_settings = settings
     settings = source_scoped_candidate_settings(settings, candidate.get("sourceKey"))
     data = candidate.get("dataMetrics")
     data = data if isinstance(data, dict) else {}
@@ -682,7 +696,7 @@ def match_candidate_pool_filters(
         bound = _pool_number(threshold)
         label = labels.get(key, key)
         if (key == "experienceScore" and candidate.get("sourceKey") == "allianceRank"
-                and settings.get("sourceScopedFilters") is True and actual is not None
+                and actual is not None
                 and bound is not None and bound > 0 and (actual <= 5) != (bound <= 5)):
             missing.append(f"缺少同口径的体验分实测数据（要求 {threshold}）")
         elif bound is None or actual is None:
@@ -700,7 +714,18 @@ def match_candidate_pool_filters(
                 failed.append(f"佣金率 {actual:g} 低于设定下限 {lower:g}")
             elif upper is not None and actual > upper:
                 failed.append(f"佣金率 {actual:g} 超过设定上限 {upper:g}")
-    return failed, missing
+    if original_settings.get("sourceScopedFilters") is True:
+        failed.extend(known_candidate_pool_filter_failures(candidate, original_settings, use_commission=use_commission))
+    return list(dict.fromkeys(failed)), missing
+
+
+def known_candidate_pool_filter_failures(
+    candidate: Dict[str, Any], settings: Dict[str, Any], *, use_commission: bool = True,
+) -> list[str]:
+    """列表确有实测值才排除；缺字段仍按既有来源规则，不创建补证任务。"""
+    full_settings = {**settings, "sourceScopedFilters": False}
+    failed, _ = match_candidate_pool_filters(candidate, full_settings, use_commission=use_commission)
+    return failed
 
 
 def _candidate_list_checkpoint_ids(value: Any) -> list[str]:
@@ -941,6 +966,10 @@ def save_candidate_pool(
         safe = {key: candidate[key] for key in POOL_CANDIDATE_FIELDS if key in candidate}
         safe["productId"] = product_id
         safe["title"] = title[:512]
+        if is_existing and known_candidate_pool_filter_failures(safe, settings):
+            # 老池明确不合格的行不再占用份额，原库记录在读取时仍能查看原因。
+            excluded.add(product_id)
+            continue
         if fingerprint.startswith(POOL_FILTER_VERSION):
             failed, missing = match_candidate_pool_filters(safe, settings)
             if failed or missing:

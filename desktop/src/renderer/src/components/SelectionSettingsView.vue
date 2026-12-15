@@ -620,7 +620,32 @@ interface CandidatePoolProgressState {
 }
 const candidatePoolProgress = ref<CandidatePoolProgressState | null>(null)
 const batchProgressPhase = ref<'pool' | 'account'>('pool')
+const selectionWorkflowMode = ref<'pool' | 'selection'>('selection')
+const candidatePoolNextReadAt = ref<number | null>(null)
+const CANDIDATE_POOL_READ_INTERVAL_MS = 90_000
+let candidatePoolLastReadFinishedAt = 0
 const liveAccountCheckpoints = ref<Record<number, ReturnType<typeof summarizeAccountCheckpoint>>>({})
+// 仅用于本轮即时展示，不写回业务检查点；按批次、账号、商品去重。
+const liveCartReceipts = ref<Record<string, string[]>>({})
+
+function recordLiveCartReceipt(event: { accountId: number; stage: string; productId?: string }): void {
+  const current = selectionProgress.value
+  const batchId = activeSelectionRunBatchId.value
+  if (event.stage !== '加车回读已确认' || !/^\d{8,20}$/.test(event.productId ?? '') ||
+      !batchId || recoveryBatch.value?.batchId !== batchId || current?.state !== 'running' ||
+      current.mode !== 'batch' || current.accountId !== event.accountId) return
+  const key = `${batchId}:${event.accountId}`
+  liveCartReceipts.value[key] = [...new Set([...(liveCartReceipts.value[key] ?? []), event.productId!])]
+}
+
+function liveConsumerStage(stage: string): string {
+  if (selectionProgress.value?.mode !== 'batch' || batchProgressPhase.value !== 'account' ||
+      !candidatePoolProgress.value) return stage
+  if (stage === '应用当前类目及商品筛选' || stage === '核对当前账号来源列表') {
+    return '定位候选池商品，核对当前账号条件并准备加车'
+  }
+  return stage
+}
 const livePublicationBatchId = ref<string | null>(null)
 const manualPauseRequested = ref(false)
 const manualPauseSaving = ref(false)
@@ -746,7 +771,13 @@ const batchStageProgress = computed(() => {
       id: account.accountId,
       name: account.accountName,
       target,
-      ...checkpoint
+      ...checkpoint,
+      liveStage: selectionProgress.value?.state === 'running' && activeSelectionRunBatchId.value === batch.batchId &&
+        selectionProgress.value.accountId === account.accountId ? selectionProgress.value.stage : '',
+      cart: Math.max(checkpoint.cart, new Set([
+        ...(account.completed ?? []).filter((item) => item.cartAdded === true).map((item) => String(item.productId)),
+        ...(liveCartReceipts.value[`${batch.batchId}:${account.accountId}`] ?? [])
+      ]).size)
     }
   })
   if (!tasks.length) return null
@@ -781,19 +812,23 @@ function showSavedPoolCheckpoint(batch: SelectionRecoveryBatch): void {
     pool.collectorAccountIds?.join(',') === collectors.map(Number).join(',') ? pool : undefined
   const sourceSettings = settings?.sources && typeof settings.sources === 'object'
     ? settings.sources as Record<string, unknown> : {}
+  const validRows = validPool?.rows.filter((row) => row.analysisRejected !== true) ?? []
   candidatePoolProgress.value = {
     batchId: batch.batchId,
-    count: validPool ? validPool.rows.length : null,
+    count: validPool ? validRows.length : null,
     pendingListRows: validPool?.pendingListRows,
     target: Number.isInteger(target) && target > 0 ? target : 0,
     status: validPool?.status ?? 'collecting',
     mode: settings?.candidatePoolMode === 'quota' ? 'quota' : 'total',
-    sourceCounts: validPool ? poolSourceCounts(validPool.rows) : {},
+    sourceCounts: validPool ? poolSourceCounts(validRows) : {},
     sourceEnabled: Object.fromEntries(['hotSpot', 'allianceRank', 'selectionSquare'].map((key) => [
       key, sourceSettings[`${key}Enabled`] !== false
     ])),
     quotaRules: validPool?.quotaRules ?? [],
-    quotaProgress: validPool?.quotaProgress ?? [],
+    quotaProgress: (validPool?.quotaProgress ?? []).map((item) => {
+      const collected = validRows.filter((row) => row.quotaRuleId === item.ruleId).length
+      return { ...item, collected, deficit: Math.max(0, (item.effectiveTarget ?? item.target) - collected) }
+    }),
     quotaTransfers: validPool?.quotaTransfers ?? []
   }
 }
@@ -2079,6 +2114,7 @@ function freshPublishRecoveryBlock(batch: Pick<SelectionRecoveryBatch, 'accounts
 
 function scheduleSelectionRefill(batch: SelectionRecoveryBatch | null): void {
   clearSelectionRefillTimer()
+  if (selectionWorkflowMode.value === 'pool') return
   if (!batch || batch.batchId !== sessionSelectionBatchId || props.dialogOnly ||
       manualPausePending() || batch.state !== 'needs_retry') return
   if (freshPublishRecoveryBlock(batch) || batch.accounts.some((account) => {
@@ -2252,6 +2288,7 @@ async function canResumePendingCandidatePool(batch: SelectionRecoveryBatch, pool
 
 function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchCandidatePool, allowReadyAfterCooldown = false): void {
   clearCandidatePoolResumeTimer()
+  if (selectionWorkflowMode.value !== 'pool') return
   const readyAccountRecovery = hasStaleReadyPoolAccount(batch, pool)
   const rateLimitDeadline = candidatePoolRateLimitDeadline(pool)
   if (batch.batchId !== sessionSelectionBatchId || props.dialogOnly || manualPauseRequested.value ||
@@ -4384,6 +4421,11 @@ async function readBatchCandidateList(
   params: Parameters<typeof window.api.browser.runBaiyingSelection>[0],
   mayUseCache: boolean, onLiveRead: () => void
 ): Promise<Record<string, unknown>> {
+  // 所有候选池入口统一小批量；不改变消费账号执行器，也不新增商品详情请求。
+  params = { ...params, settings: { ...params.settings,
+    _candidatePoolSlowCollection: true, _candidatePoolScrollSteps: 1,
+    _candidateListVerificationLimit: Math.min(30, Number(params.settings._candidateListVerificationLimit) || 30)
+  } }
   const args = ['batch', 'pool-list-cache', '--batch-id', batchId]
   const query = {
     accountId: params.accountId, sourceKey,
@@ -4403,8 +4445,25 @@ async function readBatchCandidateList(
       return preview as Record<string, unknown>
     }
   }
+  const retryAt = candidatePoolLastReadFinishedAt + CANDIDATE_POOL_READ_INTERVAL_MS
+  candidatePoolNextReadAt.value = retryAt > Date.now() ? retryAt : null
+  try {
+    while (Date.now() < retryAt) {
+      if (manualPausePending() || selectionViewUnmounted) throw new Error('已暂停候选池采集，检查点保留。')
+      await new Promise<void>((resolve) => window.setTimeout(resolve, Math.min(500, retryAt - Date.now())))
+    }
+    if (manualPausePending() || selectionViewUnmounted) throw new Error('已暂停候选池采集，检查点保留。')
+  } finally {
+    candidatePoolNextReadAt.value = null
+  }
   onLiveRead()
-  const preview = await window.api.browser.runBaiyingSelection(params)
+  let preview: Awaited<ReturnType<typeof window.api.browser.runBaiyingSelection>>
+  try {
+    preview = await window.api.browser.runBaiyingSelection(params)
+  } finally {
+    // 失败也间隔，避免连续刷新或重试加重请求负担。
+    candidatePoolLastReadFinishedAt = Date.now()
+  }
   if (preview.ok === true && preview.listCacheEligible === true && !preview.collectorStopReason) {
     await runRecovery(args, { ...query, preview: {
       ok: preview.ok, listCacheEligible: preview.listCacheEligible,
@@ -4469,6 +4528,7 @@ async function collectBatchCandidatePoolByQuota(
   const excludedProductIds = new Set<string>(matches && Array.isArray(oldPool?.excludedProductIds) ? oldPool.excludedProductIds : [])
   const rowsById = new Map<string, SelectionCandidate>()
   if (matches) for (const row of oldPool?.rows ?? []) {
+    if (row.analysisRejected === true) { excludedProductIds.add(row.productId); continue }
     if (/^\d+$/.test(row.productId) && !excludedProductIds.has(row.productId) && !staleIdSet.has(row.productId) && rules.some((rule) => rule.id === row.quotaRuleId)) rowsById.set(row.productId, row)
   }
   const boundedCollection = snapshot?.candidateListVerificationPercent === CANDIDATE_LIST_VERIFICATION_PERCENT
@@ -5060,6 +5120,7 @@ async function collectBatchCandidatePool(
     ? oldPool.excludedProductIds : [])
   if (poolConfigMatches && oldPool) {
     for (const row of oldPool.rows ?? []) {
+      if (row.analysisRejected === true) { excludedProductIds.add(row.productId); continue }
       if (/^\d+$/.test(String(row.productId ?? '')) && !excludedProductIds.has(row.productId) && !staleIdSet.has(row.productId)) rowsById.set(row.productId, row)
     }
   }
@@ -8657,6 +8718,7 @@ function toggleManualLoginConfirmation(account: LoginPreflightAccount, platform:
 
 async function runSelectionBatch(): Promise<void> {
   const userInitiated = selectionStartUserInitiated
+  const preparePoolOnly = selectionWorkflowMode.value === 'pool'
   const requestedAutoResumeBatchId = automaticResumeBatchId
   const requestedAutoResumeAccountId = automaticResumeAccountId
   const requestedPoolResumeBatchId = automaticPoolResumeBatchId
@@ -8696,6 +8758,7 @@ async function runSelectionBatch(): Promise<void> {
   busy.value = true
   activeSelectionRunBatchId.value = null
   liveAccountCheckpoints.value = {}
+  liveCartReceipts.value = {}
   error.value = ''
   notice.value = ''
   runLogWarning.value = ''
@@ -9134,7 +9197,7 @@ async function runSelectionBatch(): Promise<void> {
       selectionProgress.value = {
         ...selectionProgress.value!,
         stage: '保存选品批次',
-        message: `${selectedLocalPoolBatchId.value ? '复用所选历史池并补采' : '从零采集本批候选'}，达到共享池目标的 ${CANDIDATE_POOL_START_PERCENT}% 后开始选品。`
+        message: `${selectedLocalPoolBatchId.value ? '复用所选历史池' : '保存本批候选池配置'}；采集与选品分开执行，候选达标后手动开始选品。`
       }
       const created = await runRecovery(['batch', 'create', '--batch-id', batchId], payload)
       batch = created.batch as SelectionRecoveryBatch
@@ -9271,6 +9334,29 @@ async function runSelectionBatch(): Promise<void> {
       recheckBlockedCollectors = false
       return collectBatchCandidatePool(current, contexts, canUsePool, recheck)
     }
+    if (preparePoolOnly) {
+      if (!poolMode) throw new Error('请先配置候选池采集账号和目标数量。')
+      const poolReady = async (): Promise<boolean> => {
+        const saved = await readValidBatchPool()
+        return Boolean(saved && saved.rows.length >= saved.pool.target)
+      }
+      const collection = !await poolReady() ? await collectPool(batch, poolReady) : undefined
+      if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于候选池采集阶段')) return
+      const updated = requireRecoveryBatchResult(
+        await runRecovery(['batch', 'update', '--batch-id', batchId, '--state', 'needs_retry']), batchId
+      )
+      recoveryBatch.value = updated
+      showSavedPoolCheckpoint(updated)
+      const ready = await poolReady()
+      notice.value = ready
+        ? '候选池已补齐目标数量，请手动点击“开始选品”。尚未启动消费账号。'
+        : collection?.collectorWait || '本轮小批采集已保存，按间隔继续准备候选池。'
+      selectionProgress.value = { ...selectionProgress.value!, state: 'finished',
+        stage: ready ? '候选池已可选品' : '候选池慢速采集中', message: notice.value, percent: null }
+      const pool = updated.payload.candidatePool as BatchCandidatePool | undefined
+      if (!ready && pool && await canResumePendingCandidatePool(updated, pool)) scheduleCandidatePoolResume(updated, pool)
+      return
+    }
     const ensureConsumerPoolReady = async (): Promise<boolean> => {
       const currentPool = recoveryBatch.value?.payload.candidatePool as BatchCandidatePool | undefined
       if (currentPool && candidatePoolRateLimitDeadline(currentPool) > Date.now()) {
@@ -9278,7 +9364,7 @@ async function runSelectionBatch(): Promise<void> {
           await runRecovery(['batch', 'update', '--batch-id', batchId, '--state', 'needs_retry']), batchId
         )
         recoveryBatch.value = updated
-        scheduleCandidatePoolResume(updated, currentPool, true)
+        notice.value = '候选池仍在平台冷却中，请等待后再操作。'
         return false
       }
       const gateAccount = persistedAccounts.find((task) =>
@@ -9289,8 +9375,6 @@ async function runSelectionBatch(): Promise<void> {
         const saved = await readValidBatchPool()
         return Boolean(saved && hasBatchCandidatePoolReachedThreshold(saved.rows.length, saved.pool.target))
       }
-      const collection = !await sharedPoolReachedThreshold() && !manualPausePending()
-        ? await collectPool(recoveryBatch.value!, sharedPoolReachedThreshold) : undefined
       const admitted = await sharedPoolReachedThreshold()
       if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于共享候选池准备阶段')) return false
       if (!admitted) {
@@ -9299,16 +9383,11 @@ async function runSelectionBatch(): Promise<void> {
         )
         recoveryBatch.value = updated
         showSavedPoolCheckpoint(updated)
-        const savedPool = updated.payload.candidatePool as BatchCandidatePool | undefined
-        notice.value = collection?.collectorWait ||
-          `共享候选池未达到 ${CANDIDATE_POOL_START_PERCENT}%，全部消费账号等待补采。`
+        notice.value = `共享候选池未达到 ${CANDIDATE_POOL_START_PERCENT}%，请先点击“准备候选池”；选品不会触发采集。`
         selectionProgress.value = {
           ...selectionProgress.value!, state: 'finished',
-          stage: collection?.collectorWait ? COLLECTOR_WAIT_NOTICE : '等待共享候选池达标',
+          stage: '等待手动准备候选池',
           message: notice.value, percent: null
-        }
-        if (savedPool && await canResumePendingCandidatePool(updated, savedPool)) {
-          scheduleCandidatePoolResume(updated, savedPool)
         }
         return false
       }
@@ -9503,14 +9582,8 @@ async function runSelectionBatch(): Promise<void> {
               task.stage || '', Boolean(task.candidates?.length && task.selectedIndexes?.length),
               task.completed ?? [], publishTarget
             ).resumeAfterCart
-            let canConsume = resumeExistingCart || await loadCurrentAccountPoolPlan()
-            let collectorWait: string | undefined
-            if (!canConsume && !firstPassRunning && !manualPausePending()) {
-              const current = recoveryBatch.value
-              if (!current || current.batchId !== batchId) throw new Error('补采前候选池检查点已变化。')
-              collectorWait = (await collectPool(current, loadCurrentAccountPoolPlan)).collectorWait
-              canConsume = await loadCurrentAccountPoolPlan()
-            }
+            const canConsume = resumeExistingCart || await loadCurrentAccountPoolPlan()
+            // 消费缺额保留检查点；补采只能从独立“准备候选池”入口启动。
             if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于当前账号开始前') || manualPausePending()) {
               return { status: '部分完成' as const, message: '手动暂停，当前账号尚未启动。', continueBatch: false }
             }
@@ -9519,7 +9592,7 @@ async function runSelectionBatch(): Promise<void> {
               const allocation = `当前账号可分配候选 ${candidatePlan?.candidates.length ?? 0}/${candidatePlan?.remainingCapacity ?? newProductSlots}`
               const reason = savedPool?.status === 'ready'
                 ? allocation + '，当前池无新增可用商品，发布缺额和检查点已保存。'
-                : collectorWait || allocation + '，已保留检查点等待补齐。'
+                : allocation + '，已保留检查点，请先准备候选池再继续选品。'
               await persist({ state: 'needs_retry', stage: task.stage || 'queued', error: reason })
               await appendAccountLog({ stage: '候选分配', code: 'WARNING_ACCOUNT_POOL_INSUFFICIENT', message: reason })
               return { status: '部分完成' as const, message: reason, continueBatch: true }
@@ -10296,7 +10369,8 @@ function discardUnsavedAccountPaths(): void {
   error.value = ''
 }
 
-async function startSelectionFromButton(): Promise<void> {
+async function startSelectionFromButton(mode: 'pool' | 'selection' = 'selection'): Promise<void> {
+  selectionWorkflowMode.value = mode
   clearCandidatePoolResumeTimer()
   if (accountPathsHaveUnsavedChanges.value) {
     if (accountId.value === null) {
@@ -10340,6 +10414,7 @@ async function startSelection(userInitiated = false, scheduled = false): Promise
     deferAutomaticResume('busy_before_start_selection')
     return false
   }
+  if (scheduled) selectionWorkflowMode.value = 'selection'
   if (selectionCooldownRemaining.value > 0 && !automaticResumeIsDue && !automaticRefillIsDue) {
     deferAutomaticResume('cooldown_countdown_not_ready')
     return false
@@ -10689,6 +10764,8 @@ onMounted(async () => {
   window.addEventListener('focus', handleSelectionViewVisibilityChange)
   document.addEventListener('visibilitychange', handleSelectionViewVisibilityChange)
   stopSelectionProgress = window.api.browser.onSelectionProgress((event) => {
+    // 回执不能进入可合并的进度队列，否则后续提示会覆盖尚未显示的成功事件。
+    recordLiveCartReceipt(event)
     queueSelectionProgressUpdate(() => {
       const current = selectionProgress.value
       if (!current || current.state !== 'running') return
@@ -10697,7 +10774,7 @@ onMounted(async () => {
       const itemPercent = productProgress && Number.isInteger(event.index) && Number.isInteger(event.total) && (event.total ?? 0) > 0
         ? Math.floor(Math.max(0, Math.min(event.total ?? 0, (event.index ?? 0) - 1)) * 100 / (event.total ?? 1))
         : null
-      reportSelectionProgress(event.accountId, event.stage, {
+      reportSelectionProgress(event.accountId, liveConsumerStage(event.stage), {
         state: 'running',
         message: event.message ?? '',
         stepIndex: productProgress ? null : event.index ?? null,
@@ -10939,17 +11016,19 @@ onUnmounted(() => {
           候选池 {{ candidatePoolProgress?.count ?? activeQuotaPool?.rows.length ?? 0 }} / {{ candidatePoolProgress?.target || activeQuotaPool?.target || global.candidatePoolTarget }} 件
           <template v-if="selectionProgress?.accountName"> · {{ selectionProgress.accountName }}</template>
           <template v-if="selectionProgress?.stage"> · {{ selectionProgress.stage }}</template>
+          <template v-if="candidatePoolNextReadAt"> · 下次采集 {{ new Date(candidatePoolNextReadAt).toLocaleTimeString() }}</template>
         </p>
       </div>
       <div class="head-actions">
+        <button class="btn" type="button" :disabled="busy || manualPauseSaving || scheduledRetryWaiting || selectionCooldownRemaining > 0" @click="startSelectionFromButton('pool')">准备候选池（慢速）</button>
         <button class="btn" type="button" data-workspace-section-trigger="selection-daily selection-accounts" data-workspace-section-stage="0" @click="selectionDetailsOpen = true">批次与定时</button>
         <button class="btn" type="button" :disabled="busy" data-workspace-section-trigger="selection-settings" data-workspace-section-stage="0" @click="openSelectionSettingsDialog">选品设置</button>
         <button v-if="(busy && selectionProgress?.mode === 'batch' && selectionProgress?.state === 'running') || (!busy && recoveryBatch?.state === 'needs_retry') || manualPausePending()" class="btn selection-pause-action" type="button" :disabled="manualPausePending() || manualPauseSaving" @click="requestManualSelectionPause">
           {{ manualPausePending() ? (busy ? '正在安全暂停…' : '已暂停选品') : '暂停选品' }}
         </button>
         <button v-if="recoveryBatch?.state === 'needs_retry'" class="btn selection-end-action" type="button" :disabled="busy || scheduledRetryWaiting || manualPauseSaving" @click="abandonStaleBatch">结束上一批次</button>
-        <button class="btn primary" :disabled="busy || manualPauseSaving || scheduledRetryWaiting || selectionCooldownRemaining > 0 || (recoveryBatch?.state === 'needs_retry' && selectedRecoveryAccounts.length === 0)" @click="startSelectionFromButton">
-          {{ selectionCooldownRemaining > 0 ? `冷却中（${selectionCooldownRemaining} 秒）` : accountPathsHaveUnsavedChanges ? '保存设置并开始选品' : recoveryBatch?.state === 'needs_retry' ? '继续选品' : '自动选品一起工作' }}
+        <button class="btn primary" :disabled="busy || manualPauseSaving || scheduledRetryWaiting || selectionCooldownRemaining > 0 || (recoveryBatch?.state === 'needs_retry' && selectedRecoveryAccounts.length === 0)" @click="startSelectionFromButton('selection')">
+          {{ selectionCooldownRemaining > 0 ? `冷却中（${selectionCooldownRemaining} 秒）` : accountPathsHaveUnsavedChanges ? '保存设置并开始选品' : recoveryBatch?.state === 'needs_retry' ? '继续选品' : '开始选品' }}
         </button>
       </div>
     </header>
@@ -11199,9 +11278,10 @@ onUnmounted(() => {
               <div class="selection-progress-overall">
                 <strong>{{ candidatePoolProgressPercent === null ? '待读取' : `${candidatePoolProgressPercent}%` }}</strong>
                 <span>已保存 {{ candidatePoolProgress?.count ?? '待读取' }}/{{ candidatePoolProgress?.target || '待读取' }} 件
-                  <template v-if="!batchStageProgress?.started"> · 有效候选达到 {{ CANDIDATE_POOL_START_PERCENT }}% 后开始选品</template>
+                  <template v-if="!batchStageProgress?.started"> · 有效候选达到 {{ CANDIDATE_POOL_START_PERCENT }}% 后可手动开始选品</template>
                 </span>
               </div>
+              <p v-if="candidatePoolNextReadAt" class="selection-progress-message">下一次列表采集：{{ new Date(candidatePoolNextReadAt).toLocaleTimeString() }}；间隔至少90秒，可安全暂停。</p>
               <div class="selection-progress-track" role="progressbar"
                 :aria-valuenow="candidatePoolProgressPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
                 :aria-valuetext="`候选池已保存 ${candidatePoolProgress?.count ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
@@ -11251,15 +11331,15 @@ onUnmounted(() => {
               </div>
               <div class="batch-stage-table">
                 <table aria-label="本批各账号选品与发布数量">
-                  <thead><tr><th>账号</th><th>首轮选品</th><th>确认加车</th><th>已备视频</th><th>确认发布</th></tr></thead>
+                  <thead><tr><th>账号</th><th>当前步骤 / 首轮状态</th><th>确认加车</th><th>已备视频</th><th>确认发布</th></tr></thead>
                   <tbody>
                     <tr v-for="task in batchStageProgress.tasks" :key="task.id"
                       :class="{ current: batchStageProgress.running && selectionProgress?.accountId === task.id }">
                       <th scope="row">{{ task.name }}</th>
-                      <td>{{ task.state === 'failed' ? '待处理' : task.firstPassFinished ? '首轮已结束' :
+                      <td>{{ task.liveStage || (task.state === 'failed' ? '待处理' : task.firstPassFinished ? '首轮已结束' :
                         batchStageProgress.done ? '未完成' : batchStageProgress.paused || task.state === 'needs_retry' ? '待恢复' :
                           batchStageProgress.running && task.state === 'in_progress' ? '选品中' :
-                            task.state === 'in_progress' ? '待恢复' : '等待开始' }}</td>
+                            task.state === 'in_progress' ? '待恢复' : '等待开始') }}</td>
                       <td>{{ task.cart }}/{{ task.target }} 件</td>
                       <td>{{ task.prepared }} 件</td>
                       <td>{{ task.published }}/{{ task.target }} 件</td>

@@ -15,6 +15,41 @@ import selection_settings
 
 
 class SelectionRecoveryTests(unittest.TestCase):
+    def test_known_list_values_reject_across_sources_without_new_missing_requirements(self):
+        settings = {"sourceScopedFilters": True, "filters": {"delivery": {"月销": "≥500"}},
+                    "thresholds": {"views": 1000}}
+        for source in ("hotSpot", "allianceRank", "selectionSquare"):
+            with self.subTest(source=source):
+                row = {"sourceKey": source, "dataMetrics": {"monthlySales": 90}}
+                failed, missing = selection_recovery.match_candidate_pool_filters(row, settings)
+                self.assertTrue(any("90" in reason and "月销" in reason for reason in failed))
+                self.assertEqual(selection_recovery.known_candidate_pool_filter_failures(
+                    {"sourceKey": source, "dataMetrics": {}}, settings), [])
+                if source != "selectionSquare":
+                    self.assertEqual(missing, [])
+                    self.assertEqual(selection_recovery.match_candidate_pool_filters(
+                        {"sourceKey": source, "dataMetrics": {"monthlySales": 600}}, settings), ([], []))
+
+    def test_known_list_check_keeps_incompatible_score_units_unknown(self):
+        settings = {"sourceScopedFilters": True, "thresholds": {"experienceScore": 80}}
+        self.assertEqual(selection_recovery.known_candidate_pool_filter_failures(
+            {"sourceKey": "allianceRank", "dataMetrics": {"experienceScore": 4.9}}, settings), [])
+
+    def test_old_pool_read_marks_known_bad_rows_without_writing_database(self):
+        payload = {"settingsSnapshot": {"sourceScopedFilters": True,
+                   "filters": {"delivery": {"月销": "≥500"}}}, "candidatePool": {"rows": [
+            {"productId": "123", "sourceKey": "hotSpot", "dataMetrics": {"monthlySales": 90}},
+            {"productId": "456", "sourceKey": "hotSpot", "dataMetrics": {}},
+        ]}}
+        self.connection.execute("UPDATE selection_run_batches SET payload_json=? WHERE batch_id='batch-a'",
+                                (json.dumps(payload),))
+        before = self.connection.execute("SELECT * FROM selection_run_batches WHERE batch_id='batch-a'").fetchone()
+        result = selection_recovery.batch_dict(self.connection, before)
+        self.assertTrue(result["payload"]["candidatePool"]["rows"][0]["analysisRejected"])
+        self.assertNotIn("analysisRejected", result["payload"]["candidatePool"]["rows"][1])
+        after = self.connection.execute("SELECT payload_json FROM selection_run_batches WHERE batch_id='batch-a'").fetchone()
+        self.assertEqual(before["payload_json"], after["payload_json"])
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.db_path = Path(self.temp_dir.name) / "recovery-test.db"
