@@ -7,6 +7,7 @@ import json
 import re
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -85,6 +86,48 @@ def one(locator, label: str):
     if len(visible) != 1:
         raise UploadStopped(f"{label}匹配到 {len(visible)} 个可见控件", stage="locate")
     return visible[0]
+
+
+def _wait_product_control(page, locator, label: str, timeout: int = 5_000):
+    """列表重绘时重新读取同一定位器；多个匹配仍立即停止。"""
+    deadline = time.monotonic() + timeout / 1000
+    while True:
+        visible = [locator.nth(i) for i in range(locator.count()) if locator.nth(i).is_visible()]
+        if len(visible) == 1:
+            return visible[0]
+        if len(visible) > 1 or time.monotonic() >= deadline:
+            raise UploadStopped(f"{label}匹配到 {len(visible)} 个可见控件", stage="locate")
+        page.wait_for_timeout(100)
+
+
+def _maximize_product_window(page):
+    session = page.context.new_cdp_session(page)
+    try:
+        window = session.send("Browser.getWindowForTarget")
+        session.send("Browser.setWindowBounds", {
+            "windowId": window["windowId"], "bounds": {"windowState": "maximized"},
+        })
+    finally:
+        session.detach()
+
+
+def _ensure_product_viewport(page):
+    """千川商品抽屉在窄窗口中会将左侧复选框裁出视口。"""
+    if page.evaluate("() => innerWidth") >= 1280:
+        return
+    original_url = page.url
+    try:
+        _maximize_product_window(page)
+        deadline = time.monotonic() + 3
+        while page.url == original_url and time.monotonic() < deadline:
+            if page.evaluate("() => innerWidth") >= 1280:
+                return
+            page.wait_for_timeout(100)
+    except Exception as error:
+        raise UploadStopped("商品选择窗口过窄，未能展开原窗口，请最大化千川浏览器后重试",
+                            stage="product", manual=True) from error
+    raise UploadStopped("商品选择窗口仍过窄或页面已变化，未执行商品勾选",
+                        stage="product", manual=True)
 
 
 def exact(page, label: str):
@@ -262,20 +305,21 @@ def _release_product_authorization(page, item, product_id: str, advertiser: str)
         raise UploadStopped(f"商品 {product_id} 存在投放授权冲突，无法核对授权调整目标", stage="product_authorization", manual=True)
 
     title = page.get_by_text(re.compile(r"^确定解除授权吗[？?]?$"), exact=False)
-    if _visible_count(title):
-        raise UploadStopped("已有解除授权弹窗，无法确认对应当前商品", stage="product_authorization", manual=True)
     reason = notice.inner_text()
     shop = re.search(r"商品所属店铺\s*[:：]\s*([^）)\n]+)", reason)
-    one(area.get_by_text("点此解除", exact=True), "目标商品的解除授权入口").click(timeout=4_000)
-    title.first.wait_for(state="visible", timeout=5_000)
-    title = one(title, "解除授权弹窗")
+    if not _visible_count(title):
+        _wait_product_control(page, area.get_by_text("点此解除", exact=True),
+                              "目标商品的解除授权入口").click(timeout=4_000)
+    title = _wait_product_control(page, title, "解除授权弹窗")
     dialog = title.locator(
         "xpath=ancestor::*[not(self::body or self::html) and "
         ".//*[normalize-space(.)='确定解除'] and .//*[normalize-space(.)='取消']][1]"
     )
-    recipient = one(dialog.get_by_text("授权将回归以下账户", exact=True), "授权接收方栏目")
-    revoked = one(dialog.get_by_text("以下账户权限将被解除", exact=True), "原授权账户栏目")
-    account = one(dialog.get_by_text(re.compile(rf"^ID\s*[:：]\s*{re.escape(advertiser)}\s*$")), "当前广告主 ID")
+    recipient = _wait_product_control(page, dialog.get_by_text("授权将回归以下账户", exact=True), "授权接收方栏目")
+    revoked = _wait_product_control(page, dialog.get_by_text("以下账户权限将被解除", exact=True), "原授权账户栏目")
+    # 平台可能将“ID:”前缀和数字拆成不同节点；数字仍须完整匹配且位于接收方栏。
+    account = _wait_product_control(page, dialog.get_by_text(
+        re.compile(rf"(?<!\d){re.escape(advertiser)}(?!\d)")), "当前广告主 ID")
     recipient_box, revoked_box, account_box = (element.bounding_box() for element in (recipient, revoked, account))
     if (not recipient_box or not revoked_box or not account_box
             or recipient_box["x"] <= revoked_box["x"]
@@ -284,7 +328,7 @@ def _release_product_authorization(page, item, product_id: str, advertiser: str)
             or (shop and not _visible_count(dialog.get_by_text(shop.group(1).strip(), exact=False)))):
         raise UploadStopped("解除授权弹窗的接收账户或商品店铺无法核对", stage="product_authorization", manual=True)
 
-    confirm = one(dialog.get_by_text("确定解除", exact=True), "解除授权确认按钮")
+    confirm = _wait_product_control(page, dialog.get_by_text("确定解除", exact=True), "解除授权确认按钮")
     try:
         confirm.click(timeout=4_000)
         title.wait_for(state="hidden", timeout=8_000)
@@ -294,6 +338,7 @@ def _release_product_authorization(page, item, product_id: str, advertiser: str)
 
 
 def select_product(page, product_id: str, *, advertiser: str = "", dry_run: bool = False):
+    _ensure_product_viewport(page)
     exact(page, "添加商品").click(timeout=8_000)
     guide_skipped = _skip_product_drawer_guide(page)
     filter_cleared = False
@@ -303,7 +348,7 @@ def select_product(page, product_id: str, *, advertiser: str = "", dry_run: bool
         searched = False
         try:
             search_fields.first.wait_for(state="visible", timeout=8_000)
-            search = one(search_fields, "商品搜索框")
+            search = _wait_product_control(page, search_fields, "商品搜索框")
             search.fill(product_id)
             search.press("Enter")
             searched = True
@@ -320,7 +365,7 @@ def select_product(page, product_id: str, *, advertiser: str = "", dry_run: bool
             if not _skip_product_drawer_guide(page, already_skipped=guide_skipped):
                 break
             guide_skipped = True
-    item = one(marker, "商品 ID")
+    item = _wait_product_control(page, marker, "商品 ID")
     _check_existing_product_plan(item, product_id)
     if dry_run:
         area = _product_authorization_area(item)
@@ -331,12 +376,12 @@ def select_product(page, product_id: str, *, advertiser: str = "", dry_run: bool
         return
     if _release_product_authorization(page, item, product_id, advertiser):
         try:
-            search = one(search_fields, "解除授权后的商品搜索框")
+            search = _wait_product_control(page, search_fields, "解除授权后的商品搜索框")
             search.fill("")
             search.fill(product_id)
             search.press("Enter")
             marker.first.wait_for(state="visible", timeout=15_000)
-            item = one(marker, "解除授权后的商品 ID")
+            item = _wait_product_control(page, marker, "解除授权后的商品 ID")
             _check_existing_product_plan(item, product_id)
             expect(nearest_checkbox(item, "解除授权后的商品选择框")).to_be_enabled(timeout=8_000)
             area = _product_authorization_area(item)
@@ -345,6 +390,7 @@ def select_product(page, product_id: str, *, advertiser: str = "", dry_run: bool
         except (PlaywrightTimeoutError, AssertionError) as error:
             raise UploadStopped(f"商品 {product_id} 解除授权后仍未回读到可选状态，请在千川核查", stage="product_authorization", manual=True) from error
     checkbox = nearest_checkbox(item, "商品选择框")
+    _ensure_product_viewport(page)
     select_checkbox(checkbox, "商品选择框")
     if not page.get_by_text(re.compile(r"已选\s*1/30")).count():
         raise UploadStopped("平台未确认已选择一个商品", stage="product")

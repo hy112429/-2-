@@ -48,6 +48,9 @@ class QianchuanUploadTests(unittest.TestCase):
         })
         quality_patch.start()
         self.addCleanup(quality_patch.stop)
+        spec_patch = patch.object(qc, "_upload_video_spec_issues", return_value=[])
+        spec_patch.start()
+        self.addCleanup(spec_patch.stop)
         self.account_id = self.add_account("账号A")
         self.qc_id = self.add_qc(self.account_id)
         self.connection.commit()
@@ -61,14 +64,18 @@ class QianchuanUploadTests(unittest.TestCase):
 
     def add_qc(self, account_id: int) -> int:
         cursor = self.connection.execute(
-            "INSERT INTO qianchuan_accounts(qc_name, login_state, created_at) "
-            "VALUES (?, 'online', ?)", (f"千川-{account_id}", "2026-11-01T00:00:00"),
+            "INSERT INTO qianchuan_accounts(qc_name, qc_id, login_state, created_at) "
+            "VALUES (?, ?, 'online', ?)", (f"千川-{account_id}", str(1878909235499000 + account_id), "2026-11-01T00:00:00"),
         )
         qc_id = int(cursor.lastrowid)
         self.connection.execute(
             "INSERT INTO account_qianchuan(account_row_id, qianchuan_row_id, created_at) "
             "VALUES (?, ?, ?)", (account_id, qc_id, "2026-11-01T00:00:00"),
         )
+        principal = self.connection.execute("INSERT INTO qianchuan_principal_accounts(name,created_at,updated_at) VALUES (?,?,?)",
+            (f"主体-{account_id}", db.now_text(), db.now_text())).lastrowid
+        self.connection.execute("UPDATE accounts SET qianchuan_id=?,qianchuan_principal_id=? WHERE id=?",
+            (str(1878909235499000 + account_id), principal, account_id))
         return qc_id
 
     def add_asset(
@@ -76,7 +83,8 @@ class QianchuanUploadTests(unittest.TestCase):
         source_type: str = "web_download", published: bool = True,
     ) -> int:
         aid = account_id if account_id is not None else self.account_id
-        file_path = self.root / f"{product_id}-{len(list(self.root.glob('*.mp4')))}.mp4"
+        file_path = self.root / product_id / f"{product_id}-{len(list(self.root.rglob('*.mp4')))}.mp4"
+        file_path.parent.mkdir(exist_ok=True)
         file_path.write_bytes(b"isolated test video")
         cursor = self.connection.execute(
             "INSERT INTO assets(file_path, file_name, status, product_id, account_id, source_type) "
@@ -314,15 +322,17 @@ class QianchuanUploadTests(unittest.TestCase):
             result = qc.enqueue(self.connection, self.account_id, [asset], today=TODAY)
         self.assertEqual(result["acceptedCount"], 1)
 
-    def test_ambiguous_or_missing_qianchuan_binding_refused(self) -> None:
+    def test_single_binding_constraint_and_missing_binding_are_enforced(self) -> None:
         asset = self.add_asset("p-bind")
-        self.add_qc(self.account_id)
-        self.connection.commit()
-        with self.assertRaisesRegex(ValueError, "绑定多个千川账户"):
-            qc.enqueue(self.connection, self.account_id, [asset], today=TODAY)
-        result = qc.enqueue(self.connection, self.account_id, [asset], self.qc_id, today=TODAY)
-        self.assertTrue(result["ok"])
-        self.assertEqual(result["qianchuanAccountId"], self.qc_id)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.connection.execute("INSERT INTO account_qianchuan(account_row_id,qianchuan_row_id,created_at) VALUES (?,?,?)",
+                (self.account_id,self.qc_id,db.now_text()))
+        self.connection.rollback()
+        self.connection.execute("DELETE FROM account_qianchuan WHERE account_row_id=?",(self.account_id,))
+        self.connection.execute("UPDATE accounts SET qianchuan_id='' WHERE id=?",(self.account_id,))
+        with self.assertRaises(ValueError):
+            qc.enqueue(self.connection,self.account_id,[asset],today=TODAY)
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM qianchuan_upload_jobs").fetchone()[0],0)
 
     def test_daily_quotas_defer_and_failed_pre_submit_releases_slot(self) -> None:
         qc.retry_config(self.connection, False)
@@ -391,6 +401,7 @@ class QianchuanUploadTests(unittest.TestCase):
         product = "4100000000000000001"
         advertiser = "1800000000000000001"
         self.connection.execute("UPDATE qianchuan_accounts SET qc_id=? WHERE id=?", (advertiser, self.qc_id))
+        self.connection.execute("UPDATE accounts SET qianchuan_id=? WHERE id=?", (advertiser, self.account_id))
         old_asset = self.add_asset(product)
         replacement = self.add_asset(product)
         old_job = qc.enqueue(self.connection, self.account_id, [old_asset], today=TODAY)["jobs"][0]["id"]

@@ -21,16 +21,19 @@ const existingFiles = Array.from({ length: 9 }, (_, index) => {
   return { videoId: String(BigInt(firstVideoId) + BigInt(index * 2)), filePath }
 })
 const calls = { discover: 0, existing: 0, download: 0, tasks: [] }
-const state = { status: 'queued', targetCount: 10, uniqueCount: 0 }
+const state = { status: 'queued', targetCount: 10, uniqueCount: 0, commodityId }
 let downloadedPath = ''
 const downloadedFiles = []
 let finishDownload
 const downloadStarted = new Promise((resolve) => { finishDownload = resolve })
 const stubs = {
+  './assets': { startMaterialDownload() {}, updateMaterialDownload() {}, failActiveMaterialDownload() {}, reportMaterialDownloadFile() {}, recordMaterialScreening() {} },
   electron: { clipboard: { readText: async () => '' }, ipcMain: { handle() {} } },
   './cart_download_slots': { withCartDownloadSlot: (work) => work() },
   './probe': { onProductCaptured() {} },
   './external_browser': {
+    inspectManagedBrowserPages: async () => ({ inspectable: true, baiyingOpen: true }),
+    withManagedCollectorBrowser: async (_options, work) => work(),
     validateManagedProfilePath: () => 'D:\\profiles\\account-6',
     commandManagedBrowser: async () => ({ ok: true })
   },
@@ -39,6 +42,7 @@ const stubs = {
     getDownloadDir: () => root
   },
   './engine': {
+    appendProductDownloadLog() {},
     async runEngineCommand(script, args) {
       assert.equal(script, 'baiying_cart_download_state.py')
       const command = args[2]
@@ -53,6 +57,16 @@ const stubs = {
       throw new Error(`unexpected state command: ${command}`)
     },
     runScript(script, options) {
+      if (script === 'video_visual_dedupe.py') {
+        const request = options.stdinJson; const seen = new Set(); const acceptedIds = []; const duplicates = []
+        for (const file of request.anchors || []) seen.add(fs.readFileSync(file.path).toString('hex'))
+        for (const file of request.candidates) {
+          const value = fs.readFileSync(file.path).toString('hex')
+          if (seen.has(value)) duplicates.push({assetId:file.id,matches:1,overlap:1})
+          else if (acceptedIds.length < (request.limit || 500)) { seen.add(value); acceptedIds.push(file.id) }
+        }
+        return {promise:Promise.resolve({ok:true,result:{ok:true,acceptedIds,duplicates,uniqueCount:acceptedIds.length}})}
+      }
       if (script === 'account_manager.py') return { promise: Promise.resolve({ ok: true, result: {
         accounts: [{ id: 6, name: '测试账号', status: 'active' }]
       } }) }
@@ -71,7 +85,7 @@ const stubs = {
         calls.discover++
         assert.equal(options.args[options.args.indexOf('--account-id') + 1], '6')
         assert.equal(options.args[options.args.indexOf('--commodity-id') + 1], commodityId)
-        return { promise: Promise.resolve({ ok: true, result: { videos: [
+        return { promise: Promise.resolve({ ok: true, result: { ok:true, productId, videos: [
           ...existingFiles.map(item => ({ videoId: item.videoId, url: `https://video.example.test/${item.videoId}.mp4` })),
           { videoId: secondVideoId, url: 'https://video.example.test/duplicate.mp4', publishTime: 1762500000 },
           { videoId: replacementVideoId, url: 'https://video.example.test/replacement.mp4', publishTime: 1762500000 }
@@ -83,6 +97,11 @@ const stubs = {
         downloadedPath = options.stdinJson[0].dest
         fs.mkdirSync(path.dirname(downloadedPath), { recursive: true })
         fs.writeFileSync(downloadedPath, calls.download === 1 ? 'different content 0' : 'replacement content')
+        if(calls.download === 1) {
+          options.onEvent({type:'task',status:'skipped',message:'画面高度相似'})
+          finishDownload()
+          return {promise:Promise.resolve({ok:true,result:{data:{success:0,skipped:1,failed:0}}})}
+        }
         downloadedFiles.push({ videoId: options.stdinJson[0].id.split('-').at(-1), filePath: downloadedPath })
         finishDownload()
         return { promise: Promise.resolve({ ok: true, result: { data: { success: 1, failed: 0 } } }) }
@@ -110,7 +129,7 @@ async function main() {
     downloadStarted,
     new Promise((_, reject) => setTimeout(() => reject(new Error('cart download did not start')), 1000))
   ])
-  await loaded.exports.waitForCartVideoDownload(6, productId)
+  for (let i=0;i<200 && state.status !== 'completed';i++) await new Promise(resolve=>setTimeout(resolve,5))
   assert.equal(calls.discover, 1)
   assert.ok(calls.existing >= 2)
   assert.equal(calls.download, 2)

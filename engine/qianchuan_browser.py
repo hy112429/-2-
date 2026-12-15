@@ -249,50 +249,71 @@ def _is_account_picker(page: Any) -> bool:
 
 
 def _dismiss_inefficient_plan_notice(page: Any, stage: str) -> None:
-    title = _one_visible(page.get_by_text("低效计划清理通知", exact=True))
-    if title is None:
-        return
-    panel = _one_visible(title.locator(
-        "xpath=ancestor::*[self::dialog or @role='dialog' or @aria-modal='true' "
-        "or contains(@class,'modal') or contains(@class,'dialog') "
-        "or contains(@class,'Modal') or contains(@class,'Dialog')]"
-        "[.//*[normalize-space(.)='去删除']][1]"
-    ))
-    if panel is None or not _visible_count(panel.get_by_text("去删除", exact=True)):
-        return
-
     from playwright.sync_api import Error as PlaywrightError
 
     error_message = "千川「低效计划清理通知」未能安全关闭，请点击通知右上角的 × 后继续"
+    close_selectors = (
+        '[aria-label="关闭"],[aria-label="close" i],[title="关闭"],[title="close" i],'
+        '[class*="modal-close" i],[class*="dialog-close" i]'
+    )
     try:
-        box = panel.bounding_box(timeout=2_000)
-        if box is None:
-            raise UploadStopped(error_message, stage=stage, manual=True)
-        named_buttons = panel.get_by_role(
-            "button", name=re.compile(r"^(?:关闭(?:弹窗|对话框)?|close|[×✕✖])$", re.I),
-        )
-        close_selectors = (
-            '[aria-label="关闭"],[aria-label="close" i],[title="关闭"],[title="close" i],'
-            '[class*="modal-close" i],[class*="dialog-close" i]'
-        )
-        close_icons = panel.locator(f":is({close_selectors}):not(svg, svg *, :is({close_selectors}) *)")
-        top_right = []
-        for controls in (named_buttons, close_icons):
-            for index in range(controls.count()):
-                control = controls.nth(index)
-                position = control.bounding_box(timeout=1_000)
-                if position is None:
+        for attempt in range(3):
+            titles = page.get_by_text("低效计划清理通知", exact=True)
+            if not _visible_count(titles):
+                return
+            title = _one_visible(titles)
+            if title is None:
+                raise UploadStopped(error_message, stage=stage, manual=True)
+            # 优先完整语义对话框，不能把 modal-body/content 等内层误作弹窗。
+            dialog = _one_visible(title.locator(
+                "xpath=ancestor::*[self::dialog or @role='dialog' or @aria-modal='true'][1]"
+            ))
+            if dialog is not None:
+                panels = [dialog]
+            else:
+                ancestors = title.locator(
+                    "xpath=ancestor::*[contains(@class,'modal') or contains(@class,'dialog') "
+                    "or contains(@class,'Modal') or contains(@class,'Dialog')]"
+                    "[.//*[normalize-space(.)='去删除']]"
+                )
+                # Playwright返回文档顺序；从最内层向外寻找含右上角关闭控件的容器。
+                panels = [ancestors.nth(i) for i in reversed(range(ancestors.count()))]
+            for panel in panels:
+                if not panel.is_visible() or not _visible_count(panel.get_by_text("去删除", exact=True)):
                     continue
-                center_x = position["x"] + position["width"] / 2 - box["x"]
-                center_y = position["y"] + position["height"] / 2 - box["y"]
-                if box["width"] * 0.75 <= center_x <= box["width"] and 0 <= center_y <= min(75, box["height"] / 3):
-                    top_right.append(control)
-            if top_right:
-                break
-        if len(top_right) != 1:
-            raise UploadStopped(error_message, stage=stage, manual=True)
-        top_right[0].click(timeout=3_500)
-        panel.wait_for(state="hidden", timeout=4_500)
+                box = panel.bounding_box(timeout=2_000)
+                if box is None:
+                    continue
+                named_buttons = panel.get_by_role(
+                    "button", name=re.compile(r"^(?:关闭(?:弹窗|对话框)?|close|[×✕✖])$", re.I),
+                )
+                close_icons = panel.locator(f":is({close_selectors}):not(svg, svg *, :is({close_selectors}) *)")
+                top_right = []
+                for controls in (named_buttons, close_icons):
+                    for index in range(controls.count()):
+                        control = controls.nth(index)
+                        position = control.bounding_box(timeout=1_000)
+                        if position is None:
+                            continue
+                        center_x = position["x"] + position["width"] / 2 - box["x"]
+                        center_y = position["y"] + position["height"] / 2 - box["y"]
+                        if box["width"] * 0.75 <= center_x <= box["width"] and 0 <= center_y <= min(75, box["height"] / 3):
+                            top_right.append(control)
+                    if top_right:
+                        break
+                if len(top_right) > 1:
+                    raise UploadStopped(error_message, stage=stage, manual=True)
+                if not top_right:
+                    continue
+                top_right[0].click(timeout=3_500)
+                # 只等通知本身消失，容器可能保留供其他通知复用。
+                title.wait_for(state="hidden", timeout=4_500)
+                if _visible_count(titles):
+                    raise UploadStopped(error_message, stage=stage, manual=True)
+                return
+            if attempt < 2:
+                page.wait_for_timeout(250)
+        raise UploadStopped(error_message, stage=stage, manual=True)
     except PlaywrightError as error:
         raise UploadStopped(error_message, stage=stage, manual=True) from error
 

@@ -13,16 +13,19 @@ const compiledSource = ts.transpileModule(source, {
 
 function loadIsolatedScenario(options = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'post-publish-qc-'))
-  const state = { enabled: true, run: null, updates: [], beginCount: 0 }
+  const state = { enabled: true, run: null, updates: [], beginCount: 0, handlers: new Map(), commands: [] }
   const calls = { auth: 0, query: 0, download: 0, enqueue: 0, markPublished: 0, waitForCart: 0, retryCart: 0, downloadTasks: [], enqueuedAssetIds: [], queriedMaxVideos: 0 }
   const stubs = {
-    electron: { ipcMain: { handle() {} } },
+    './assets': { startMaterialDownload() {}, updateMaterialDownload() {}, failActiveMaterialDownload() {}, reportMaterialDownloadFile() {}, recordMaterialScreening() {} },
+    electron: { ipcMain: { handle(name, handler) { state.handlers.set(name,handler) } } },
     './app-dirs': {
       getClientPaths: () => ({ databasePath: path.join(root, 'isolated.sqlite') }),
       getDownloadDir: () => path.join(root, 'downloads')
     },
     './baiying_batch': {
-      async getCartVideoDownloadStatus() { return options.cartDownloadStatus ?? null },
+      cartDownloadRequiresManualAction: () => false,
+      scheduleCartVideoTopUp: async () => { calls.retryCart++; return {} },
+      async getCartVideoDownloadStatus() { return options.cartDownloadStatus ?? (options.asyncTopUp && calls.retryCart ? {status:'queued',uniqueCount:0,targetCount:10} : null) },
       async waitForCartVideoDownload() { calls.waitForCart += 1 },
       async retryCartVideoDownload() { calls.retryCart += 1; if (options.cartRetryError) throw new Error(options.cartRetryError) },
       async getPromotionVideoQuota() { return options.accountVideoLimit ?? 10 }
@@ -33,14 +36,21 @@ function loadIsolatedScenario(options = {}) {
           calls.markPublished += 1
           return { ok: true, result: { ok: true, platformStatus: 'published' } }
         }
+        if (script === 'account_manager.py') return {ok:true,result:{accounts:[{id:4,name:'测试账号',douyin_id:'102741886977'}]}}
         assert.equal(script, 'post_publish_material.py')
         const command = args[2]
+        state.commands.push(command)
+        if(command === 'check-targets') return {ok:true,result:{ok:true,rows:[]}}
         const value = (name) => args[args.indexOf(name) + 1]
         if (command === 'settings-get') return { ok: true, result: { ok: true, enabled: state.enabled } }
+        if (command === 'queue') {
+          state.run = {publishQueueId:Number(value('--publish-queue-id')), accountId:4, productId:'3851408796480045486', status:'enqueued', attemptCount:0, qianchuanAccountId:9, principalAccountId:1, advertiserId:'987654321'}
+          return {ok:true,result:{ok:true,queued:true,run:state.run}}
+        }
         if (command === 'begin' || command === 'retry') {
           state.beginCount += 1
           if (state.run) {
-            if (['awaiting_upload', 'needs_fill', 'enqueued'].includes(state.run.status)) {
+            if ((['awaiting_upload', 'needs_fill', 'enqueued'].includes(state.run.status) || (command === 'begin' && state.run.status === 'running' && options.expiredLease))) {
               state.run = { ...state.run, status: 'running', attemptCount: state.run.attemptCount + 1 }
               return { ok: true, result: { ok: true, shouldRun: true, alreadyStarted: false, run: state.run } }
             }
@@ -48,7 +58,7 @@ function loadIsolatedScenario(options = {}) {
           }
           state.run = {
             publishQueueId: Number(value('--publish-queue-id')), accountId: 4,
-            productId: '3851408796480045486', productName: '隔离商品', attemptCount: 1, status: 'running'
+            productId: '3851408796480045486', productName: '隔离商品', attemptCount: 1, status: 'running', qianchuanAccountId: options.targets?.length === 0 ? 0 : 9, principalAccountId: 1, advertiserId: '987654321'
           }
           return { ok: true, result: { ok: true, shouldRun: state.enabled, alreadyStarted: false, run: state.run } }
         }
@@ -69,6 +79,10 @@ function loadIsolatedScenario(options = {}) {
         assert.equal(script, 'download_queue.py')
         calls.download += 1
         calls.downloadTasks = scriptOptions.stdinJson
+        if (!options.downloadOutcome) for (const task of calls.downloadTasks) {
+          fs.mkdirSync(path.dirname(task.dest),{recursive:true}); fs.writeFileSync(task.dest,`download ${task.id}`)
+          scriptOptions.onEvent({type:'task',tid:task.id,status:'success'})
+        }
         return { promise: Promise.resolve(options.downloadOutcome ?? { ok: true, result: { data: { success: 1, failed: 0 } } }) }
       }
     },
@@ -80,6 +94,7 @@ function loadIsolatedScenario(options = {}) {
       },
       async queryPlayableVideos(params) {
         calls.query += 1
+        if (options.queryGate) await options.queryGate
         calls.queriedMaxVideos = params.maxVideos
         return options.videos ?? []
       }
@@ -91,14 +106,24 @@ function loadIsolatedScenario(options = {}) {
       },
       async getPostPublishQuotaRemaining() { return { ok: true, remaining: options.remaining ?? 10 } },
       async getPostPublishProductProgress() { return { ok: true, uploadedUniqueCount: options.uploadedUniqueCount ?? 0,
-        pendingCount: options.pendingCount ?? 0 } },
+        activePendingCount: options.pendingCount ?? 0 } },
       async getPostPublishEligibleAssets() {
         const task = calls.downloadTasks[0]
         const recovered = calls.retryCart && options.eligibleRowsAfterRetry
-        return { ok: true, rows: recovered || options.eligibleRows || (task ? [{ assetId: 77, accountId: 4, productId: '3851408796480045486',
-          sourceType: options.assetSource ?? 'web_download', eligible: true, filePath: task.dest }] : []) }
+        const rows = recovered || options.eligibleRows || (task ? [{ assetId: 77, accountId: 4, productId: '3851408796480045486',
+          sourceType: options.assetSource ?? 'web_download', eligible: true, filePath: task.dest }] : [])
+        for (const row of rows) {
+          if (!row.filePath) row.filePath = path.join(root,row.productId,`${row.assetId}.mp4`)
+          if (!fs.existsSync(row.filePath)) {fs.mkdirSync(path.dirname(row.filePath),{recursive:true});fs.writeFileSync(row.filePath,`unique ${row.assetId}`)}
+        }
+        return {ok:true, rows}
       },
-      async enqueuePostPublishAssets(_accountId, _productId, _qcId, assetIds) {
+      async enqueuePostPublishAssets(_accountId, _productId, _qcId, _principalId, _advertiserId, assetIds) {
+        assert.equal(_accountId, 4)
+        assert.equal(_productId, '3851408796480045486')
+        assert.equal(_qcId, 9)
+        assert.equal(_principalId, 1)
+        assert.equal(_advertiserId, '987654321')
         calls.enqueue += 1
         calls.enqueuedAssetIds = assetIds
         return { ok: true, acceptedCount: assetIds.length, jobs: assetIds.map((assetId, index) => ({ id: index + 1, assetId })) }
@@ -128,14 +153,15 @@ async function main() {
 
   const noBinding = loadIsolatedScenario({ targets: [] })
   const bindingBlocked = await noBinding.api.runPostPublishQianchuanMaterialForQueue(49)
-  assert.equal(bindingBlocked.status, 'blocked_binding')
+  assert.equal(bindingBlocked.ok, false)
+  assert.match(bindingBlocked.error, /档案 ID无效/)
   assert.equal(noBinding.calls.auth, 0)
   assert.equal(noBinding.calls.download, 0)
 
   const noQuota = loadIsolatedScenario({ remaining: 0 })
   const quotaSkipped = await noQuota.api.runPostPublishQianchuanMaterialForQueue(50)
-  assert.equal(quotaSkipped.status, 'needs_fill')
-  assert.equal(noQuota.calls.query, 0)
+  assert.equal(quotaSkipped.status, 'skipped_no_video')
+  assert.equal(noQuota.calls.query, 1)
   assert.equal(noQuota.calls.download, 0)
 
   const noVideo = loadIsolatedScenario()
@@ -150,7 +176,7 @@ async function main() {
   assert.equal(noVideo.calls.query, 1)
 
   const hook = loadIsolatedScenario()
-  hook.api.firePostPublishQianchuanMaterial(43, 'upload-finish')
+  hook.api.queuePostPublishQianchuanMaterial(43, 'upload-finish')
   await new Promise((resolve) => setTimeout(resolve, 25))
   assert.equal(hook.state.beginCount, 1)
   assert.equal(hook.state.run.status, 'skipped_no_video')
@@ -210,17 +236,19 @@ async function main() {
   assert.equal(reusable.calls.auth, 0)
   assert.equal(reusable.calls.query, 0)
   assert.equal(reusable.calls.download, 0)
-  assert.equal(reusable.calls.waitForCart, 1)
+  assert.equal(reusable.calls.waitForCart, 0)
   assert.equal(reusable.calls.retryCart, 1)
 
   const recovered = loadIsolatedScenario({
-    authError: true,
+    authError: true, asyncTopUp: true,
     eligibleRowsAfterRetry: [{ assetId: 102, accountId: 4, productId: '3851408796480045486',
       sourceType: 'web_download', eligible: true }]
   })
-  const recoveredRun = await recovered.api.runPostPublishQianchuanMaterialForQueue(53)
+  const waitingRun = await recovered.api.runPostPublishQianchuanMaterialForQueue(53)
+  assert.equal(waitingRun.status, 'needs_fill')
+  const recoveredRun = await recovered.api.runPostPublishQianchuanMaterialForQueue(53, 'reconcile')
   assert.equal(recoveredRun.status, 'awaiting_upload')
-  assert.equal(recovered.calls.retryCart, 1)
+  assert.equal(recovered.calls.retryCart, 2)
   assert.equal(recovered.calls.auth, 0)
   assert.deepEqual(recovered.calls.enqueuedAssetIds, [102])
 
@@ -237,8 +265,8 @@ async function main() {
 
   const step17Quota = loadIsolatedScenario({ accountVideoLimit: 10, remaining: 7, eligibleRows: tenAssets })
   const limitedRun = await step17Quota.api.runPostPublishQianchuanMaterialForQueue(55)
-  assert.equal(limitedRun.acceptedCount, 7)
-  assert.deepEqual(step17Quota.calls.enqueuedAssetIds, tenAssets.slice(0, 7).map((asset) => asset.assetId))
+  assert.equal(limitedRun.acceptedCount, 10)
+  assert.deepEqual(step17Quota.calls.enqueuedAssetIds, tenAssets.map((asset) => asset.assetId))
 
   const beforeRetry = []
   const afterRetry = []
@@ -250,9 +278,9 @@ async function main() {
   beforeRetry.push(assetRow(311, files[0]), assetRow(312, files[1]), assetRow(313, files[2]))
   afterRetry.push(...beforeRetry, assetRow(314, files[3]))
   const distinctRun = await duplicateContent.api.runPostPublishQianchuanMaterialForQueue(56)
-  assert.equal(distinctRun.acceptedCount, 3)
+  assert.equal(distinctRun.acceptedCount, 2)
   assert.equal(duplicateContent.calls.retryCart, 1)
-  assert.deepEqual(duplicateContent.calls.enqueuedAssetIds, [311, 313, 314])
+  assert.deepEqual(duplicateContent.calls.enqueuedAssetIds, [311, 313])
 
   const replacementOptions = { uploadedUniqueCount: 0, pendingCount: 0, eligibleRows: tenAssets }
   const replacement = loadIsolatedScenario(replacementOptions)
@@ -270,6 +298,50 @@ async function main() {
   assert.equal(finished.status, 'completed')
   assert.equal(replacement.calls.enqueue, 2)
 
+  const pending = loadIsolatedScenario({uploadedUniqueCount:8,pendingCount:2,eligibleRows:tenAssets})
+  const pendingRun = await pending.api.runPostPublishQianchuanMaterialForQueue(58)
+  assert.equal(pendingRun.status,'awaiting_upload')
+  assert.equal(pending.calls.enqueue,0)
+  assert.equal(pending.calls.query,0)
+  assert.equal(pending.calls.retryCart,0)
+  const complete = loadIsolatedScenario({uploadedUniqueCount:10,eligibleRows:tenAssets})
+  assert.equal((await complete.api.runPostPublishQianchuanMaterialForQueue(59)).status,'completed')
+  assert.equal(complete.calls.enqueue,0)
+  fs.rmSync(pending.root, { recursive:true, force:true })
+  fs.rmSync(complete.root, { recursive:true, force:true })
+
+  const runningSnapshot = {publishQueueId:60,accountId:4,productId:'3851408796480045486',attemptCount:1,
+    status:'running',qianchuanAccountId:9,principalAccountId:1,advertiserId:'987654321'}
+  const stale = loadIsolatedScenario({expiredLease:true})
+  stale.state.run = {...runningSnapshot}
+  stale.api.registerPostPublishQianchuanMaterialIpc()
+  const staleResult = await stale.state.handlers.get('qianchuan:postPublish:retry')(null,60)
+  assert.equal(staleResult.status,'skipped_no_video')
+  assert.equal(stale.state.run.attemptCount,2)
+  assert.equal(stale.state.beginCount,1)
+  assert.equal(stale.state.commands.includes('retry'),false)
+  const fresh = loadIsolatedScenario()
+  fresh.state.run = {...runningSnapshot}
+  fresh.api.registerPostPublishQianchuanMaterialIpc()
+  const deferred = await fresh.state.handlers.get('qianchuan:postPublish:retry')(null,60)
+  assert.equal(deferred.started,false)
+  assert.equal(deferred.run.status,'running')
+  assert.equal(fresh.state.run.attemptCount,1)
+  assert.equal(fresh.calls.query,0)
+  let releaseQuery
+  const queryGate = new Promise(resolve=>{releaseQuery=resolve})
+  const active = loadIsolatedScenario({queryGate})
+  active.api.registerPostPublishQianchuanMaterialIpc()
+  const original = active.api.runPostPublishQianchuanMaterialForQueue(61)
+  for(let i=0;i<100 && active.calls.query===0;i++) await new Promise(resolve=>setTimeout(resolve,1))
+  assert.equal(active.calls.query,1)
+  const repeated = await active.state.handlers.get('qianchuan:postPublish:retry')(null,61)
+  assert.equal(repeated.active,true)
+  assert.equal(active.state.beginCount,1)
+  releaseQuery()
+  await original
+  for(const scenario of [stale,fresh,active]) fs.rmSync(scenario.root,{recursive:true,force:true})
+
   fs.rmSync(noAuth.root, { recursive: true, force: true })
   fs.rmSync(noBinding.root, { recursive: true, force: true })
   fs.rmSync(noQuota.root, { recursive: true, force: true })
@@ -286,7 +358,7 @@ async function main() {
   fs.rmSync(step17Quota.root, { recursive: true, force: true })
   fs.rmSync(duplicateContent.root, { recursive: true, force: true })
   fs.rmSync(replacement.root, { recursive: true, force: true })
-  process.stdout.write('post-publish Qianchuan isolation: PASS (blocked_auth, blocked_binding, skipped_quota, skipped_no_video, failed_download, idempotence, published-only hook, mark-published trigger, account/product attribution, detail_generated excluded, reuse-cart-download)\n')
+  process.stdout.write('post-publish Qianchuan isolation: PASS (blocked_auth, invalid_binding, prepare_ahead_of_daily_quota, skipped_no_video, failed_download, idempotence, published-only hook, mark-published trigger, account/product attribution, detail_generated excluded, reuse-cart-download, pending-without-duplicate, remote-receipt-completion)\n')
 }
 
 main().catch((error) => {

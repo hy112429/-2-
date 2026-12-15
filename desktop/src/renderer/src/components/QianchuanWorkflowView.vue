@@ -1100,7 +1100,7 @@ async function runWorkflow(queueId?: number, onlyPendingPlans = false): Promise<
             continue
           }
           const canStart = priorCount === undefined &&
-            (!run || run.status === 'enqueued' || run.status === 'awaiting_upload' || retryableDownloadStatuses.has(run.status) ||
+            (!run || run.status === 'running' || run.status === 'enqueued' || run.status === 'awaiting_upload' || retryableDownloadStatuses.has(run.status) ||
               (run.status === 'completed' && Boolean(candidate.materialReviewProgress) && waitsForUploadMaterial(candidate)))
           const newFiles = priorCount !== undefined && downloadCount > priorCount &&
             Boolean(run && ['needs_fill', 'awaiting_upload', 'candidate_exhausted'].includes(run.status))
@@ -1113,7 +1113,7 @@ async function runWorkflow(queueId?: number, onlyPendingPlans = false): Promise<
               downloadCount === checkpoint.uniqueCount))
           const retryableSearch = cart?.status === 'failed' && canRetryBaiyingSearchNow(cart.error)
           const retryImmediately = manual?.number === 1 && !manualInProgress && retryableSearch && !newFiles
-          if (run?.status === 'running' || manualInProgress) {
+          if ((run?.status === 'running' && !canStart) || manualInProgress) {
             pending += 1
             const message = manual && manualInProgress
               ? `百应素材下载第 ${manual.number}/2 次，正在等待本次结果`
@@ -1335,6 +1335,12 @@ async function runWorkflow(queueId?: number, onlyPendingPlans = false): Promise<
         workflowProgress.value = `正在为 ${binding.account_name} 准备素材 · ${candidate.productName || candidate.productId}`
         try {
           const result = checked(await window.api.qianchuan.retryPostPublishRun(queueId, targetOf(binding)))
+          // 未取得旧 running 的租约时保留等待，并定期再问主进程；不要永远卡在界面。
+          const returnedRun = result.run as { status?: string } | undefined
+          if (result.status === 'running' || (result.started === false && returnedRun?.status === 'running')) {
+            preparedAtDownloadCount.delete(queueId)
+            await sleep(5000)
+          }
           const checkpoint = result.manualDownloadCheckpoint as CartDownloadCheckpoint | undefined
           if (checkpoint && (retryImmediately || !previous)) {
             manualDownloads.set(queueId, { number: retryImmediately ? 2 : 1, checkpoint })

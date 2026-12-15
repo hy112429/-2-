@@ -17,10 +17,13 @@ let discoveredAccountIds
 function reply(result) { return { promise: Promise.resolve({ ok: true, result }) } }
 
 const stubs = {
+  './assets': { startMaterialDownload() {}, updateMaterialDownload() {}, failActiveMaterialDownload() {}, reportMaterialDownloadFile() {}, recordMaterialScreening() {} },
   electron: { clipboard: { readText: () => '' }, ipcMain: { handle(name, handler) { handlers.set(name, handler) } } },
   './cart_download_slots': { withCartDownloadSlot: (work) => work() },
   './probe': { onProductCaptured() {} },
   './external_browser': {
+    inspectManagedBrowserPages: async (options) => ({ inspectable: true, baiyingOpen: options.profileKey === `account-${scenario.openId}` }),
+    withManagedCollectorBrowser: async (_options, work) => work(),
     validateManagedProfilePath: (key) => `D:\\profiles\\${key}`,
     commandManagedBrowser: async () => ({ ok: true, baiying: { state: 'logged_in' } })
   },
@@ -29,9 +32,10 @@ const stubs = {
     getDownloadDir: () => 'D:\\client\\downloads'
   },
   './engine': {
+    appendProductDownloadLog() {},
     runScript(script, options) {
       if (script === 'account_manager.py') {
-        return reply({ accounts: scenario.activeIds.map((id) => ({ id, name: `账号 ${id}`, status: 'active' })) })
+        return reply({ accounts: [...scenario.activeIds.map((id) => ({ id, name: `账号 ${id}`, status: 'active' })), ...(scenario.source === '选品登记' ? [{id:6,name:'原账号',status:'disabled'}] : [])] })
       }
       if (script === 'selection_settings.py') return reply({ settings: { account: {} } })
       if (script === 'baiying_promotion_videos.py') {
@@ -43,7 +47,7 @@ const stubs = {
           const id = Number(profile.match(/account-(\d+)$/)[1])
           return reply(scenario.openId === id ? { found: true, commodityId } : { found: false })
         }
-        const accountId = Number(options.args[options.args.indexOf('--account-id') + 1])
+        const accountId = Number(options.args[options.args.indexOf('--collector-account-id') + 1])
         discoveredAccountIds.push(accountId)
         return reply({ ok: true, productId, commodityId, videos: [{ videoId: '7694555774554623272', url: 'https://example.test/video.mp4' }] })
       }
@@ -76,13 +80,13 @@ async function main() {
   const fallback = await query({ source: '百应浏览缓存', activeIds: [1] })
   assert.equal(fallback.result.ok, true)
   assert.equal(fallback.result.accountId, 1)
-  assert.match(fallback.result.accountSource, /唯一启用账号/)
+  assert.match(fallback.result.accountSource, /实际采集账号/)
   assert.deepEqual(fallback.discoveredAccountIds, [1])
 
   const selected = await query({ source: '选品登记', activeIds: [1] })
-  assert.equal(selected.result.ok, false)
-  assert.match(selected.result.error, /启用原账号/)
-  assert.deepEqual(selected.discoveredAccountIds, [])
+  assert.equal(selected.result.ok, true)
+  assert.equal(selected.result.accountId, 6)
+  assert.deepEqual(selected.discoveredAccountIds, [1])
 
   const opened = await query({ source: '百应浏览缓存', activeIds: [1, 2], openId: 2 })
   assert.equal(opened.result.ok, true)
@@ -90,9 +94,9 @@ async function main() {
   assert.deepEqual(opened.discoveredAccountIds, [2])
 
   const ambiguous = await query({ source: '百应浏览缓存', activeIds: [1, 2] })
-  assert.equal(ambiguous.result.ok, false)
-  assert.match(ambiguous.result.error, /无法自动确定下载账号/)
-  assert.deepEqual(ambiguous.discoveredAccountIds, [])
+  assert.equal(ambiguous.result.ok, true)
+  assert.ok([1,2].includes(ambiguous.result.accountId))
+  assert.equal(ambiguous.discoveredAccountIds.length, 1)
   process.stdout.write('Baiying promotion owner fallback: PASS\n')
 }
 

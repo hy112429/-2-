@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import types
 import unittest
-from contextlib import closing
+from contextlib import closing, contextmanager, ExitStack
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -31,6 +31,12 @@ class FakePlaywrightContext:
     def __enter__(self):
         browser = types.SimpleNamespace(contexts=[])
         return types.SimpleNamespace(chromium=types.SimpleNamespace(connect_over_cdp=lambda *a, **k: browser))
+
+    def start(self):
+        return self.__enter__()
+
+    def stop(self):
+        pass
 
     def __exit__(self, *_args):
         return False
@@ -69,7 +75,68 @@ class FakeTaskPage:
             return self.marker
         if "__touguangQianchuanAccount" in expression:
             return self.active_advertiser
+        if "oc-upload-table-name-progress" in expression:
+            return not self.idle
         raise AssertionError(expression)
+
+
+
+@contextmanager
+def upload_fixture(*, batch=False, receipts=None, fail_at=None, resume=False):
+    """按当前共享主体/商品检查点协议构造隔离上传环境，保留真实回执解析。"""
+    import playwright.sync_api as api
+    import qianchuan_upload as uploads
+    with tempfile.TemporaryDirectory() as temp, ExitStack() as stack:
+        root = Path(temp); folder = root / '3855839521082048595'; folder.mkdir()
+        checkpoint = root / 'checkpoint.db'; checkpoint.touch()
+        options = []
+        for index, name in enumerate(('one.mp4', 'two.mp4') if batch else ('one.mp4',)):
+            path = folder / name; path.write_bytes(b'isolated fixture')
+            options.append(qc.UploadOptions(root / 'qianchuan-principal-1', 51040, 4, path,
+                'TG-' + format(index + 1, '024x'), root / 'evidence', account_id=4,
+                principal_account_id=1, advertiser_id='1878909235499335', product_id=folder.name,
+                job_id=index+1, checkpoint_db=checkpoint))
+        handlers = {}; chosen = []; confirmed = []
+        page = types.SimpleNamespace(context=object(), on=lambda name, handler: handlers.update({name: handler}))
+        confirm = MagicMock(); confirm.is_visible.return_value=True; confirm.is_enabled.return_value=True
+        def click(**_kwargs):
+            confirmed.append(True)
+            if 'response' in handlers:
+                handlers['response'](FakeResponse('https://qianchuan.jinritemai.com/api/material/create',
+                    {'code':0,'data':receipts or []}))
+        confirm.click.side_effect=click
+        page.get_by_role=lambda *a,**k:confirm
+        scope = types.SimpleNamespace(get_by_role=lambda *a, **k: confirm)
+        def gate(_page, stage):
+            if fail_at=='login': raise qc.UploadStopped('请重新登录',stage=stage,manual=True)
+            if stage=='verify': raise qc.UploadStopped('核验窗口结束',stage=stage)
+        def choose(_page, paths, timeout, started):
+            if fail_at=='before': raise qc.UploadStopped('未识别上传控件',stage='file_input')
+            chosen.extend(paths); started()
+            if fail_at=='after': raise RuntimeError('连接在选择文件后断开')
+            return 'file_input'
+        def choose_one(_page, option, started):
+            return choose(_page,[option.asset_path],5000,started)
+        for name, value in {
+            'read_verified_port':51040, '_select_page':page, '_upload_workbench':page,
+            '_claim_task_page':page, '_open_material_area':None, '_delay':None,
+            '_wait_upload_ready':None, '_wait_full_batch_round':{}, '_batch_upload_panel':scope,
+            '_fill_name':True,
+            '_resume_saved_upload_panel':(page,options), '_finish_task_page':None,
+            '_mark_upload_task_page':None,
+        }.items(): stack.enter_context(patch.object(qc,name,return_value=value))
+        stack.enter_context(patch.object(qc,'_one_visible',side_effect=lambda locator: locator))
+        stack.enter_context(patch.object(qc,'_check_page_gate',side_effect=gate))
+        stack.enter_context(patch.object(qc,'check_qianchuan_task_page'))
+        stack.enter_context(patch.object(qc,'_choose_files',side_effect=choose))
+        stack.enter_context(patch.object(qc,'_choose_file',side_effect=choose_one))
+        stack.enter_context(patch.object(qc,'_wait_confirmation',return_value=(None,None)))
+        stack.enter_context(patch.object(qc,'_save_evidence',side_effect=lambda page,opt,result,*a,**k:result))
+        stack.enter_context(patch.object(uploads,'mark_batch_upload_handoff'))
+        stack.enter_context(patch.object(uploads,'mark_upload_handoff'))
+        fake = types.SimpleNamespace(start=lambda:types.SimpleNamespace(chromium=types.SimpleNamespace(connect_over_cdp=lambda *a,**k:object()),stop=lambda:None),stop=lambda:None)
+        stack.enter_context(patch.object(api,'sync_playwright',return_value=fake))
+        yield options, chosen, confirmed
 
 
 class QianchuanBrowserTests(unittest.TestCase):
@@ -138,16 +205,18 @@ class QianchuanBrowserTests(unittest.TestCase):
                 qc._mark_upload_task_page(active, options, [11, 12], str(diagnostic), stage="upload_wait")
                 copied.marker = active.marker  # copied sessionStorage cannot transfer ownership to another CDP tab.
                 check = lambda: qc._release_saved_upload_task_pages(context, connection, db_path, 1)
-                self.assertEqual(check(), {"ok": True, "released": 0, "waiting": 1})
+                self.assertEqual(check(), {"ok": True, "released": 0, "waiting": 1, "active": 0, "parked": 0})
                 idle.assert_not_called()
                 connection.execute("UPDATE qianchuan_upload_jobs SET status='needs_review' WHERE id=12")
                 active.idle = False
-                self.assertEqual(check()["waiting"], 1)
+                self.assertEqual(check()["active"], 1)
                 active.idle = True
                 gate.side_effect = qc.UploadStopped("验证", stage="connect", manual=True)
                 self.assertEqual(check()["waiting"], 1)
                 gate.side_effect = None
-                self.assertEqual(check(), {"ok": True, "released": 1, "waiting": 0})
+                self.assertEqual(check(), {"ok": True, "released": 0, "waiting": 0, "active": 0, "parked": 1})
+                qc._mark_upload_task_page(active, options, [11, 12], str(diagnostic), confirmed=True, stage="verify")
+                self.assertEqual(check()["released"], 1)
                 self.assertEqual(connection.execute("SELECT status FROM qianchuan_upload_jobs").fetchall(),
                                  [("needs_review",), ("needs_review",)])
                 self.assertIs(qc._claim_task_page(context, "234567890", qc.PLAN_CREATE_PATH, reuse=True), active)
@@ -156,7 +225,7 @@ class QianchuanBrowserTests(unittest.TestCase):
                 qc._mark_upload_task_page(active, options, [11, 12], str(diagnostic), stage="upload_wait")
                 self.assertEqual(check()["waiting"], 1)
                 connection.execute("INSERT INTO qianchuan_upload_events(job_id,stage,outcome) VALUES (12,'manual_review','queued')")
-                self.assertEqual(check()["released"], 1)
+                self.assertEqual(check()["parked"], 1)
             self.assertFalse(manual.closed)
             self.assertFalse(copied.closed)
             self.assertFalse(legacy.closed)
@@ -255,34 +324,12 @@ class QianchuanBrowserTests(unittest.TestCase):
             self.assertTrue(Path(result["diagnosticPath"]).is_file())
 
     def test_file_selection_exception_is_isolated_for_manual_review(self):
-        def select_then_disconnect(_page, _options, mark_selection_started):
-            mark_selection_started()
-            raise qc.UploadStopped("选择文件后断线", stage="file_input")
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            video = root / "video.mp4"
-            video.write_bytes(b"test")
-            options = qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                       video, "视频素材", root / "evidence")
-            fake_page = types.SimpleNamespace(on=lambda *_args: None)
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_dom_remote_id", return_value=None), \
-                 patch.object(qc, "_search_material_id", return_value=None), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_file", side_effect=select_then_disconnect), \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, options, result: result):
-                result = qc.upload_material(options)
-            self.assertEqual(result["status"], "needs_review")
-            self.assertTrue(result["submitAttempted"])
-            self.assertIsNone(result["remoteMaterialId"])
+        with upload_fixture(fail_at='after') as (options, chosen, confirmed):
+            result=qc.upload_material(options[0])
+        self.assertEqual(result['status'],'needs_review')
+        self.assertTrue(result['submitAttempted'])
+        self.assertEqual(len(chosen),1)
+        self.assertEqual(confirmed,[])
 
     def test_large_file_input_uses_local_cdp_fallback(self):
         calls = []
@@ -385,80 +432,28 @@ class QianchuanBrowserTests(unittest.TestCase):
         self.assertEqual(gate.call_count, 2)
         self.assertEqual(ready.call_count, 1)
 
-    def test_existing_remote_material_is_reused_without_upload(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            video = root / "video.mp4"
-            video.write_bytes(b"test")
-            options = qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                       video, "video.mp4", root / "evidence")
-            fake_page = types.SimpleNamespace(on=lambda *_args: None)
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_search_material_id", return_value="7702637375117262889"), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_file") as choose_file, \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, options, result, *a: result):
-                result = qc.upload_material(options)
-            self.assertEqual(result["status"], "succeeded")
-            self.assertEqual(result["remoteMaterialId"], "7702637375117262889")
-            self.assertFalse(result["submitAttempted"])
-            choose_file.assert_not_called()
+    def test_existing_filename_does_not_prove_current_upload_receipt(self):
+        with upload_fixture() as (options, chosen, confirmed):
+            result=qc.upload_material(options[0])
+        self.assertEqual(result['status'],'needs_review')
+        self.assertIsNone(result['remoteMaterialId'])
+        self.assertTrue(result['submitAttempted'])
+        self.assertEqual(len(chosen),1)
 
     def test_missing_file_control_before_selection_is_recoverable_failure(self):
-        def no_control(_page, _options, _mark_selection_started):
-            raise qc.UploadStopped("未识别上传控件", stage="file_input")
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            video = root / "video.mp4"
-            video.write_bytes(b"test")
-            options = qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                       video, "视频素材", root / "evidence")
-            fake_page = types.SimpleNamespace(on=lambda *_args: None)
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_dom_remote_id", return_value=None), \
-                 patch.object(qc, "_search_material_id", return_value=None), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_file", side_effect=no_control), \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, options, result: result):
-                result = qc.upload_material(options)
-            self.assertEqual(result["status"], "failed")
-            self.assertFalse(result["submitAttempted"])
+        with upload_fixture(fail_at='before') as (options, chosen, confirmed):
+            result=qc.upload_material(options[0])
+        self.assertEqual(result['status'],'failed')
+        self.assertFalse(result['submitAttempted'])
+        self.assertEqual(chosen,[])
 
     def test_login_required_before_file_selection_releases_quota(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            video = root / "video.mp4"
-            video.write_bytes(b"test")
-            options = qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                       video, "视频素材", root / "evidence")
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=object()), \
-                 patch.object(qc, "_check_page_gate", side_effect=qc.UploadStopped(
-                     "请人工登录", stage="connect", manual=True)), \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, options, result: result):
-                result = qc.upload_material(options)
-            self.assertEqual(result["status"], "failed")
-            self.assertFalse(result["submitAttempted"])
-            self.assertTrue(result["manualActionRequired"])
+        with upload_fixture(fail_at='login') as (options, chosen, confirmed):
+            result=qc.upload_material(options[0])
+        self.assertEqual(result['status'],'failed')
+        self.assertFalse(result['submitAttempted'])
+        self.assertTrue(result['manualActionRequired'])
+        self.assertEqual(chosen,[])
 
     def test_classified_business_failure_exits_zero_for_queue(self):
         arguments = [
@@ -474,144 +469,49 @@ class QianchuanBrowserTests(unittest.TestCase):
         self.assertIn('"status": "failed"', output.getvalue())
 
     def test_batch_refuses_single_file_input_before_selecting_any_file(self):
-        input_control = types.SimpleNamespace(get_attribute=lambda _name: None)
+        input_control = types.SimpleNamespace(evaluate=lambda _expression: False)
         option = qc.UploadOptions(Path("qianchuan-1"), 51040, 1,
                                   Path("one.mp4"), "one.mp4", Path("evidence"))
         selected = []
-        with patch.object(qc, "_file_input", return_value=input_control), \
-             self.assertRaisesRegex(qc.UploadStopped, "不支持多选"):
-            qc._choose_files(object(), option, [Path("one.mp4"), Path("two.mp4")],
+        with patch.object(qc, "_named_control", return_value=None), \
+             patch.object(qc, "_upload_dialog", return_value=None), \
+             patch.object(qc, "_file_input", return_value=input_control), \
+             self.assertRaisesRegex(qc.UploadStopped, "不允许多选|不支持多选|不支持多文件"):
+            qc._choose_files(object(), [Path("one.mp4"), Path("two.mp4")], 5000,
                              lambda: selected.append(True))
         self.assertEqual(selected, [])
 
     def test_batch_partial_remote_confirmation_is_per_material(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            options = []
-            for name in ("one.mp4", "two.mp4"):
-                path = root / name
-                path.write_bytes(b"isolated video")
-                options.append(qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                                path, name, root / "evidence"))
-            fake_page = types.SimpleNamespace()
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-
-            def select_files(_page, _options, paths, started):
-                self.assertEqual([path.name for path in paths], ["one.mp4", "two.mp4"])
-                started()
-
-            responses = [None, None, "7700000000000000001", None]
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_search_material_id", side_effect=responses), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_files", side_effect=select_files), \
-                 patch.object(qc, "_wait_batch_ready"), \
-                 patch.object(qc, "_submit_control", return_value=types.SimpleNamespace(click=lambda **_k: None)), \
-                 patch.object(qc.time, "monotonic", side_effect=[0, 1, 121]), \
-                 patch.object(qc.time, "sleep"), \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, option, result: result):
-                result = qc.upload_material_batch(options)
-            self.assertEqual([item["status"] for item in result["items"]],
-                             ["succeeded", "needs_review"])
-            self.assertEqual(result["items"][0]["remoteMaterialId"], "7700000000000000001")
-            self.assertTrue(result["items"][1]["submitAttempted"])
+        with upload_fixture(batch=True,receipts=[{'fileName':'one.mp4','materialId':'7700000000000000001'}]) as (options, chosen, confirmed):
+            result=qc.upload_material_batch(options)
+        self.assertEqual([r['status']for r in result['items']],['succeeded','needs_review'])
+        self.assertEqual(result['items'][0]['remoteMaterialId'],'7700000000000000001')
+        self.assertTrue(result['items'][1]['submitAttempted'])
+        self.assertEqual(len(chosen),2)
+        self.assertEqual(len(confirmed),1)
 
     def test_batch_duplicate_remote_ids_are_not_marked_as_unique_successes(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            options = []
-            for name in ("one.mp4", "two.mp4"):
-                path = root / name
-                path.write_bytes(b"same content")
-                options.append(qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                                path, name, root / "evidence"))
-            fake_page = types.SimpleNamespace()
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            def choose_files(_page, _options, _paths, started):
-                started()
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_search_material_id", side_effect=[None, None,
-                                                                         "7700000000000000001",
-                                                                         "7700000000000000001"]), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_files", side_effect=choose_files), \
-                 patch.object(qc, "_wait_batch_ready"), \
-                 patch.object(qc, "_submit_control", return_value=types.SimpleNamespace(click=lambda **_k: None)), \
-                 patch.object(qc.time, "monotonic", side_effect=[0, 1, 121]), \
-                 patch.object(qc.time, "sleep"), \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, option, result: result):
-                result = qc.upload_material_batch(options)
-            self.assertEqual([item["status"] for item in result["items"]],
-                             ["needs_review", "needs_review"])
-            self.assertEqual([item["remoteMaterialId"] for item in result["items"]], [None, None])
-            self.assertEqual([item["submitAttempted"] for item in result["items"]], [True, True])
+        receipts=[{'fileName':name,'materialId':'7700000000000000001'}for name in ['one.mp4','two.mp4']]
+        with upload_fixture(batch=True,receipts=receipts) as (options, chosen, confirmed):
+            result=qc.upload_material_batch(options)
+        self.assertEqual([r['status']for r in result['items']],['needs_review','needs_review'])
+        self.assertEqual([r['remoteMaterialId']for r in result['items']],[None,None])
+        self.assertTrue(all(r['submitAttempted']for r in result['items']))
 
     def test_batch_failure_before_file_selection_is_safe_for_single_fallback(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            options = []
-            for name in ("one.mp4", "two.mp4"):
-                path = root / name
-                path.write_bytes(b"isolated video")
-                options.append(qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                                path, name, root / "evidence"))
-            fake_page = types.SimpleNamespace()
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_search_material_id", return_value=None), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_files", side_effect=qc.UploadStopped(
-                     "上传窗口未打开", stage="file_input")), \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, option, result: result):
-                result = qc.upload_material_batch(options)
-            self.assertEqual(result["status"], "failed")
-            self.assertEqual([item["status"] for item in result["items"]], ["failed", "failed"])
-            self.assertEqual([item["submitAttempted"] for item in result["items"]], [False, False])
+        with upload_fixture(batch=True,fail_at='before') as (options, chosen, confirmed):
+            result=qc.upload_material_batch(options)
+        self.assertEqual([r['status']for r in result['items']],['failed','failed'])
+        self.assertFalse(any(r['submitAttempted']for r in result['items']))
+        self.assertEqual(chosen,[])
 
-    def test_batch_reuses_all_existing_materials_without_selecting_files(self):
-        with tempfile.TemporaryDirectory() as temp_dir:
-            root = Path(temp_dir)
-            options = []
-            for name in ("one.mp4", "two.mp4"):
-                path = root / name
-                path.write_bytes(b"isolated video")
-                options.append(qc.UploadOptions(root / "qianchuan-1", 51040, 1,
-                                                path, name, root / "evidence"))
-            fake_page = types.SimpleNamespace()
-            fake_module = types.ModuleType("playwright.sync_api")
-            fake_module.sync_playwright = FakePlaywrightContext
-            with patch.dict("sys.modules", {"playwright": types.ModuleType("playwright"),
-                                            "playwright.sync_api": fake_module}), \
-                 patch.object(qc, "read_verified_port", return_value=51040), \
-                 patch.object(qc, "_select_page", return_value=fake_page), \
-                 patch.object(qc, "_check_page_gate"), \
-                 patch.object(qc, "_open_material_area", return_value=fake_page), \
-                 patch.object(qc, "_search_material_id", side_effect=["7700000000000000001", "7700000000000000002"]), \
-                 patch.object(qc, "_delay"), \
-                 patch.object(qc, "_choose_files") as choose_files, \
-                 patch.object(qc, "_save_evidence", side_effect=lambda page, option, result: result):
-                result = qc.upload_material_batch(options)
-            self.assertEqual([item["status"] for item in result["items"]],
-                             ["succeeded", "succeeded"])
-            choose_files.assert_not_called()
+    def test_batch_resumes_saved_owned_panel_without_selecting_files_again(self):
+        receipts=[{'fileName':name,'materialId':str(7700000000000000001+i)}for i,name in enumerate(['one.mp4','two.mp4'])]
+        with upload_fixture(batch=True,receipts=receipts) as (options, chosen, confirmed):
+            result=qc.upload_material_batch(options,resume_saved_panel=True)
+        self.assertEqual([r['status']for r in result['items']],['succeeded','succeeded'])
+        self.assertEqual(chosen,[])
+        self.assertEqual(len(confirmed),1)
 
     def test_failure_with_page_saves_screenshot_and_diagnostic(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -715,6 +615,65 @@ class QianchuanNoticeTests(unittest.TestCase):
         self.run_page_gate()
         self.assertTrue(self.page.locator("#notification").is_visible())
         self.assertIsNone(self.page.locator("body").get_attribute("data-action"))
+
+    def test_nested_modal_body_does_not_hide_header_close(self):
+        self.show_notice()
+        self.page.evaluate("""() => {
+          const modal = document.querySelector('#notification');
+          const body = document.createElement('div'); body.className = 'arco-modal-body';
+          for (const child of [...modal.children]) {
+            if (!child.classList.contains('upper-right')) body.append(child);
+          }
+          modal.append(body);
+        }""")
+        self.run_page_gate()
+        self.assertFalse(self.page.locator('#notification').count())
+        self.assertEqual(self.page.locator('body').get_attribute('data-action'), 'closed')
+
+    def test_roleless_nested_modal_uses_container_with_corner_close(self):
+        self.show_notice(role='')
+        self.page.evaluate("""() => {
+          const modal = document.querySelector('#notification');
+          const body = document.createElement('div'); body.className = 'arco-modal-body';
+          for (const child of [...modal.children]) {
+            if (!child.classList.contains('upper-right')) body.append(child);
+          }
+          modal.append(body);
+        }""")
+        self.run_page_gate()
+        self.assertFalse(self.page.locator('#notification').count())
+        self.assertEqual(self.page.locator('body').get_attribute('data-action'), 'closed')
+
+    def test_close_control_is_relocated_after_delayed_render(self):
+        self.show_notice()
+        self.page.evaluate("""() => {
+          const close = document.querySelector('.upper-right'); close.remove();
+          setTimeout(() => document.querySelector('#notification').append(close), 150);
+        }""")
+        self.run_page_gate()
+        self.assertFalse(self.page.locator('#notification').count())
+        self.assertEqual(self.page.locator('body').get_attribute('data-action'), 'closed')
+
+    def test_retained_dialog_container_is_not_mistaken_for_open_notice(self):
+        self.show_notice(close_removes=False)
+        self.page.evaluate("""() => {
+          document.querySelector('.upper-right').addEventListener('click', () => {
+            document.querySelector('#notification').replaceChildren();
+          });
+        }""")
+        self.run_page_gate()
+        self.assertTrue(self.page.locator('#notification').is_visible())
+        self.assertEqual(self.page.locator('body').get_attribute('data-action'), 'closed')
+
+    def test_ambiguous_corner_buttons_never_click_delete_or_other_close(self):
+        self.show_notice()
+        self.page.evaluate("""() => {
+          const clone = document.querySelector('.upper-right').cloneNode(true);
+          clone.style.right = '55px'; document.querySelector('#notification').append(clone);
+        }""")
+        with self.assertRaisesRegex(qc.UploadStopped, '未能安全关闭'):
+            self.run_page_gate()
+        self.assertIsNone(self.page.locator('body').get_attribute('data-action'))
 
     def test_missing_corner_close_never_clicks_footer_buttons(self):
         self.show_notice(cross="")

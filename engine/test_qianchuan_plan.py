@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import db
+import selection_recovery
 import baiying_cache
 import publish_queue
 import qianchuan_plan as plan
@@ -29,6 +30,7 @@ class QianchuanPlanTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.path = Path(self.temp.name) / "isolated.sqlite"
         db.init_db(self.path)
+        selection_recovery.connect(self.path).close()
         self.connection = sqlite3.connect(self.path)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys=ON")
@@ -45,6 +47,10 @@ class QianchuanPlanTests(unittest.TestCase):
             "INSERT INTO account_qianchuan(account_row_id,qianchuan_row_id,created_at) VALUES (?,?,?)",
             (self.account_id, self.qc_id, db.now_text()),
         )
+        principal=self.connection.execute("INSERT INTO qianchuan_principal_accounts(name,created_at,updated_at) VALUES (?,?,?)",
+            ("隔离主体",db.now_text(),db.now_text())).lastrowid
+        self.connection.execute("UPDATE accounts SET qianchuan_id=?,qianchuan_principal_id=? WHERE id=?",
+            ("1878909235499335",principal,self.account_id))
         plan.ensure_schema(self.connection)
         self.connection.commit()
 
@@ -61,8 +67,15 @@ class QianchuanPlanTests(unittest.TestCase):
              product_id + ".mp4", "作品标题", published_at, "published", published_at,
              published_at, published_at),
         )
+        queue_id=int(cursor.lastrowid)
+        batch_id=f"isolated-completed-{queue_id}"
+        self.connection.execute("INSERT INTO selection_run_batches(batch_id,state,payload_json,created_at,updated_at) VALUES (?,?,?,?,?)",
+            (batch_id,"completed","{}",published_at,published_at))
+        self.connection.execute("INSERT INTO selection_run_accounts(batch_id,account_id,account_name,sequence_no,state,stage,error,completed_json,updated_at) VALUES (?,?,?,?,?,?,?,?,?)",
+            (batch_id,self.account_id,"隔离账号",0,"completed","completed","",
+             json.dumps([{"productId":product_id,"publishQueueTaskId":queue_id,"cartAdded":True,"publishQueueStatus":"published"}]),published_at))
         self.connection.commit()
-        return int(cursor.lastrowid)
+        return queue_id
 
     def cli(self, *args: str) -> dict:
         output = io.StringIO()
@@ -245,6 +258,9 @@ class QianchuanPlanTests(unittest.TestCase):
             (1, self.account_id, self.qc_id, group_id, product_id, "D:/isolated/ok.mp4", "ok.mp4",
              "succeeded", "2099-01-01", "1888888888888001", timestamp, timestamp, timestamp),
         )
+        principal=self.connection.execute("SELECT qianchuan_principal_id FROM accounts WHERE id=?",(self.account_id,)).fetchone()[0]
+        self.connection.execute("UPDATE qianchuan_upload_jobs SET principal_account_id=?,advertiser_id=? WHERE account_id=?",
+            (principal,"1878909235499335",self.account_id))
         self.connection.commit()
         self.assertEqual(plan.sync(self.connection)["created"], 1)
         job_id = int(self.connection.execute(

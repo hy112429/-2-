@@ -899,7 +899,12 @@ async function preparePostPublishMaterialOnRequest(id: number, target?: Material
   if (status === 'completed' && await resumeCompletedReviewCollection(id, current)) {
     return runPostPublishQianchuanMaterialForQueue(id, 'reconcile', false, target)
   }
-  if (status === 'running' || status === 'completed') return { ok: true, status, run: current }
+  if (status === 'running') {
+    if (activeQueueIds.has(id)) return { ok: true, status, active: true, run: current }
+    // 本进程没有执行者时交给状态库事务判断租期；不重置状态，也不走强制 retry。
+    return runPostPublishQianchuanMaterialForQueue(id, 'reconcile', false, target)
+  }
+  if (status === 'completed') return { ok: true, status, run: current }
   if (status === 'awaiting_upload') {
     return target
       ? runPostPublishQianchuanMaterialForQueue(id, 'reconcile', false, target)
