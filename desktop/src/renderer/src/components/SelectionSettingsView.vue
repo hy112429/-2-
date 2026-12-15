@@ -609,6 +609,7 @@ interface CandidatePoolProgressState {
   pendingListRows?: PendingListRow[]
   batchId: string
   count: number | null
+  eligibleCount: number | null
   target: number
   status: 'collecting' | 'ready'
   mode: 'total' | 'quota'
@@ -784,6 +785,7 @@ function showSavedPoolCheckpoint(batch: SelectionRecoveryBatch): void {
   candidatePoolProgress.value = {
     batchId: batch.batchId,
     count: validPool ? validPool.rows.length : null,
+    eligibleCount: validPool ? eligibleBatchPoolRows(validPool).length : null,
     pendingListRows: validPool?.pendingListRows,
     target: Number.isInteger(target) && target > 0 ? target : 0,
     status: validPool?.status ?? 'collecting',
@@ -813,7 +815,7 @@ function showConfirmedPoolSave(batchId: string, target: number, mode: 'total' | 
     counts.set(row.quotaRuleId, (counts.get(row.quotaRuleId) ?? 0) + 1)
   }
   candidatePoolProgress.value = {
-    batchId, count: rows.length, target, status, mode, pendingListRows,
+    batchId, count: rows.length, eligibleCount: rows.length, target, status, mode, pendingListRows,
     sourceCounts: poolSourceCounts(rows), quotaRules: rules,
     quotaProgress: rules.map((rule) => {
       const effectiveTarget = effectiveTargets.get(rule.id) ?? rule.target
@@ -837,8 +839,22 @@ const showCandidatePoolProgress = computed(() => {
 })
 const candidatePoolProgressPercent = computed(() => {
   const pool = candidatePoolProgress.value
-  return pool?.count !== null && pool?.count !== undefined && pool.target > 0
-    ? Math.max(0, Math.min(100, Math.floor(pool.count * 100 / pool.target))) : null
+  return pool?.eligibleCount != null && pool.target > 0
+    ? Math.min(100, Math.floor(pool.eligibleCount * 100 / pool.target)) : null
+})
+const candidatePoolStartGate = computed(() => {
+  const pool = candidatePoolProgress.value
+  if (!pool || pool.target <= 0) return null
+  const threshold = Math.ceil(pool.target * CANDIDATE_POOL_START_PERCENT / 100)
+  return {
+    threshold,
+    remaining: pool.eligibleCount === null ? null : Math.max(0, threshold - pool.eligibleCount)
+  }
+})
+const currentBatchSelectionTask = computed(() => {
+  const batch = batchStageProgress.value
+  if (!batch?.running || batch.publishing || batchProgressPhase.value !== 'account') return undefined
+  return batch.tasks.find((task) => task.id === selectionProgress.value?.accountId)
 })
 const candidatePoolSourceProgress = computed(() => {
   const pool = candidatePoolProgress.value
@@ -4195,6 +4211,12 @@ function staleSavedPoolIds(pool?: BatchCandidatePool): string[] {
     const captured = Date.parse(row.capturedAt ?? '')
     return !Number.isFinite(captured) || captured > now || now - captured > 24 * 60 * 60 * 1000
   }).map((row) => row.productId)
+}
+
+function eligibleBatchPoolRows(pool: BatchCandidatePool): SelectionCandidate[] {
+  const excluded = new Set([...(pool.excludedProductIds ?? []), ...staleSavedPoolIds(pool)])
+  return pool.rows.filter((row) => /^\d+$/.test(row.productId) && !excluded.has(row.productId) &&
+    row.analysisRejected !== true && row.titleFilterExcluded !== true)
 }
 
 function preferredSavedPoolIds(batch: SelectionRecoveryBatch, pool?: BatchCandidatePool, legacyPool?: BatchCandidatePool): string[] {
@@ -9259,10 +9281,7 @@ async function runSelectionBatch(): Promise<void> {
           pool.target !== Number(settings.candidatePoolTarget) ||
           !Array.isArray(collectors) || pool.collectorAccountIds.join(',') !== collectors.map(Number).join(',') ||
           pool.filterFingerprint !== batchCandidatePoolFingerprint(settings)) return undefined
-      const excluded = new Set([...(pool.excludedProductIds ?? []), ...staleSavedPoolIds(pool)])
-      const rows = pool.rows.filter((row) => /^\d+$/.test(row.productId) && !excluded.has(row.productId) &&
-        row.analysisRejected !== true && row.titleFilterExcluded !== true)
-      return { pool, rows }
+      return { pool, rows: eligibleBatchPoolRows(pool) }
     }
     if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于消费账号启动前')) return
     let recheckBlockedCollectors = userInitiated
@@ -11198,15 +11217,22 @@ onUnmounted(() => {
               </div>
               <div class="selection-progress-overall">
                 <strong>{{ candidatePoolProgressPercent === null ? '待读取' : `${candidatePoolProgressPercent}%` }}</strong>
-                <span>已保存 {{ candidatePoolProgress?.count ?? '待读取' }}/{{ candidatePoolProgress?.target || '待读取' }} 件
-                  <template v-if="!batchStageProgress?.started"> · 有效候选达到 {{ CANDIDATE_POOL_START_PERCENT }}% 后开始选品</template>
+                <span>有效候选 {{ candidatePoolProgress?.eligibleCount ?? '待读取' }}/{{ candidatePoolProgress?.target || '待读取' }} 件
+                  <template v-if="candidatePoolProgress && candidatePoolProgress.count !== candidatePoolProgress.eligibleCount"> · 已保存 {{ candidatePoolProgress.count }} 件</template>
                 </span>
               </div>
               <div class="selection-progress-track" role="progressbar"
                 :aria-valuenow="candidatePoolProgressPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
-                :aria-valuetext="`候选池已保存 ${candidatePoolProgress?.count ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
+                :aria-valuetext="`有效候选 ${candidatePoolProgress?.eligibleCount ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
                 <span v-if="candidatePoolProgressPercent === null && selectionProgress?.state === 'running'" class="selection-progress-indeterminate"></span>
                 <span v-else-if="candidatePoolProgressPercent !== null" class="selection-progress-fill" :style="{ width: `${candidatePoolProgressPercent}%` }"></span>
+                <span v-if="candidatePoolStartGate" class="selection-pool-gate-marker" aria-hidden="true" :style="{ left: `${CANDIDATE_POOL_START_PERCENT}%` }"></span>
+              </div>
+              <div v-if="candidatePoolStartGate" class="selection-pool-gate">
+                <span>开工线 {{ CANDIDATE_POOL_START_PERCENT }}% · {{ candidatePoolStartGate.threshold }} 件</span>
+                <strong v-if="!batchStageProgress?.started && candidatePoolStartGate.remaining !== null">
+                  {{ candidatePoolStartGate.remaining > 0 ? `距离开工还差 ${candidatePoolStartGate.remaining} 件` : '有效候选已达开工线' }}
+                </strong>
               </div>
               <p v-if="batchProgressPhase === 'pool' && selectionProgress?.stage" class="selection-progress-message">
                 {{ selectionProgress.stage }}<span v-if="selectionProgress.message"> · {{ selectionProgressPresentation.userMessage }}</span>
@@ -11237,19 +11263,30 @@ onUnmounted(() => {
                 <summary>查看诊断详情</summary><pre>{{ selectionProgressPresentation.diagnostic }}</pre>
               </details>
             </section>
-            <section v-if="batchStageProgress?.started" class="batch-stage-progress" aria-label="本批分阶段进度">
+            <section v-if="batchStageProgress && (batchStageProgress.started || showCandidatePoolProgress)" class="batch-stage-progress" aria-label="本批分阶段进度">
               <div class="batch-stage-overview">
                 <div>
                   <h2>第二阶段 · 账号选品</h2>
-                  <p><strong>{{ batchStageProgress.finished }}/{{ batchStageProgress.tasks.length }}</strong> 个账号结束首轮</p>
+                  <p v-if="!batchStageProgress.started">
+                    {{ batchStageProgress.done ? '本批已结束，未进入账号选品' :
+                      batchStageProgress.paused ? '已暂停于候选池阶段' :
+                        candidatePoolStartGate?.remaining === 0 ? '等待批次确认开工' : '等待候选池达到开工线' }}
+                  </p>
+                  <template v-else>
+                    <p><strong>{{ batchStageProgress.finished }}/{{ batchStageProgress.tasks.length }}</strong> 个账号结束首轮</p>
+                    <small v-if="currentBatchSelectionTask">
+                      {{ currentBatchSelectionTask.name }} · {{ selectionProgress?.stage }} ·
+                      确认加车 {{ currentBatchSelectionTask.cart }}/{{ currentBatchSelectionTask.target }} 件
+                    </small>
+                  </template>
                 </div>
-                <div>
+                <div v-if="batchStageProgress.started">
                   <h2>第三阶段 · 抖音发布</h2>
                   <p><strong>{{ batchStageProgress.published }}/{{ batchStageProgress.target }}</strong> 件已记录发布回执</p>
                   <small>{{ batchStageProgress.publicationStatus }}</small>
                 </div>
               </div>
-              <div class="batch-stage-table">
+              <div v-if="batchStageProgress.started" class="batch-stage-table">
                 <table aria-label="本批各账号选品与发布数量">
                   <thead><tr><th>账号</th><th>首轮选品</th><th>确认加车</th><th>已备视频</th><th>确认发布</th></tr></thead>
                   <tbody>
@@ -12066,6 +12103,9 @@ onUnmounted(() => {
 .selection-progress-overall span { min-width: 0; overflow: hidden; color: var(--text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .selection-progress-track { position: relative; height: 7px; margin-top: 8px; overflow: hidden; border-radius: 999px; background: rgba(59, 130, 246, .16); }
 .selection-progress-fill { display: block; height: 100%; border-radius: inherit; background: var(--brand); transition: width .2s ease; }
+.selection-pool-gate-marker { position: absolute; inset-block: 0; width: 2px; background: var(--text); border-inline-start: 1px solid var(--bg-panel); }
+.selection-pool-gate { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; margin-top: 6px; color: var(--text-muted); font-size: 12px; }
+.selection-pool-gate strong { color: inherit; }
 .selection-progress-card.failed .selection-progress-fill { background: #dc2626; }
 .selection-progress-indeterminate { position: absolute; inset: 0 auto 0 0; width: 35%; border-radius: inherit; background: var(--brand); animation: selection-progress-slide 1.2s ease-in-out infinite alternate; }
 .selection-progress-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 5px 8px; margin: 9px 0 0; padding: 0; list-style: none; }

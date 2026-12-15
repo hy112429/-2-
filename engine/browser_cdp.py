@@ -7836,10 +7836,23 @@ def _traffic_boost_option_state(menu: Any, multiple: bool, value: str) -> tuple[
     return target, selected
 
 
+def _traffic_boost_menu(page: Page, options: Sequence[str]) -> Any:
+    menus = page.locator(
+        '.aurora-select-dropdown:not(.aurora-cascader-dropdown):not(.aurora-select-dropdown-hidden)'
+        ':not([class*="aurora-slide-up-leave"]):visible'
+    )
+    for label in options:
+        menus = menus.filter(has=page.locator(".aurora-select-item-option:visible").filter(
+            has_text=re.compile(rf"^\s*{re.escape(label)}\s*$")
+        ))
+    return menus
+
+
 def _click_traffic_boost_control(page: Page, control: Any) -> None:
     # 后台页的定位器可能在动作稳定性检查阶段超时；两次命中核对后只发一次鼠标点击。
     hit_test = """element => {
       if (!element.isConnected) return 'detached';
+      element.closest('.aurora-select-dropdown')?.setAttribute('data-touguang-traffic-boost', '');
       const rect = element.getBoundingClientRect();
       const x = Math.floor(rect.x + rect.width / 2), y = Math.floor(rect.y + rect.height / 2);
       const hit = document.elementFromPoint(x, y);
@@ -7848,18 +7861,26 @@ def _click_traffic_boost_control(page: Page, control: Any) -> None:
       if (!element.contains(hit)) return 'covered';
       return {x, y};
     }"""
+    relocated = False
     for _ in range(3):
-        point = control.evaluate(hit_test, timeout=1_500)
-        if point == "detached":
+        try:
+            point = control.evaluate(hit_test, timeout=1_500)
+            if point == "detached":
+                continue
+            if point == "covered":
+                raise _FilterControlObstructed("流量助推控件被遮挡，未点击")
+            if not isinstance(point, dict):
+                raise RuntimeError("流量助推控件不可用，未点击")
+            page.mouse.move(point["x"], point["y"])
+            page.wait_for_timeout(50)
+            current = control.evaluate(hit_test, timeout=1_500)
+        except PlaywrightTimeoutError:
+            if relocated:
+                raise
+            relocated = True
             continue
-        if point == "covered":
-            raise _FilterControlObstructed("流量助推控件被遮挡，未点击")
-        if not isinstance(point, dict):
-            raise RuntimeError("流量助推控件不可用，未点击")
-        page.mouse.move(point["x"], point["y"])
-        # 移入后给异步重排留一个短窗口，再用定位器命中新节点，不读取选中态。
-        page.wait_for_timeout(50)
-        if control.evaluate(hit_test, timeout=1_500) == point:
+        if current == point:
+            # 点击放在重定位范围外，发送后即使回执超时也不重复点击。
             page.mouse.click(point["x"], point["y"])
             return
     raise RuntimeError("流量助推控件落点持续变化，未点击")
@@ -7897,26 +7918,41 @@ def _apply_configured_filter_field_once(
         if len(selected) > 1 and not multiple:
             raise RuntimeError(f"百应筛选项「{label}」当前只支持单选，无法应用配置的多个选项")
         if traffic_boost:
-            menu.evaluate("node => node.setAttribute('data-touguang-traffic-boost', '')", timeout=1_000)
+            menu = _traffic_boost_menu(page, [
+                value for value in ("自动投千川", "商家投千川") if value in option_texts
+            ])
             changed = False
-            for value in selected:
-                target, already_selected = _traffic_boost_option_state(menu, multiple, value)
-                if already_selected:
-                    continue
-                checkbox = target.locator(".aurora-select-item-option-checkbox")
-                count = checkbox.count()
-                if count > 1:
-                    raise RuntimeError(f"流量助推「{value}」有多个复选框，无法确认点击目标")
-                # 点击后菜单可能立即重绘或卸载。只执行一次，不等待旧节点的选中标记。
-                _click_traffic_boost_control(page, checkbox if count else target)
-                changed = True
-            if changed and multiple and menu.is_visible():
-                confirm = menu.get_by_text(re.compile(r"^确\s*定$"))
-                count = confirm.count()
-                if count > 1 or (count == 1 and not confirm.is_visible()):
-                    raise RuntimeError("流量助推菜单未找到唯一可点击的「确定」")
-                if count:
-                    _click_traffic_boost_control(page, confirm)
+            try:
+                for value in selected:
+                    menu_count = menu.count()
+                    if menu_count == 0:
+                        try:
+                            menu.wait_for(state="visible", timeout=750)
+                        except PlaywrightTimeoutError:
+                            pass
+                        menu_count = menu.count()
+                    if menu_count != 1:
+                        raise RuntimeError(f"无法唯一定位可见的流量助推菜单，未点击「{value}」")
+                    target, already_selected = _traffic_boost_option_state(menu, multiple, value)
+                    if already_selected:
+                        continue
+                    checkbox = target.locator(".aurora-select-item-option-checkbox")
+                    count = checkbox.count()
+                    if count > 1:
+                        raise RuntimeError(f"流量助推「{value}」有多个复选框，无法确认点击目标")
+                    _click_traffic_boost_control(page, checkbox if count else target)
+                    changed = True
+                if changed and multiple:
+                    confirm = menu.get_by_text(re.compile(r"^确\s*定$"))
+                    count = confirm.count()
+                    if count > 1 or (count == 1 and (menu.count() != 1 or not confirm.is_visible())):
+                        raise RuntimeError("流量助推菜单未找到唯一可点击的「确定」")
+                    if count:
+                        _click_traffic_boost_control(page, confirm)
+            except _FilterControlObstructed as error:
+                if changed:
+                    raise RuntimeError(f"{error}；已点击前一项，保留检查点") from error
+                raise
         elif multiple:
             desired = set(selected)
             for index, text in enumerate(option_texts):
@@ -7946,7 +7982,7 @@ def _apply_configured_filter_field_once(
                     ),
                 )
     finally:
-        _close_filter_dropdown(page, control)
+        _close_filter_dropdown(page, control, target_menu=menu if traffic_boost else None)
 
 
 def _dismiss_traffic_boost_obstruction(page: Page) -> bool:
@@ -8377,7 +8413,15 @@ def _open_filter_dropdown(page: Page, label: str) -> tuple[Any, Any]:
     raise RuntimeError(last_error)
 
 
-def _close_filter_dropdown(page: Page, control: Any) -> None:
+def _close_filter_dropdown(page: Page, control: Any, *, target_menu: Any = None) -> None:
+    if target_menu is not None:
+        # 流量助推已经确认关闭时，其他可见菜单不能触发重新点击原入口。
+        try:
+            if target_menu.count() == 1 and target_menu.is_visible():
+                page.keyboard.press("Escape")
+        except PlaywrightError:
+            pass
+        return
     try:
         page.keyboard.press("Escape")
         _wait_filter_dropdown_closed(page, timeout_ms=1_000)

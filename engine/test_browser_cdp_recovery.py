@@ -3510,6 +3510,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         menu = MagicMock()
         menu.get_attribute.return_value = "aurora-select-dropdown-multiple"
         menu.get_by_text.return_value.count.return_value = 0
+        menu.count.return_value = 1
         options = menu.locator.return_value
         options.all_inner_texts.return_value = ["商家投千川", "自动投千川"]
         checked = set()
@@ -3524,6 +3525,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
         with patch.object(browser_cdp, "apply_category_settings", return_value=[]), \
                 patch.object(browser_cdp, "_open_filter_dropdown", return_value=(control, menu)), \
+                patch.object(browser_cdp, "_traffic_boost_menu", return_value=menu), \
                 patch.object(browser_cdp, "_close_filter_dropdown"), \
                 patch.object(browser_cdp, "_click_traffic_boost_control",
                              side_effect=lambda _page, option: option.click(timeout=1_500, no_wait_after=True)), \
@@ -3540,9 +3542,11 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         menu.locator.return_value.all_inner_texts.return_value = ["自动投千川", "商家投千川"]
         menu.get_attribute.return_value = "aurora-select-dropdown-multiple"
         menu.get_by_text.return_value.count.return_value = 0
+        menu.count.return_value = 1
         for selected in (["自动投千川"], ["商家投千川"], ["自动投千川", "商家投千川"]):
             with self.subTest(selected=selected), \
                     patch.object(browser_cdp, "_open_filter_dropdown", return_value=(control, menu)) as opened, \
+                    patch.object(browser_cdp, "_traffic_boost_menu", return_value=menu), \
                     patch.object(browser_cdp, "_close_filter_dropdown"), \
                     patch.object(browser_cdp, "_traffic_boost_option_state", return_value=(control, False)), \
                     patch.object(browser_cdp, "_click_traffic_boost_control",
@@ -3552,6 +3556,27 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
                 opened.assert_called_once()
                 click.assert_called_once()
+
+    def test_traffic_boost_does_not_reopen_after_first_click(self):
+        page, control, menu = MagicMock(), MagicMock(), MagicMock()
+        selected = ["自动投千川", "商家投千川"]
+        menu.locator.return_value.all_inner_texts.return_value = selected
+        menu.get_attribute.return_value = "aurora-select-dropdown-multiple"
+        menu.count.return_value = 1
+        control.locator.return_value.count.return_value = 1
+        with patch.object(browser_cdp, "_open_filter_dropdown", return_value=(control, menu)) as opened, \
+                patch.object(browser_cdp, "_traffic_boost_menu", return_value=menu), \
+                patch.object(browser_cdp, "_close_filter_dropdown"), \
+                patch.object(browser_cdp, "_traffic_boost_option_state", return_value=(control, False)), \
+                patch.object(browser_cdp, "_dismiss_traffic_boost_obstruction") as dismiss, \
+                patch.object(browser_cdp, "_click_traffic_boost_control", side_effect=[
+                    None, browser_cdp._FilterControlObstructed("第二项被挡"),
+                ]) as click:
+            with self.assertRaisesRegex(RuntimeError, "已点击前一项"):
+                browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
+        self.assertEqual(click.call_count, 2)
+        opened.assert_called_once()
+        dismiss.assert_not_called()
 
     def test_traffic_boost_clicks_once_without_reopening_or_waiting_for_selection_markers(self):
         chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
@@ -3661,7 +3686,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             try:
                 for mode in (
                     "no_markers", "rerender", "background_appearance", "moves_on_hover", "preselected", "both",
-                    "single", "merchant", "dismissible", "covered", "disabled", "verification", "risk",
+                    "single", "merchant", "dismissible", "covered", "disabled", "verification", "risk", "menu_index_change",
                 ):
                     with self.subTest(mode=mode):
                         page = browser.new_page(service_workers="block")
@@ -3708,6 +3733,28 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                                 with self.assertRaisesRegex(RuntimeError, failures[mode]) as caught:
                                     browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
                                 self.assertEqual(_selection_error_requires_pause(caught.exception), mode in {"verification", "risk"})
+                            elif mode == "menu_index_change":
+                                original_wait = page.wait_for_timeout
+
+                                def insert_menu_after_hover(milliseconds):
+                                    if milliseconds == 50 and page.evaluate(
+                                        "() => chosen.length === 1 && !document.querySelector('#other-menu')"
+                                    ):
+                                        page.evaluate("""() => {
+                                          const other = document.createElement('div');
+                                          other.id = 'other-menu';
+                                          other.className = 'aurora-select-dropdown';
+                                          other.style.cssText = 'position:absolute;top:180px;left:8px';
+                                          other.innerHTML = '<button class="aurora-select-item-option">无关选项</button>';
+                                          window.otherClicks = 0;
+                                          other.onclick = () => window.otherClicks++;
+                                          document.querySelector('#menu').before(other);
+                                        }""")
+                                    original_wait(milliseconds)
+
+                                with patch.object(page, "wait_for_timeout", side_effect=insert_menu_after_hover):
+                                    browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
+                                self.assertEqual(page.evaluate("window.otherClicks"), 0)
                             else:
                                 browser_cdp._apply_configured_filter_field(page, "流量助推", selected, selected, [])
                             clicked = [] if mode in failures or mode == "both" else [merchant] if mode == "preselected" else selected
