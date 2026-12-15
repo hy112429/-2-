@@ -55,6 +55,11 @@ const foundVideoUrls = computed(() => promotionVideos.value.map((video) => video
 
 watch(queryAccountId, async (accountId) => {
   if (accountId === null) return
+  const selected = batchAccounts.value.find((account) => account.id === accountId)
+  if (selected) {
+    queryAccountName.value = selected.name
+    queryAccountSource.value = '账号设置'
+  }
   const result = await window.api.baiying.promotionQuota({ accountId })
   if (result.ok && result.quota && queryAccountId.value === accountId) queryQuota.value = result.quota
 })
@@ -1487,14 +1492,19 @@ onBeforeUnmount(() => {
       <summary>账号额度与千川授权设置</summary>
     <div class="search-bar">
       <label class="fld">
-        <span class="fld-label">选品账号（自动匹配）</span>
-        <span class="input">{{ queryAccountId === null ? '查询商品后自动识别' : `${queryAccountName}（ID ${queryAccountId}）` }}</span>
+        <span class="fld-label">下载账号</span>
+        <select v-model.number="queryAccountId" class="input" :disabled="batchAccountsBusy">
+          <option :value="null">{{ batchAccountsBusy ? '正在读取账号…' : '请选择账号' }}</option>
+          <option v-for="account in batchAccounts" :key="account.id" :value="account.id">
+            {{ account.name }}（ID {{ account.id }}）
+          </option>
+        </select>
       </label>
       <label class="fld">
         <span class="fld-label">该账号每商品下载额度（10–500 条）</span>
-        <input v-model.number="queryQuota" class="input" type="number" min="10" max="500" step="1" :disabled="queryAccountId === null" />
+        <input v-model.number="queryQuota" class="input" type="number" min="10" max="500" step="1" />
       </label>
-      <button class="btn" :disabled="queryAccountId === null" @click="saveQueryQuota">保存额度</button>
+      <button class="btn" :disabled="queryAccountId === null || batchAccountsBusy" @click="saveQueryQuota">保存额度</button>
       <p v-if="quotaNotice" class="notice">{{ quotaNotice }}</p>
     </div>
 
