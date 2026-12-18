@@ -5,6 +5,75 @@ import ts from 'typescript'
 
 const source = await readFile(new URL('../src/renderer/src/utils/selection_batch.ts', import.meta.url), 'utf8')
 const settingsViewSource = await readFile(new URL('../src/renderer/src/components/SelectionSettingsView.vue', import.meta.url), 'utf8')
+test('候选池完整目标达成后只通过原入口自动启动一次', async () => {
+  const start = settingsViewSource.indexOf('  if (preparingPool && started &&')
+  const end = settingsViewSource.indexOf('\n  return started', start)
+  assert.ok(start >= 0 && end > start)
+  const transition = ts.transpileModule(`async function transition() { ${settingsViewSource.slice(start, end)} }`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const keys = ['preparingPool', 'started', 'manualPausePending', 'selectionViewUnmounted', 'busy',
+    'loginPreflight', 'error', 'selectionWorkflowMode', 'recoveryBatch', 'sessionSelectionBatchId',
+    'batchIsManuallyPaused', 'candidatePoolRateLimitDeadline', 'eligibleBatchPoolRows',
+    'requiresManualAccountRecovery', 'recoverySelectionBatchId', 'recoverySelectedAccountIds',
+    'clearCandidatePoolResumeTimer', 'startSelection']
+  for (const scenario of ['full', 'partial', 'paused', 'login', 'changed', 'cooldown', 'blocked', 'completed']) {
+    let starts = 0
+    const pool = { target: 10, sourceState: { autoResumeAllowed: scenario !== 'blocked' } }
+    const workflow = { value: 'pool' }
+    const accountIds = { value: [] }
+    const fixture = {
+      preparingPool: true, started: true, manualPausePending: () => scenario === 'paused',
+      selectionViewUnmounted: false, busy: { value: false },
+      loginPreflight: { value: scenario === 'login' }, error: { value: '' }, selectionWorkflowMode: workflow,
+      recoveryBatch: { value: { batchId: scenario === 'changed' ? 'other' : 'batch', state: 'needs_retry',
+        payload: { candidatePool: pool }, accounts: [{ accountId: 1,
+          state: scenario === 'completed' ? 'completed' : 'queued' }] } },
+      sessionSelectionBatchId: 'batch', batchIsManuallyPaused: () => false,
+      candidatePoolRateLimitDeadline: () => scenario === 'cooldown' ? Date.now() + 60_000 : 0,
+      eligibleBatchPoolRows: () => Array(scenario === 'partial' ? 8 : 10).fill({}),
+      requiresManualAccountRecovery: () => false, recoverySelectionBatchId: { value: null },
+      recoverySelectedAccountIds: accountIds, clearCandidatePoolResumeTimer: () => {},
+      startSelection: async () => { starts += 1; assert.equal(workflow.value, 'selection') }
+    }
+    const run = new Function(...keys, `${transition}\nreturn transition`)(...keys.map((key) => fixture[key]))
+    await run()
+    assert.equal(starts, scenario === 'full' ? 1 : 0, scenario)
+    if (scenario === 'full') assert.deepEqual(accountIds.value, [1])
+  }
+})
+test('口播等待只针对仍存在的原发布任务', async () => {
+  const start = settingsViewSource.indexOf('async function originalSpeechTasksStillWaiting(')
+  const end = settingsViewSource.indexOf('\nasync function refreshBatchPublishCheckpoints(', start)
+  assert.ok(start >= 0 && end > start)
+  const functionSource = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  const createWait = new Function('loadProductPublishLocks', 'localSpeechModelStillRequired',
+    `${functionSource}\nreturn originalSpeechTasksStillWaiting`)
+  const item = { productId: 'product-1', publishQueueTaskId: 100 }
+  const lock = { taskIds: [100], queueStatuses: ['scheduled'], speechModelWaiting: [true] }
+  let modelChecks = 0
+  const modelRequired = async () => { modelChecks += 1; return true }
+  for (const locks of [new Map(), new Map([['product-1', { ...lock, taskIds: [101] }]])]) {
+    const wait = createWait(async () => locks, modelRequired)
+    assert.equal(await wait(1, [item]), false)
+  }
+  assert.equal(modelChecks, 0)
+  const cancelled = createWait(async () => new Map([['product-1', {
+    ...lock, queueStatuses: ['cancelled']
+  }]]), modelRequired)
+  assert.equal(await cancelled(1, [item]), false)
+  assert.equal(modelChecks, 0)
+  const wait = createWait(async () => new Map([['product-1', lock]]), modelRequired)
+  assert.equal(await wait(1, [item]), true)
+  assert.equal(await wait(1, [item, { productId: 'deleted', publishQueueTaskId: 102 }]), false)
+  const ready = createWait(async () => new Map([['product-1', lock]]), async () => false)
+  assert.equal(await ready(1, [item]), false)
+  const failed = createWait(async () => { throw new Error('读取失败') }, modelRequired)
+  assert.equal(await failed(1, [item]), true)
+  assert.equal(await wait(1, []), false)
+})
 const errorUxSource = await readFile(new URL('../src/renderer/src/utils/selection_error_ux.ts', import.meta.url), 'utf8')
 const errorUxCompiled = ts.transpileModule(errorUxSource, {
   compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
@@ -143,7 +212,7 @@ test('选品入口候选不足只保存等待，不发起采集；已有池达�
   assert.equal(admitted, 1)
 })
 
-test('独立候选池达到80%仍继续补到全部目标，仅安排采集不启动消费', async () => {
+test('独立候选池达到80%仍补到完整目标，采集收尾后再交接消费', async () => {
   const start = settingsViewSource.indexOf('    if (preparePoolOnly) {')
   const end = settingsViewSource.indexOf('    const ensureConsumerPoolReady', start)
   const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
@@ -167,7 +236,7 @@ test('独立候选池达到80%仍继续补到全部目标，仅安排采集不�
     assert.equal(consumerStarts, 0)
     assert.equal(collections, available < 10 ? 1 : 0)
     assert.equal(scheduled, available < 10 ? 1 : 0)
-    if (available >= 10) assert.match(notice.value, /手动点击/)
+    if (available >= 10) assert.match(notice.value, /收尾后自动开始/)
   }
 })
 

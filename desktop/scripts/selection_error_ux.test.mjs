@@ -80,7 +80,8 @@ test('百应导航遮挡从普通预检未知状态中识别，明确登录和�
 test('预检遮挡保留已加车检查点并继续下一账号，批次保持待续跑', async () => {
   const viewScript = settingsView.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)?.[1] ?? ''
   const viewAst = ts.createSourceFile('SelectionSettingsView.ts', viewScript, ts.ScriptTarget.ES2022, true)
-  const names = ['isBaiyingNavigationBlocked', 'getAccountSwitchFailure', 'createAccountSwitchFailure', 'collectAccountSwitchFailures']
+  const names = ['isBaiyingNavigationBlocked', 'getAccountSwitchFailure', 'createAccountSwitchFailure',
+    'collectAccountSwitchFailures', 'accountManualAction', 'isConfirmedLoginLostReason']
   const preflightCode = names.map(name => {
     const fn = viewAst.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === name)
     assert.ok(fn, name)
@@ -116,13 +117,12 @@ test('预检遮挡保留已加车检查点并继续下一账号，批次保持�
   const branchStart = "} else if (switchFailure?.classification === 'BAIYING_NAVIGATION_BLOCKED') {"
   const start = settingsView.indexOf(branchStart)
   assert.ok(start >= 0)
-  const body = settingsView.slice(start + branchStart.length, settingsView.indexOf('} else if (waitingForLogin)', start))
+  const body = settingsView.slice(start + branchStart.length, settingsView.indexOf('} else if (waitingForLogin || switchFailure)', start))
   const recoverAccount = new Function('deps', `
     const { switchFailure, task, account, persist, appendAccountLog, safeCandidateCollectorErrorDetail, navigationDeferredAccounts } = deps
     return (async () => {
-      let accountOutcome
       let keepBrowserOpenForLogin = true
-      ${body}
+      const accountOutcome = await (async () => { ${body} })()
       return { accountOutcome, keepBrowserOpenForLogin }
     })()
   `)
@@ -148,12 +148,13 @@ test('预检遮挡保留已加车检查点并继续下一账号，批次保持�
   assert.equal(getSelectionBatchFinalState([task, { state: 'completed', error: '' }]), 'needs_retry')
   const refillStart = settingsView.indexOf('const previousRound =', settingsView.indexOf('for (const outcome of outcomes)'))
   assert.ok(refillStart >= 0)
-  const refillCode = settingsView.slice(refillStart, settingsView.indexOf('const items = task.completed', refillStart))
+  const refillCode = settingsView.slice(refillStart, settingsView.indexOf('const waitingOnPublication =', refillStart))
   const refillLog = []
   const nextRefillMinutes = new Function('deps', `
     const { task, toUserSelectionError, selectionRefillDelayMinutes, MAX_SELECTION_REFILL_ROUNDS, persistAccount, runRecovery } = deps
     return (async () => {
       const batchId = 'fixture-batch'
+      const contexts = new Map()
       for (const task of [deps.task]) {
         ${refillCode}
         return minutes
@@ -215,20 +216,21 @@ test('选品通知、进度和结果绑定映射文案，冷却后有恢复入�
   assert.match(unmountHook, /clearAutoResumeTimer\(\)/)
 })
 
-test('账号级验证失败写入 failed 后交给串行调度器，候选预览失败可排除单账号', () => {
+test('账号级验证保留人工处理状态后交给串行调度器，候选预览失败可排除单账号', () => {
   const preflightStart = settingsView.indexOf('let switchFailure = loginFailures.get(account.id)')
   const accountPreflight = settingsView.slice(
     preflightStart,
     settingsView.indexOf("code: 'INFO_ACCOUNT_STARTED'", preflightStart)
   )
   assert.match(accountPreflight, /const retried = await checkLoginTargets\(\[target\], false\)/)
-  assert.match(accountPreflight, /state: 'failed', stage: task.stage \|\| 'account_preflight', error: switchFailure.reason/)
-  assert.match(accountPreflight, /throw new Error\(switchFailure.reason\)/)
+  assert.match(accountPreflight, /state: switchFailure\?\.manualAction \? 'needs_retry' : 'failed'/)
+  assert.match(accountPreflight, /await markManualAction\(switchFailure.manualAction, 'preflight'\)/)
+  assert.match(accountPreflight, /return \{ status: '部分完成', message: reason, continueBatch: true \}/)
 
-  const outcomeStart = settingsView.indexOf('const accountUnavailable = isSelectionAccountUnavailable(classification)', preflightStart)
+  const outcomeStart = settingsView.indexOf('const accountUnavailable = Boolean(manualAction)', preflightStart)
   const outcomeEnd = settingsView.indexOf('if (browserCloseFailure)', outcomeStart)
   const failureHandling = settingsView.slice(outcomeStart, outcomeEnd)
-  assert.match(failureHandling, /state: accountUnavailable \? 'failed' : 'needs_retry'/)
+  assert.match(failureHandling, /state: accountUnavailable && !manualAction \? 'failed' : 'needs_retry'/)
   assert.match(failureHandling, /accountFailure = null/)
   assert.match(failureHandling, /continueBatch: true/)
   assert.match(failureHandling, /await window.api.browser.closeAccount\(/)

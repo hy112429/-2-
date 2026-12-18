@@ -191,7 +191,8 @@ async function checkProductVideoBrowserWrapper() {
     const existingBrowser = !mode.startsWith('new')
     const knownMarker = 'about:blank#touguang-managed-start'
     const knownAutomation = ['borrowedAutomation', 'borrowedChanged', 'busyAutomation', 'databaseBusyAutomation',
-      'databaseStillBusy', 'busyStillActive', 'busyChanged', 'busyExited'].includes(mode)
+      'databaseStillBusy', 'busyStillActive', 'busyChanged', 'busyExited', 'login', 'timeout', 'changed',
+      'busyDuringLookup', 'refused'].includes(mode)
     let opened = existingBrowser, dead = false, exitProbes = 0, now = 0, swapped = false, inspections = 0
     const fixture = {
       basename: path.win32.basename, join: path.win32.join,
@@ -280,7 +281,11 @@ async function checkProductVideoBrowserWrapper() {
       closeAutomation: () => loaded.closeAutomationLaunchedBrowser(options) }
   }
 
-  for (const mode of ['new', 'newAfterManual', 'newPending', 'borrowed', 'borrowedAutomation', 'login']) {
+  const untracked = setup('borrowed')
+  assert.equal(await untracked.run(), 'videos')
+  assert.deepEqual(untracked.events, ['borrow', 'preserved:unknown', 'query'])
+  assert.equal(untracked.fixture.productVideoProfiles.size, 0)
+  for (const mode of ['new', 'newAfterManual', 'newPending', 'borrowedAutomation', 'login']) {
     const test = setup(mode)
     if (mode === 'login') await assert.rejects(test.run(), /登录态失效/)
     else assert.equal(await test.run(), 'videos')

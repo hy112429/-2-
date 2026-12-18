@@ -194,7 +194,7 @@ def _product_video_browser_protection(pages: Sequence[Page], owned: set[Page] | 
             if owned is not None:
                 if not startup_marker and page in owned and account_host:
                     continue
-            elif not claiming_startup and account_host and getattr(page, "_touguang_background_selection_page", False) is True:
+            elif known_start_marker and account_host and getattr(page, "_touguang_background_selection_page", False) is True:
                 continue
         except PlaywrightError:
             if claiming_startup and url in {"", "about:blank", "chrome://newtab/"}:
@@ -6835,6 +6835,9 @@ def run_watch(profile_path: Path) -> int:
                                     emit({"type": "result", "id": command_id, "ok": True, "reason": "process_mismatch"})
                                     continue
                                 known_start_marker = marker
+                            else:
+                                emit({"type": "result", "id": command_id, "ok": True, "reason": "unknown"})
+                                continue
                             pages = _product_video_browser_pages(browser)
                             reason = _product_video_browser_protection(pages, startup_marker=startup_marker,
                                                                        known_start_marker=known_start_marker)

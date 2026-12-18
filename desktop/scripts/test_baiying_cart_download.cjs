@@ -32,6 +32,10 @@ const stubs = {
   './cart_download_slots': { withCartDownloadSlot: (work) => work() },
   './probe': { onProductCaptured() {} },
   './external_browser': {
+    withProductVideoBrowser: async (_options, work, _report, mode) => {
+      assert.equal(mode, 'cart')
+      return work()
+    },
     inspectManagedBrowserPages: async () => ({ inspectable: true, baiyingOpen: true }),
     withManagedCollectorBrowser: async (_options, work) => work(),
     validateManagedProfilePath: () => 'D:\\profiles\\account-6',

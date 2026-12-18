@@ -1207,6 +1207,10 @@ export async function withProductVideoBrowser<T>(
           : '无法确认账号浏览器页面归属'
       throw new ProductVideoBrowserExitError(`${message}，已保留并停止`, reason)
     }
+    if (!launch && !borrowedAutomation) {
+      report('preserved', 'unknown')
+      return await work()
+    }
     if (typeof lease !== 'string' || typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0) {
       throw new ProductVideoBrowserExitError('未取得商品 ID 下载窗口的归属和进程编号', 'ownership_unconfirmed')
     }

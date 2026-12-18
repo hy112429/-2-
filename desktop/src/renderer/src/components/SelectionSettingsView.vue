@@ -812,7 +812,7 @@ function showSavedPoolCheckpoint(batch: SelectionRecoveryBatch): void {
     pool.collectorAccountIds?.join(',') === collectors.map(Number).join(',') ? pool : undefined
   const sourceSettings = settings?.sources && typeof settings.sources === 'object'
     ? settings.sources as Record<string, unknown> : {}
-  const validRows = validPool?.rows.filter((row) => row.analysisRejected !== true) ?? []
+  const validRows = validPool ? eligibleBatchPoolRows(validPool) : []
   candidatePoolProgress.value = {
     batchId: batch.batchId,
     count: validPool ? validRows.length : null,
@@ -874,6 +874,12 @@ const candidatePoolProgressPercent = computed(() => {
   const pool = candidatePoolProgress.value
   return pool?.count !== null && pool?.count !== undefined && pool.target > 0
     ? Math.max(0, Math.min(100, Math.floor(pool.count * 100 / pool.target))) : null
+})
+const candidatePoolStartGate = computed(() => {
+  const pool = candidatePoolProgress.value
+  if (!pool || pool.target <= 0) return null
+  const threshold = Math.ceil(pool.target * CANDIDATE_POOL_START_PERCENT / 100)
+  return { threshold, remaining: pool.count === null ? null : Math.max(0, threshold - pool.count) }
 })
 const candidatePoolSourceProgress = computed(() => {
   const pool = candidatePoolProgress.value
@@ -2847,7 +2853,9 @@ async function originalSpeechTasksStillWaiting(accountId: number, items: Record<
     for (const item of items) {
       const lock = locks.get(String(item.productId ?? ''))
       const index = lock?.taskIds.indexOf(Number(item.publishQueueTaskId)) ?? -1
-      if (index < 0 || typeof lock?.speechModelWaiting?.[index] !== 'boolean') continue
+      if (index < 0) return false
+      if (lock?.queueStatuses[index] !== 'scheduled') return false
+      if (typeof lock?.speechModelWaiting?.[index] !== 'boolean') continue
       if (lock.speechModelWaiting[index] === false || !await localSpeechModelStillRequired(item)) return false
     }
     return items.length > 0
@@ -4353,6 +4361,12 @@ function staleSavedPoolIds(pool?: BatchCandidatePool): string[] {
     const captured = Date.parse(row.capturedAt ?? '')
     return !Number.isFinite(captured) || captured > now || now - captured > 24 * 60 * 60 * 1000
   }).map((row) => row.productId)
+}
+
+function eligibleBatchPoolRows(pool: BatchCandidatePool): SelectionCandidate[] {
+  const excluded = new Set([...(pool.excludedProductIds ?? []), ...staleSavedPoolIds(pool)])
+  return pool.rows.filter((row) => /^\d+$/.test(row.productId) && !excluded.has(row.productId) &&
+    row.analysisRejected !== true && row.titleFilterExcluded !== true)
 }
 
 function preferredSavedPoolIds(batch: SelectionRecoveryBatch, pool?: BatchCandidatePool, legacyPool?: BatchCandidatePool): string[] {
@@ -9644,7 +9658,7 @@ async function runSelectionBatch(): Promise<void> {
       selectionProgress.value = {
         ...selectionProgress.value!,
         stage: '保存选品批次',
-        message: `${selectedLocalPoolBatchId.value ? '复用所选历史池' : '保存本批候选池配置'}；采集与选品分开执行，候选达标后手动开始选品。`
+        message: `${selectedLocalPoolBatchId.value ? '复用所选历史池' : '保存本批候选池配置'}；准备候选池补满目标后自动开始选品。`
       }
       const created = await runRecovery(['batch', 'create', '--batch-id', batchId], payload)
       batch = created.batch as SelectionRecoveryBatch
@@ -9769,10 +9783,7 @@ async function runSelectionBatch(): Promise<void> {
           pool.target !== Number(settings.candidatePoolTarget) ||
           !Array.isArray(collectors) || pool.collectorAccountIds.join(',') !== collectors.map(Number).join(',') ||
           pool.filterFingerprint !== batchCandidatePoolFingerprint(settings)) return undefined
-      const excluded = new Set([...(pool.excludedProductIds ?? []), ...staleSavedPoolIds(pool)])
-      const rows = pool.rows.filter((row) => /^\d+$/.test(row.productId) && !excluded.has(row.productId) &&
-        row.analysisRejected !== true && row.titleFilterExcluded !== true)
-      return { pool, rows }
+      return { pool, rows: eligibleBatchPoolRows(pool) }
     }
     if (await pauseBatchAtSafeBoundary(batchId, '手动暂停于消费账号启动前')) return
     let recheckBlockedCollectors = userInitiated
@@ -9797,7 +9808,7 @@ async function runSelectionBatch(): Promise<void> {
       showSavedPoolCheckpoint(updated)
       const ready = await poolReady()
       notice.value = ready
-        ? '候选池已补齐目标数量，请手动点击“开始选品”。尚未启动消费账号。'
+        ? '候选池已补齐目标数量，收尾后自动开始选品。'
         : collection?.collectorWait || '本轮小批采集已保存，按间隔继续准备候选池。'
       selectionProgress.value = { ...selectionProgress.value!, state: 'finished',
         stage: ready ? '候选池已可选品' : '候选池慢速采集中', message: notice.value, percent: null }
@@ -10960,11 +10971,31 @@ async function startSelection(userInitiated = false, scheduled = false): Promise
   if (selectionCooldownTimer !== null) window.clearInterval(selectionCooldownTimer)
   selectionCooldownTimer = null
   selectionStartUserInitiated = userInitiated
+  const preparingPool = selectionWorkflowMode.value === 'pool'
   const runPromise = runSelectionBatchOnce()
   // runSelectionBatch 在首个 await 前同步设置 busy。若账号路径未保存等
   // 前置校验直接返回，不能把“定时已处理”误报成“已启动”。
   const started = busy.value
   await runPromise
+  if (preparingPool && started && !manualPausePending() && !selectionViewUnmounted &&
+      !busy.value && !loginPreflight.value && !error.value && selectionWorkflowMode.value === 'pool') {
+    const batch = recoveryBatch.value
+    const pool = batch?.payload.candidatePool as BatchCandidatePool | undefined
+    if (batch && batch.batchId === sessionSelectionBatchId && batch.state === 'needs_retry' &&
+        !batchIsManuallyPaused(batch) && pool && pool.target > 0 &&
+        pool.sourceState.autoResumeAllowed !== false && candidatePoolRateLimitDeadline(pool) <= Date.now() &&
+        eligibleBatchPoolRows(pool).length >= pool.target) {
+      recoverySelectionBatchId.value = batch.batchId
+      recoverySelectedAccountIds.value = batch.accounts
+        .filter((account) => account.state !== 'completed' && !requiresManualAccountRecovery(account))
+        .map((account) => account.accountId)
+      if (recoverySelectedAccountIds.value.length) {
+        clearCandidatePoolResumeTimer()
+        selectionWorkflowMode.value = 'selection'
+        await startSelection()
+      }
+    }
+  }
   return started
 }
 
@@ -11819,7 +11850,7 @@ onUnmounted(() => {
               <div class="selection-progress-overall">
                 <strong>{{ candidatePoolProgressPercent === null ? '待读取' : `${candidatePoolProgressPercent}%` }}</strong>
                 <span>已保存 {{ candidatePoolProgress?.count ?? '待读取' }}/{{ candidatePoolProgress?.target || '待读取' }} 件
-                  <template v-if="!batchStageProgress?.started"> · 有效候选达到 {{ CANDIDATE_POOL_START_PERCENT }}% 后可手动开始选品</template>
+                  <template v-if="!batchStageProgress?.started"> · {{ CANDIDATE_POOL_START_PERCENT }}% 可手动开始，准备至完整目标后自动开始选品</template>
                 </span>
               </div>
               <p v-if="candidatePoolNextReadAt" class="selection-progress-message">下一次列表采集：{{ new Date(candidatePoolNextReadAt).toLocaleTimeString() }}；间隔至少90秒，可安全暂停。</p>
@@ -11828,7 +11859,12 @@ onUnmounted(() => {
                 :aria-valuetext="`候选池已保存 ${candidatePoolProgress?.count ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
                 <span v-if="candidatePoolProgressPercent === null && selectionProgress?.state === 'running'" class="selection-progress-indeterminate"></span>
                 <span v-else-if="candidatePoolProgressPercent !== null" class="selection-progress-fill" :style="{ width: `${candidatePoolProgressPercent}%` }"></span>
+                <span v-if="candidatePoolStartGate" class="selection-pool-gate-marker" aria-hidden="true" :style="{ left: `${CANDIDATE_POOL_START_PERCENT}%` }"></span>
               </div>
+              <p v-if="candidatePoolStartGate && !batchStageProgress?.started" class="selection-progress-message">
+                手动选品开工线 {{ candidatePoolStartGate.threshold }} 件
+                <template v-if="candidatePoolStartGate.remaining !== null"> · {{ candidatePoolStartGate.remaining > 0 ? `还差 ${candidatePoolStartGate.remaining} 件` : '已达手动启动门槛' }}</template>
+              </p>
               <p v-if="batchProgressPhase === 'pool' && selectionProgress?.stage" class="selection-progress-message">
                 {{ selectionProgress.stage }}<span v-if="selectionProgress.message"> · {{ selectionProgressPresentation.userMessage }}</span>
               </p>
@@ -12700,6 +12736,7 @@ onUnmounted(() => {
 .selection-progress-overall span { min-width: 0; overflow: hidden; color: var(--text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .selection-progress-track { position: relative; height: 7px; margin-top: 8px; overflow: hidden; border-radius: 999px; background: rgba(59, 130, 246, .16); }
 .selection-progress-fill { display: block; height: 100%; border-radius: inherit; background: var(--brand); transition: width .2s ease; }
+.selection-pool-gate-marker { position: absolute; inset-block: 0; width: 2px; background: var(--text-muted); }
 .selection-progress-card.failed .selection-progress-fill { background: #dc2626; }
 .selection-progress-indeterminate { position: absolute; inset: 0 auto 0 0; width: 35%; border-radius: inherit; background: var(--brand); animation: selection-progress-slide 1.2s ease-in-out infinite alternate; }
 .selection-progress-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 5px 8px; margin: 9px 0 0; padding: 0; list-style: none; }

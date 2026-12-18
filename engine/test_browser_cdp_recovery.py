@@ -6085,7 +6085,8 @@ class ManagedBrowserRecycleDecisionTests(unittest.TestCase):
         unknown = self._video_browser_page("chrome://newtab/")
         inspect = browser_cdp._product_video_browser_protection
         self.assertEqual(inspect([startup]), "")
-        self.assertEqual(inspect([managed]), "")
+        self.assertEqual(inspect([managed]), "unknown")
+        self.assertEqual(inspect([managed], known_start_marker=browser_cdp.MANAGED_START_PAGE), "")
         self.assertEqual(inspect([old_bridge]), "unknown")
         self.assertEqual(inspect([unknown]), "unknown")
         self.assertEqual(inspect([startup, unknown]), "unknown")

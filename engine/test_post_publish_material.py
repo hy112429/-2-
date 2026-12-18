@@ -26,6 +26,15 @@ class PostPublishMaterialTests(unittest.TestCase):
         self.account_id = int(db.add_account(self.connection, "隔离测试账号", "douyin", None)["account"]["id"])
         publish_queue.ensure_schema(self.connection)
         material.ensure_schema(self.connection)
+        advertiser = '1234567890123456'
+        self.connection.execute("INSERT INTO qianchuan_accounts(id,qc_id,created_at) VALUES (7,?,?)",
+                                (advertiser, db.now_text()))
+        self.connection.execute("INSERT INTO qianchuan_principal_accounts(id,name,created_at,updated_at) VALUES (1,'隔离主体',?,?)",
+                                (db.now_text(), db.now_text()))
+        self.connection.execute("UPDATE accounts SET qianchuan_id=?,qianchuan_principal_id=1 WHERE id=?",
+                                (advertiser, self.account_id))
+        self.connection.execute("INSERT INTO account_qianchuan(account_row_id,qianchuan_row_id,created_at) VALUES (?,7,?)",
+                                (self.account_id, db.now_text()))
         self.published_id = self.add_task("1234567890123456789", "published")
         self.review_id = self.add_task("1234567890123456790", "submitted_review")
         self.connection.commit()
@@ -124,13 +133,17 @@ class PostPublishMaterialTests(unittest.TestCase):
         self.assertEqual(material.due_runs(self.connection)["rows"], [])
         self.connection.execute(
             "CREATE TABLE qianchuan_upload_jobs "
-            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, qianchuan_account_id INTEGER, updated_at TEXT)"
+            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, qianchuan_account_id INTEGER, "
+            "principal_account_id INTEGER DEFAULT 1, advertiser_id TEXT DEFAULT '1234567890123456', updated_at TEXT)"
         )
         self.connection.execute(
-            "INSERT INTO qianchuan_upload_jobs (account_id, product_id, updated_at) "
-            "VALUES (?, ?, '2026-11-07T20:00:00')",
+            "INSERT INTO qianchuan_upload_jobs (account_id, product_id, qianchuan_account_id, updated_at) "
+            "VALUES (?, ?, 8, '2026-11-07T20:00:00')",
             (self.account_id, "1234567890123456789"),
         )
+        self.connection.commit()
+        self.assertEqual(material.due_runs(self.connection)["rows"], [])
+        self.connection.execute("UPDATE qianchuan_upload_jobs SET qianchuan_account_id=7")
         self.connection.commit()
         self.assertEqual(len(material.due_runs(self.connection)["rows"]), 1)
         resumed = material.begin(self.connection, self.published_id, "reconcile")
@@ -176,11 +189,12 @@ class PostPublishMaterialTests(unittest.TestCase):
         self.assertEqual(material.due_runs(self.connection)["rows"], [])
         self.connection.execute(
             "CREATE TABLE qianchuan_upload_jobs "
-            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, qianchuan_account_id INTEGER, updated_at TEXT)"
+            "(id INTEGER PRIMARY KEY, account_id INTEGER, product_id TEXT, qianchuan_account_id INTEGER, "
+            "principal_account_id INTEGER DEFAULT 1, advertiser_id TEXT DEFAULT '1234567890123456', updated_at TEXT)"
         )
         self.connection.execute(
-            "INSERT INTO qianchuan_upload_jobs (account_id, product_id, updated_at) "
-            "VALUES (?, ?, '2026-11-07T20:00:00')",
+            "INSERT INTO qianchuan_upload_jobs (account_id, product_id, qianchuan_account_id, updated_at) "
+            "VALUES (?, ?, 7, '2026-11-07T20:00:00')",
             (self.account_id, "1234567890123456789"),
         )
         self.connection.commit()
