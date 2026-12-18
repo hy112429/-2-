@@ -192,19 +192,23 @@ def unique_output_path(directory: Path, stem: str) -> Path:
     return candidate
 
 
-def transcribe(source: Path, model_cache: Path) -> tuple[list[tuple[float, float, str]], str]:
+def transcribe(
+    source: Path, model_cache: Path, *, local_files_only: bool = False,
+) -> tuple[list[tuple[float, float, str]], str]:
     try:
         from faster_whisper import WhisperModel
     except ImportError as error:
         raise RuntimeError("缺少 faster-whisper 语音识别组件。请在项目 Python 环境安装 engine/requirements.txt 后重启客户端。") from error
 
-    model_cache.mkdir(parents=True, exist_ok=True)
+    if not local_files_only:
+        model_cache.mkdir(parents=True, exist_ok=True)
     model = WhisperModel(
-        "small",
+        str(model_cache) if local_files_only else "small",
         device="cpu",
         compute_type="int8",
         cpu_threads=max(2, min(8, os.cpu_count() or 4)),
-        download_root=str(model_cache),
+        download_root=None if local_files_only else str(model_cache),
+        local_files_only=local_files_only,
     )
     segments, info = model.transcribe(str(source), beam_size=5, vad_filter=True)
     result: list[tuple[float, float, str]] = []
@@ -214,6 +218,86 @@ def transcribe(source: Path, model_cache: Path) -> tuple[list[tuple[float, float
             result.append((float(segment.start), float(segment.end), text))
     language = str(getattr(info, "language", "unknown") or "unknown")
     return result, language
+
+
+class LocalSpeechModelUnavailable(FileNotFoundError):
+    pass
+
+
+def _has_audio_track(source: Path) -> bool:
+    try:
+        ffprobe = resolve_media_tool("ffprobe")
+    except FileNotFoundError:
+        # faster-whisper 已依赖 PyAV。安装机没有单独的 ffprobe 时依然可以识别音轨。
+        import av
+
+        with av.open(str(source)) as media:
+            return bool(media.streams.audio)
+    return probe_video(ffprobe, source)[3]
+
+
+def _speech_model_cache(root: Path) -> Path:
+    return root / ".touguang-models" / "faster-whisper-small"
+
+
+def _complete_speech_model(snapshot: Path) -> bool:
+    # 缺少 tokenizer 时 faster-whisper 可能联网查找，发布路径只接受完整的本地模型。
+    try:
+        files = (snapshot / name for name in ("model.bin", "config.json", "tokenizer.json"))
+        return all(path.is_file() and path.stat().st_size > 0 for path in files)
+    except OSError:
+        return False
+
+
+def _local_speech_model(download_root: str, source: Path | None = None) -> Path:
+    from faster_whisper.utils import download_model
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    roots = [Path(root).expanduser().resolve() for root in (download_root, os.environ.get("TOUGUANG_DOWNLOADS_DIR")) if root]
+    if source is not None:
+        roots.extend(source.parents)
+    caches = [str(_speech_model_cache(root)) for root in dict.fromkeys(roots)]
+    for cache in [*caches, None]:
+        try:
+            snapshot = Path(download_model("small", cache_dir=cache, local_files_only=True))
+        except (LocalEntryNotFoundError, OSError):
+            continue
+        if _complete_speech_model(snapshot):
+            return snapshot
+    raise LocalSpeechModelUnavailable("本地口播转写模型尚未准备完成")
+
+
+def _publish_speech_status(source: Path, output_root: Path) -> dict[str, Any]:
+    if not _has_audio_track(source):
+        return {"ok": True, "speechModelRequired": False}
+    try:
+        _local_speech_model(str(output_root), source)
+    except LocalSpeechModelUnavailable:
+        return {"ok": True, "speechModelRequired": True}
+    return {"ok": True, "speechModelRequired": False}
+
+
+def _prepare_speech_model(output_root: Path) -> None:
+    from faster_whisper.utils import download_model
+
+    try:
+        _local_speech_model(str(output_root))
+        return
+    except LocalSpeechModelUnavailable:
+        pass
+    cache = _speech_model_cache(output_root)
+    cache.mkdir(parents=True, exist_ok=True)
+    snapshot = Path(download_model("small", cache_dir=str(cache)))
+    if not _complete_speech_model(snapshot):
+        raise RuntimeError("下载的口播模型文件不完整，请重新准备")
+
+
+def transcribe_for_publish(source: Path, download_root: str) -> list[tuple[float, float, str]]:
+    if not _has_audio_track(source):
+        return []
+    snapshot = _local_speech_model(download_root, source)
+    segments, _ = transcribe(source, snapshot, local_files_only=True)
+    return segments
 
 
 def render(
@@ -295,7 +379,7 @@ def run(source: Path, output_root: Path, payload: dict[str, Any]) -> dict[str, A
 
     if has_audio:
         emit_stage("加载中文语音识别模型（首次运行会下载模型）", 8)
-        model_cache = output_root / ".touguang-models" / "faster-whisper-small"
+        model_cache = _speech_model_cache(output_root)
         emit_stage("识别视频语音并生成同步字幕", 20)
         raw_segments, language = transcribe(source, model_cache)
     else:
@@ -339,16 +423,26 @@ def run(source: Path, output_root: Path, payload: dict[str, Any]) -> dict[str, A
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="自动裁剪视频首尾、识别语音字幕并叠加商品信息")
-    parser.add_argument("--input", required=True, help="本地 MP4 文件路径")
+    parser.add_argument("--input", help="本地 MP4 文件路径")
     parser.add_argument("--output-dir", required=True, help="输出目录")
+    model_action = parser.add_mutually_exclusive_group()
+    model_action.add_argument("--check-publish-model", action="store_true", help="只读检查该素材是否需要准备口播模型")
+    model_action.add_argument("--prepare-publish-model", action="store_true", help="准备可离线使用的口播模型")
     args = parser.parse_args(argv)
+    if not args.prepare_publish_model and not args.input:
+        parser.error("需要提供 --input")
     try:
+        output_root = Path(args.output_dir).expanduser().resolve()
+        if args.prepare_publish_model:
+            _prepare_speech_model(output_root)
+            return emit({"type": "result", "ok": True})
+        source = Path(args.input).expanduser().resolve()
+        if args.check_publish_model:
+            return emit({"type": "result", **_publish_speech_status(source, output_root)})
         raw = sys.stdin.readline()
         payload = json.loads(raw) if raw else {}
         if not isinstance(payload, dict):
             raise ValueError("剪辑参数格式无效")
-        source = Path(args.input).expanduser().resolve()
-        output_root = Path(args.output_dir).expanduser().resolve()
         result = run(source, output_root, payload)
         emit_stage("成片已完成", 100)
         return emit({"type": "result", **result})

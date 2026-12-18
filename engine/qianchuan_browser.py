@@ -18,7 +18,8 @@ import threading
 import time
 import uuid
 from contextlib import closing, suppress
-from dataclasses import dataclass, replace
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
@@ -834,6 +835,33 @@ def _upload_dialog(page: Any) -> Any:
     return visible[-1] if visible else page.locator("body")
 
 
+def _saved_upload_delivery_mode(options: UploadOptions) -> str:
+    """只读该千川账户已保存并应用的投放方式；没有记录或没有检查点库时沿用默认控成本投放。"""
+    default = "控成本投放"
+    if options.checkpoint_db is None:
+        return default
+    uri = options.checkpoint_db.resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as connection:
+            row = connection.execute(
+                "SELECT delivery_mode FROM qianchuan_plan_settings WHERE qianchuan_account_id=?",
+                (options.qianchuan_account_id,),
+            ).fetchone()
+    except sqlite3.OperationalError as error:
+        if "no such table" in str(error):
+            return default
+        raise UploadStopped(f"无法只读该千川账户已保存的投放方式：{error}", stage="settings") from error
+    except sqlite3.Error as error:
+        raise UploadStopped(f"无法只读该千川账户已保存的投放方式：{error}", stage="settings") from error
+    if row is None:
+        return default
+    mode = row[0]
+    if mode not in ("控成本投放", "放量投放"):
+        raise UploadStopped(f"该千川账户已保存的投放方式无效：{mode!r}，已停止上传，未改选其他投放方式",
+                            stage="settings")
+    return mode
+
+
 def _open_material_area(anchor: Any, plan_page: Any, options: UploadOptions) -> None:
     """在本次任务的创编页选定两处商品，再打开上传视频页签。"""
     workbench = anchor if is_managed_qianchuan_profile(options.profile_path) else None
@@ -858,7 +886,7 @@ def _open_material_area(anchor: Any, plan_page: Any, options: UploadOptions) -> 
     check_global_delivery(plan_page)
     exact(plan_page, "添加商品").wait_for(state="visible", timeout=10_000)
     select_product(plan_page, options.product_id, advertiser=options.advertiser_id)
-    select_radio(plan_page, "控成本投放")
+    select_radio(plan_page, _saved_upload_delivery_mode(options))
     exact(plan_page, "自选投放素材").click(timeout=8_000)
     select_material_product(plan_page, options.product_id)
     add_video = exact(plan_page, "添加视频")
@@ -1082,6 +1110,87 @@ def _is_large_file_transfer_error(error: BaseException) -> bool:
     ))
 
 
+
+@dataclass
+class _FileHandoffLog:
+    attempt: int = 0
+    context: dict[str, Any] = field(default_factory=dict)
+    stages: list[dict[str, Any]] = field(default_factory=list)
+
+
+_FILE_HANDOFF_LOG: ContextVar[_FileHandoffLog | None] = ContextVar("file_handoff_log", default=None)
+# Windows 助手 stdout 协议。未知回复只记录固定状态，原始回复仍用于原有分支判断。
+_HELPER_REPLIES = {
+    "READY", "BUSY", "FILLED", "OPENED", "BAD_PATHS", "NO_BROWSER", "NO_CHROME_PATH",
+    "MULTI_DIALOG", "NO_DIALOG", "DIALOG_MISMATCH", "FOREGROUND_LOST", "PATH_NOT_WRITTEN",
+    "BAD_OPEN_CMD", "OPEN_VERIFY_FAILED", "DIALOG_REMAINED", "ERROR",
+}
+
+
+def _upload_diagnostic_ids(options: UploadOptions) -> dict[str, int | str]:
+    account_ids = {"qianchuanAccountId": options.qianchuan_account_id, "accountId": options.account_id}
+    identifiers: dict[str, int | str] = {key: value for key, value in account_ids.items()
+                                        if type(value) is int and value > 0}
+    if isinstance(options.advertiser_id, str) and re.fullmatch(r"[0-9]{8,20}", options.advertiser_id):
+        identifiers["advertiserId"] = options.advertiser_id
+    if isinstance(options.product_id, str) and re.fullmatch(r"[0-9]{1,30}", options.product_id):
+        identifiers["productId"] = options.product_id
+    return identifiers
+
+
+def _begin_file_handoff_attempt(chunk: list[UploadOptions], kind: str) -> None:
+    log = _FILE_HANDOFF_LOG.get()
+    if log is None:
+        return
+    log.attempt += 1
+    log.context = {
+        **_upload_diagnostic_ids(chunk[0]),
+        "attempt": log.attempt,
+        "attemptKind": kind,
+        "jobIds": [item.job_id for item in chunk if type(item.job_id) is int and item.job_id > 0],
+        "assetCount": len(chunk),
+    }
+    _log_file_handoff_stage(handoff_path="choose_files", step="attempt", result="started")
+
+
+def _helper_reply_token(value: str) -> str:
+    text = (value or "").strip()
+    return text if text in _HELPER_REPLIES else ("UNEXPECTED_REPLY" if text else "NO_REPLY")
+
+
+def _log_file_handoff_stage(*, handoff_path: str, step: str, result: str, **extra: Any) -> None:
+    """记录文件交接阶段。沿用 stderr 进度通道，不污染 stdout 终态 JSON。"""
+    log = _FILE_HANDOFF_LOG.get()
+    if log is None:
+        return
+    record: dict[str, Any] = {
+        "tag": "qianchuan-file-handoff",
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        **log.context,
+        "handoffPath": handoff_path,
+        "step": step,
+        "result": result,
+    }
+    for key in ("readyReply", "postClickReply"):
+        if isinstance(extra.get(key), str):
+            record[key] = _helper_reply_token(extra[key])
+    for key in ("helperStarted", "helperReady", "uploadClicked", "dialogMatched", "pathWritten", "stopNoFallback"):
+        if type(extra.get(key)) is bool:
+            record[key] = extra[key]
+    if extra.get("method") == "playwright":
+        record["method"] = "playwright"
+    log.stages.append(record)
+    with suppress(OSError, ValueError):
+        print(json.dumps(record, ensure_ascii=False), file=sys.stderr, flush=True)
+
+
+def _attach_file_handoff_stages(result: dict[str, Any]) -> dict[str, Any]:
+    log = _FILE_HANDOFF_LOG.get()
+    if log is not None and log.stages:
+        result["fileHandoffStages"] = list(log.stages)
+    return result
+
+
 def _requires_local_cdp(paths: list[Path]) -> bool:
     """总大小超过 Playwright 传输上限时，在本机浏览器内设置文件。"""
     total_size = 0
@@ -1104,6 +1213,9 @@ def _set_files_via_local_cdp(page: Any, element_handle: Any, paths: list[Path],
     仅在浏览器和客户端位于同一台电脑时可用；远程浏览器会抛出原始异常，
     由上层把任务保留为待核查，避免把传输失败误记成上传成功。
     """
+    _log_file_handoff_stage(
+        handoff_path="local_cdp", step="enter", result="started",
+    )
     marker = f"touguang-file-input-{uuid.uuid4().hex}"
     element_handle.evaluate(
         "(element, value) => element.setAttribute('data-touguang-file-input', value)",
@@ -1118,6 +1230,10 @@ def _set_files_via_local_cdp(page: Any, element_handle: Any, paths: list[Path],
         match = session.send("DOM.querySelector", {"nodeId": root_node_id, "selector": selector})
         node_id = int(match.get("nodeId") or 0)
         if node_id <= 0:
+            _log_file_handoff_stage(
+                handoff_path="local_cdp", step="locate_input", result="failed",
+                pathWritten=False,
+            )
             raise RuntimeError("CDP 未找到千川视频文件控件")
         if before_write is not None:
             before_write()
@@ -1125,6 +1241,10 @@ def _set_files_via_local_cdp(page: Any, element_handle: Any, paths: list[Path],
             "nodeId": node_id,
             "files": [str(path) for path in paths],
         })
+        _log_file_handoff_stage(
+            handoff_path="local_cdp", step="set_files", result="ok",
+            pathWritten=True,
+        )
     finally:
         try:
             element_handle.evaluate(
@@ -1141,12 +1261,25 @@ def _set_files_via_local_cdp(page: Any, element_handle: Any, paths: list[Path],
 
 def _set_file_input_files(page: Any, file_input: Any, paths: list[Path], timeout: int,
                           before_write: Callable[[], None] | None = None) -> str:
+    _log_file_handoff_stage(
+        handoff_path="file_input", step="enter", result="started",
+    )
     if len(paths) > 1 and not file_input.evaluate("(input) => input.multiple"):
+        _log_file_handoff_stage(
+            handoff_path="file_input", step="validate_multiple", result="failed",
+        )
         raise UploadStopped("千川上传控件当前不允许多选", stage="file_input", manual=True)
     if _requires_local_cdp(paths):
         element_handle = file_input.element_handle()
         if element_handle is None:
+            _log_file_handoff_stage(
+                handoff_path="file_input", step="prefer_local_cdp", result="failed",
+                pathWritten=False,
+            )
             raise RuntimeError("大文件上传需要本机 CDP，但未找到视频文件控件")
+        _log_file_handoff_stage(
+            handoff_path="file_input", step="prefer_local_cdp", result="delegate",
+        )
         _set_files_via_local_cdp(page, element_handle, paths, before_write)
         return "local_cdp"
     try:
@@ -1156,25 +1289,53 @@ def _set_file_input_files(page: Any, file_input: Any, paths: list[Path], timeout
             [str(path) for path in paths] if len(paths) > 1 else str(paths[0]),
             timeout=timeout,
         )
+        _log_file_handoff_stage(
+            handoff_path="file_input", step="set_input_files", result="ok",
+            method="playwright", pathWritten=True,
+        )
         return "playwright"
     except Exception as error:
         if not _is_large_file_transfer_error(error):
+            _log_file_handoff_stage(
+                handoff_path="file_input", step="set_input_files", result="failed",
+                pathWritten=False,
+            )
             raise
         element_handle = file_input.element_handle()
         if element_handle is None:
+            _log_file_handoff_stage(
+                handoff_path="file_input", step="fallback_local_cdp", result="failed",
+                pathWritten=False,
+            )
             raise
+        _log_file_handoff_stage(
+            handoff_path="file_input", step="fallback_local_cdp", result="delegate",
+        )
         _set_files_via_local_cdp(page, element_handle, paths, before_write)
         return "local_cdp"
 
 
 def _set_file_chooser_files(page: Any, chooser: Any, paths: list[Path], timeout: int,
                           before_write: Callable[[], None] | None = None) -> str:
+    _log_file_handoff_stage(
+        handoff_path="file_chooser", step="enter", result="started",
+    )
     if len(paths) > 1 and not chooser.is_multiple():
+        _log_file_handoff_stage(
+            handoff_path="file_chooser", step="validate_multiple", result="failed",
+        )
         raise UploadStopped("千川文件选择器当前不允许多选", stage="file_input", manual=True)
     if _requires_local_cdp(paths):
         element_handle = getattr(chooser, "element", None)
         if element_handle is None:
+            _log_file_handoff_stage(
+                handoff_path="file_chooser", step="prefer_local_cdp", result="failed",
+                pathWritten=False,
+            )
             raise RuntimeError("大文件上传需要本机 CDP，但文件选择器没有关联控件")
+        _log_file_handoff_stage(
+            handoff_path="file_chooser", step="prefer_local_cdp", result="delegate",
+        )
         _set_files_via_local_cdp(page, element_handle, paths, before_write)
         return "local_cdp"
     try:
@@ -1184,13 +1345,28 @@ def _set_file_chooser_files(page: Any, chooser: Any, paths: list[Path], timeout:
             [str(path) for path in paths] if len(paths) > 1 else str(paths[0]),
             timeout=timeout,
         )
+        _log_file_handoff_stage(
+            handoff_path="file_chooser", step="set_files", result="ok",
+            method="playwright", pathWritten=True,
+        )
         return "playwright"
     except Exception as error:
         if not _is_large_file_transfer_error(error):
+            _log_file_handoff_stage(
+                handoff_path="file_chooser", step="set_files", result="failed",
+                pathWritten=False,
+            )
             raise
         element_handle = getattr(chooser, "element", None)
         if element_handle is None:
+            _log_file_handoff_stage(
+                handoff_path="file_chooser", step="fallback_local_cdp", result="failed",
+                pathWritten=False,
+            )
             raise
+        _log_file_handoff_stage(
+            handoff_path="file_chooser", step="fallback_local_cdp", result="delegate",
+        )
         _set_files_via_local_cdp(page, element_handle, paths, before_write)
         return "local_cdp"
 
@@ -1198,8 +1374,17 @@ def _set_file_chooser_files(page: Any, chooser: Any, paths: list[Path], timeout:
 def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path],
                                       mark_selection_started: Callable[[], None]) -> str | None:
     """从实际点击触发的 Windows 或浏览器文件选择器交接素材。"""
+    _log_file_handoff_stage(
+        handoff_path="upload_control", step="enter", result="started",
+    )
     if _choose_files_in_windows_dialog(page, trigger, paths, mark_selection_started):
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="path_selected", result="ok",
+        )
         return "windows_file_dialog"
+    _log_file_handoff_stage(
+        handoff_path="local_cdp", step="fallback_after_windows", result="started",
+    )
     session = page.context.new_cdp_session(page)
     events: list[dict[str, Any]] = []
     session.on("Page.fileChooserOpened", lambda event: events.append(event))
@@ -1207,15 +1392,30 @@ def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path]
         session.send("Page.enable")
         session.send("Page.setInterceptFileChooserDialog", {"enabled": True})
         trigger.click(timeout=5_000)
+        _log_file_handoff_stage(
+            handoff_path="local_cdp", step="click_upload", result="clicked",
+            uploadClicked=True,
+        )
         deadline = time.monotonic() + 5
         while not events and time.monotonic() < deadline:
             page.wait_for_timeout(50)
         if not events:
+            _log_file_handoff_stage(
+                handoff_path="local_cdp", step="file_chooser_event", result="none",
+                uploadClicked=True, pathWritten=False,
+            )
             return None
         if len(events) != 1 or not events[0].get("backendNodeId"):
+            _log_file_handoff_stage(
+                handoff_path="local_cdp", step="file_chooser_event", result="failed",
+                dialogMatched=False,
+            )
             raise UploadStopped("上传入口未返回唯一可核对的文件控件", stage="file_input", manual=True)
         chooser = events[0]
         if len(paths) > 1 and chooser.get("mode") != "selectMultiple":
+            _log_file_handoff_stage(
+                handoff_path="local_cdp", step="validate_multiple", result="failed",
+            )
             raise UploadStopped("千川文件选择器当前不允许多选", stage="file_input", manual=True)
         node = {"backendNodeId": chooser["backendNodeId"]}
         control = session.send("DOM.describeNode", node)["node"]
@@ -1224,9 +1424,17 @@ def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path]
         accept = fields.get("accept", "").lower()
         if (control.get("nodeName", "").lower() != "input" or fields.get("type", "").lower() != "file"
                 or (accept and "video" not in accept and "mp4" not in accept)):
+            _log_file_handoff_stage(
+                handoff_path="local_cdp", step="validate_control", result="failed",
+                dialogMatched=False,
+            )
             raise UploadStopped("本次文件选择器不是千川视频上传控件", stage="file_input", manual=True)
         mark_selection_started()
         session.send("DOM.setFileInputFiles", {**node, "files": [str(path) for path in paths]})
+        _log_file_handoff_stage(
+            handoff_path="local_cdp", step="set_files", result="ok",
+            dialogMatched=True, pathWritten=True,
+        )
         return "local_cdp"
     finally:
         with suppress(Exception):
@@ -1234,14 +1442,24 @@ def _choose_files_from_upload_control(page: Any, trigger: Any, paths: list[Path]
         with suppress(Exception):
             session.detach()
 
-
 def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
                                     mark_selection_started: Callable[[], None]) -> bool:
+    _log_file_handoff_stage(
+        handoff_path="windows_file_dialog", step="enter", result="started",
+    )
     if sys.platform != "win32":
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="platform_check", result="skip",
+            helperStarted=False,
+        )
         return False
     helper = Path(__file__).parent / "resources" / "qianchuan_upload_file_dialog.ps1"
     browser = page.context.browser
     if browser is None or not helper.is_file():
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="helper_available", result="skip",
+            helperStarted=False,
+        )
         return False
     session = None
     try:
@@ -1249,6 +1467,10 @@ def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
         processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
         browser_ids = [int(process["id"]) for process in processes if process["type"] == "browser"]
         if len(browser_ids) != 1 or browser_ids[0] <= 0:
+            _log_file_handoff_stage(
+                handoff_path="windows_file_dialog", step="browser_id", result="skip",
+                helperStarted=False,
+            )
             return False
         page.bring_to_front()
         paths_to_open = [str(path.resolve(strict=True)) for path in paths]
@@ -1257,7 +1479,15 @@ def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="helper_start", result="ok",
+            helperStarted=True,
+        )
     except (OSError, RuntimeError, KeyError, ValueError):
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="helper_start", result="skip",
+            helperStarted=False,
+        )
         return False
     finally:
         if session is not None:
@@ -1270,6 +1500,9 @@ def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
         try:
             for line in helper_process.stdout:
                 replies.put(line.strip())
+        except (OSError, ValueError):
+            # 无法读取助手回复时仍按原有空回复处理，不把线程异常写入 stderr。
+            pass
         finally:
             replies.put("")
 
@@ -1289,26 +1522,66 @@ def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
     try:
         send_command(json.dumps({"browserId": browser_ids[0], "paths": paths_to_open}))
         ready = reply(10)
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="helper_ready",
+            result="ok" if ready == "READY" else ("busy" if ready == "BUSY" else "not_ready"),
+            helperStarted=True, helperReady=(ready == "READY"),
+            readyReply=ready,
+        )
         if ready == "BUSY":
             raise UploadStopped("目标千川窗口已有文件选择框，请核对后继续", stage="file_input", manual=True)
         if ready != "READY":
+            # 点击前未就绪：返回否，调用方仍可改走本机 CDP。
             return False
         clicked = True
         trigger.click(timeout=5_000, no_wait_after=True)
-        if reply(14) != "FILLED":
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="click_upload", result="clicked",
+            uploadClicked=True, helperReady=True,
+        )
+        filled = reply(14)
+        dialog_matched = (True if filled in {"FILLED", "PATH_NOT_WRITTEN", "FOREGROUND_LOST"} else
+                          False if filled in {"NO_DIALOG", "DIALOG_MISMATCH", "MULTI_DIALOG"} else None)
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="after_click",
+            result="ok" if filled == "FILLED" else "failed",
+            uploadClicked=True, postClickReply=filled,
+            dialogMatched=dialog_matched,
+            pathWritten=filled == "FILLED",
+            stopNoFallback=True,
+        )
+        if filled != "FILLED":
+            # 已经点击之后失败：直接停止，不再试第二条路。
             raise UploadStopped("点击上传后未能核对本次千川文件选择框和素材路径", stage="file_input", manual=True)
         if len(paths) > 1:
             file_input = _file_input(page)
             if file_input is not None and not file_input.evaluate("(input) => input.multiple"):
+                _log_file_handoff_stage(
+                    handoff_path="windows_file_dialog", step="validate_multiple", result="failed",
+                )
                 raise UploadStopped("千川上传控件当前不允许多选", stage="file_input", manual=True)
         mark_selection_started()
         send_command("OPEN")
-        if reply(12) != "OPENED":
+        opened = reply(12)
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="open_confirm",
+            result="ok" if opened == "OPENED" else "failed",
+            postClickReply=opened, pathWritten=True, dialogMatched=True,
+        )
+        if opened != "OPENED":
             raise UploadStopped("Windows 未确认文件选择框已完成交接", stage="file_input", manual=True)
         return True
     except OSError as error:
         if not clicked:
+            _log_file_handoff_stage(
+                handoff_path="windows_file_dialog", step="os_error_before_click", result="skip",
+                helperStarted=True, uploadClicked=False,
+            )
             return False
+        _log_file_handoff_stage(
+            handoff_path="windows_file_dialog", step="os_error_after_click", result="failed",
+            uploadClicked=True, stopNoFallback=True,
+        )
         raise UploadStopped("Windows 文件选择交接中断", stage="file_input", manual=True) from error
     finally:
         with suppress(OSError):
@@ -1321,9 +1594,11 @@ def _choose_files_in_windows_dialog(page: Any, trigger: Any, paths: list[Path],
         reader.join(timeout=1)
         helper_process.stdout.close()
 
-
 def _choose_files(page: Any, paths: list[Path], file_timeout_ms: int,
                   mark_selection_started: Callable[[], None]) -> str:
+    _log_file_handoff_stage(
+        handoff_path="choose_files", step="enter", result="started",
+    )
     upload_control = _named_control(page, "点击上传", scope=_upload_dialog(page))
     if upload_control is not None:
         method = _choose_files_from_upload_control(page, upload_control, paths, mark_selection_started)
@@ -1364,6 +1639,7 @@ def _choose_files(page: Any, paths: list[Path], file_timeout_ms: int,
 
 
 def _choose_file(page: Any, options: UploadOptions, mark_selection_started: Callable[[], None]) -> str:
+    _begin_file_handoff_attempt([options], "initial")
     return _choose_files(page, [options.asset_path], options.upload_timeout_s * 1_000, mark_selection_started)
 
 
@@ -1483,6 +1759,27 @@ def _wait_confirmation(page: Any, responses: list[Any], options: UploadOptions) 
     return None, None
 
 
+def _upload_diagnostic_result(result: dict[str, Any]) -> dict[str, Any]:
+    """只复制可供定位的结构化字段，业务返回中的原始文案留给原调用方。"""
+    flags = ("ok", "submitAttempted", "manualActionRequired", "verificationNameApplied", "transferFailureSaved")
+    safe = {key: result[key] for key in flags if type(result.get(key)) is bool}
+    if type(result.get("jobId")) is int and result["jobId"] > 0:
+        safe["jobId"] = result["jobId"]
+    status, stage = result.get("status"), result.get("stage")
+    if isinstance(status, str) and status in {
+        "succeeded", "partial", "needs_review", "failed", "rejected_quality", "queued", "waiting", "retry_wait",
+    }:
+        safe["status"] = status
+    if isinstance(stage, str) and stage in {
+        "input", "profile", "locate", "account", "connect", "navigate", "file_input", "upload_wait", "name",
+        "submit", "verify", "upload_resume", "upload_resume_missing", "upload_refill", "upload_transfer",
+    }:
+        safe["stage"] = stage
+    if isinstance(result.get("items"), list):
+        safe["items"] = [_upload_diagnostic_result(item) for item in result["items"] if isinstance(item, dict)]
+    return safe
+
+
 def _save_evidence(page: Any | None, options: UploadOptions, result: dict[str, Any],
                    endpoint: str | None = None, *, upload_jobs: list[int] | None = None) -> dict[str, Any]:
     try:
@@ -1498,26 +1795,16 @@ def _save_evidence(page: Any | None, options: UploadOptions, result: dict[str, A
                 pass  # 浏览器断连时无法截图，仍保留诊断 JSON。
         details: dict[str, Any] = {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
-            "qianchuanAccountId": options.qianchuan_account_id,
-            "productId": options.product_id,
-            "assetFileName": options.asset_path.name,
-            "assetName": options.asset_name,
-            "responseEndpoint": endpoint,
-            "result": result,
+            **_upload_diagnostic_ids(options),
+            "responseObserved": bool(endpoint),
+            "result": _upload_diagnostic_result(result),
         }
+        _attach_file_handoff_stages(details)
         if page is not None:
             try:
-                details.update({"url": page.url, "title": page.title(),
-                                "readyState": page.evaluate("document.readyState")})
-                details["uiControls"] = page.evaluate("""() => ({
-                  headings: [...document.querySelectorAll('h1,h2,h3,[role="heading"]')]
-                    .map(el => el.textContent?.trim().slice(0, 80)).filter(Boolean).slice(0, 20),
-                  buttons: [...document.querySelectorAll('button,[role="button"],a,[role="menuitem"]')]
-                    .filter(el => el.getClientRects().length)
-                    .map(el => el.textContent?.trim().slice(0, 80)).filter(Boolean).slice(0, 60),
-                  fileInputs: [...document.querySelectorAll('input[type="file"]')]
-                    .map(el => ({ accept: el.getAttribute('accept'), multiple: el.multiple }))
-                })""")
+                ready_state = page.evaluate("document.readyState")
+                if ready_state in ("loading", "interactive", "complete"):
+                    details["readyState"] = ready_state
             except Exception:
                 details["pageReadError"] = "浏览器断连或页面已关闭"
         result["diagnosticPath"] = str(diagnostic)
@@ -1540,12 +1827,14 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
     transfer_method: str | None = None
 
     def save_result(result: dict, endpoint: str | None = None) -> dict:
+        _attach_file_handoff_stages(result)
         if reuse and submitted and options.checkpoint_db is not None:
             return _save_evidence(page, options, result, endpoint, upload_jobs=[options.job_id])
         if endpoint is not None:
             return _save_evidence(page, options, result, endpoint)
         return _save_evidence(page, options, result)
 
+    handoff_log = _FILE_HANDOFF_LOG.set(_FileHandoffLog())
     try:
         _validate(options)
         port = read_verified_port(options.profile_path, options.cdp_port,
@@ -1637,6 +1926,7 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
         result["fileTransferMethod"] = transfer_method
         return save_result(result)
     finally:
+        _FILE_HANDOFF_LOG.reset(handoff_log)
         _finish_task_page(page, options.advertiser_id, PLAN_CREATE_PATH, reuse=reuse,
                           submitted=submitted, confirmed=confirmed and not (reuse and options.checkpoint_db))
         if playwright is not None:
@@ -1871,6 +2161,7 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
     transfer_failures: dict[int, dict[str, Any]] = {}
     verification_name_applied = False
     stage = "input"
+    handoff_log = _FILE_HANDOFF_LOG.set(_FileHandoffLog())
     try:
         target = (first.profile_path, first.cdp_port, first.account_id, first.qianchuan_account_id, first.principal_account_id,
                   first.advertiser_id, first.product_id, first.checkpoint_db)
@@ -1908,7 +2199,8 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
         responses: list[Any] = []
         page.on("response", lambda response: responses.append(response))
 
-        def choose(chunk: list[UploadOptions], mark_retry_handoff: Callable[[], None] | None = None) -> None:
+        def choose(chunk: list[UploadOptions], kind: str, mark_retry_handoff: Callable[[], None] | None = None) -> None:
+            _begin_file_handoff_attempt(chunk, kind)
             for item in chunk:
                 _validate(item)
 
@@ -1932,7 +2224,7 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
             _choose_files(page, [item.asset_path for item in chunk], first.upload_timeout_s * 1_000, mark_handoff)
 
         if not resume_saved_panel:
-            choose(options_list)
+            choose(options_list, "initial")
         stage = "upload_refill"
         active = list(options_list)
         while active or fill_to_ten:
@@ -1977,7 +2269,7 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
                     retry_started = True
 
                 try:
-                    choose(retry_in_panel, mark_retry_handoff)
+                    choose(retry_in_panel, "reselect", mark_retry_handoff)
                 except UploadStopped as error:
                     if retry_started or error.stage != "file_input":
                         raise
@@ -2005,7 +2297,7 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
                              asset_name=job["verificationName"]) for job in jobs]
             options_list.extend(chunk)
             active.extend(chunk)
-            choose(chunk)
+            choose(chunk, "replacement")
         complete = {item.asset_path.name for item in active}
         if not complete:
             raise UploadStopped("本轮没有待确认的合格素材", stage="upload_transfer")
@@ -2077,6 +2369,7 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
                                            "manualActionRequired": manual, "items": items},
                               upload_jobs=sorted(handed_off.difference(removed)) or None)
     finally:
+        _FILE_HANDOFF_LOG.reset(handoff_log)
         _finish_task_page(page, first.advertiser_id, PLAN_CREATE_PATH, reuse=True, submitted=bool(handed_off))
         if playwright is not None:
             playwright.stop()

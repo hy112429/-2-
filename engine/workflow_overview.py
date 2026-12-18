@@ -17,6 +17,16 @@ from db import DEFAULT_DB_PATH, emit
 PLATFORM_ID = re.compile(r"\d{8,20}\Z")
 AFTER_PRODUCT = {"budget", "roi", "delivery_dates", "settings", "video", "title", "plan_name", "submit"}
 PENDING_UPLOAD = {"queued", "uploading", "needs_review"}
+ACCOUNT_ACTION_LABELS = {
+    "login": "重新登录",
+    "verification": "完成验证码或安全验证",
+    "permission": "核实账号权限",
+}
+COLLECTOR_BLOCKED = "WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED"
+COLLECTOR_RECOVERED = "INFO_CANDIDATE_COLLECTOR_PAGE_RECOVERED"
+ACCOUNT_MANUAL_ACTION = "WARNING_SELECTION_ACCOUNT_MANUAL_ACTION"
+LOGIN_PASSED = "INFO_ACCOUNT_LOGIN_CHECK_PASSED"
+LOGIN_UNCONFIRMED = "WARNING_ACCOUNT_LOGIN_CHECK_UNCONFIRMED"
 
 
 def json_value(raw: str | None, default: Any) -> Any:
@@ -49,6 +59,83 @@ class Overview:
             return []
         return [dict(row) for row in self.db.execute("""SELECT batch_id,state,created_at,updated_at
             FROM selection_run_batches ORDER BY (state IN ('in_progress','needs_retry')) DESC, created_at DESC LIMIT 20""")]
+
+    def selection_attention(self, batch_id: str) -> list[dict[str, Any]]:
+        if not batch_id or "selection_run_accounts" not in self.tables:
+            return []
+        tasks = {row["account_id"]: row for row in self.db.execute(
+            "SELECT account_id, account_name, state, error FROM selection_run_accounts WHERE batch_id=?",
+            (batch_id,))}
+        names = {row["id"]: row["name"] for row in self.accounts()}
+        names.update({account_id: task["account_name"] for account_id, task in tasks.items()})
+        collectors: dict[int, str] = {}
+        execution: dict[int, tuple[str, str]] = {}
+        execution_recorded: set[int] = set()
+        last_preflight: dict[int, str] = {}
+        if "selection_run_logs" in self.tables:
+            for log in self.db.execute("""SELECT account_id, code, detail FROM selection_run_logs WHERE batch_id=?
+                    AND code IN (?, ?, ?, ?, ?, 'SUCCESS_ACCOUNT_COMPLETED',
+                        'SUCCESS_PRODUCT_CART_ADDED', 'INFO_SELECTION_ACCOUNT_PUBLISH_CONFIRMED',
+                        'SUCCESS_CART_ROW_RETRY_PUBLISHED') ORDER BY log_id""",
+                    (batch_id, COLLECTOR_BLOCKED, COLLECTOR_RECOVERED, ACCOUNT_MANUAL_ACTION,
+                     LOGIN_PASSED, LOGIN_UNCONFIRMED)):
+                account_id, code, detail = log
+                detail = detail or ""
+                if code in (COLLECTOR_BLOCKED, COLLECTOR_RECOVERED):
+                    collector = re.match(r"collectorId=(\d+)\b", detail)
+                    if not collector:
+                        continue
+                    account_id = int(collector[1])
+                    if code == COLLECTOR_RECOVERED:
+                        collectors.pop(account_id, None)
+                    else:
+                        manual = re.search(r"\bmanual=(login|verification|permission)\b", detail)
+                        if manual:
+                            collectors[account_id] = manual[1]
+                        elif re.search(r"\bloginLost=1\b", detail):
+                            collectors[account_id] = "login"
+                elif code == ACCOUNT_MANUAL_ACTION:
+                    action, _, source = detail.partition(":")
+                    if action in ACCOUNT_ACTION_LABELS and source in ("preflight", "selection", "publish"):
+                        execution_recorded.add(account_id)
+                        execution[account_id] = (action, source)
+                elif code == LOGIN_PASSED:
+                    last_preflight.pop(account_id, None)
+                    if execution.get(account_id) in (("login", "preflight"), ("verification", "preflight")):
+                        execution.pop(account_id)
+                elif code == LOGIN_UNCONFIRMED:
+                    last_preflight[account_id] = detail
+                elif code == "SUCCESS_ACCOUNT_COMPLETED":
+                    execution.pop(account_id, None)
+                elif code == "SUCCESS_PRODUCT_CART_ADDED":
+                    if execution.get(account_id) in (("login", "selection"), ("verification", "selection")):
+                        execution.pop(account_id)
+                elif code in ("INFO_SELECTION_ACCOUNT_PUBLISH_CONFIRMED", "SUCCESS_CART_ROW_RETRY_PUBLISHED"):
+                    if execution.get(account_id) in (("login", "publish"), ("verification", "publish")):
+                        execution.pop(account_id)
+        for account_id, task in tasks.items():
+            if task["state"] == "completed":
+                execution.pop(account_id, None)
+            elif account_id not in execution_recorded and task["state"] in ("failed", "needs_retry"):
+                error = task["error"] or ""
+                if error.startswith("ACCOUNT_SWITCH_CAPTCHA"):
+                    execution[account_id] = ("verification", "execution")
+                elif error.startswith("ACCOUNT_SWITCH_LOGIN") and "[login_required]" in last_preflight.get(account_id, ""):
+                    execution[account_id] = ("login", "preflight")
+        return [
+            {"accountId": account_id, "accountName": names.get(account_id, f"账号 {account_id}"),
+             "reasons": list(dict.fromkeys(
+                 f"{role}：{ACCOUNT_ACTION_LABELS[action]}" for role, action in
+                 (("采集", collectors.get(account_id)), ("执行", execution.get(account_id, ("", ""))[0])) if action))}
+            for account_id in sorted(collectors.keys() | execution.keys())
+        ]
+
+    def active_selection_attention(self) -> list[dict[str, Any]]:
+        if "selection_run_batches" not in self.tables:
+            return []
+        batch = self.db.execute("""SELECT batch_id FROM selection_run_batches
+            WHERE state IN ('in_progress','needs_retry') ORDER BY updated_at DESC LIMIT 1""").fetchone()
+        return self.selection_attention(batch["batch_id"]) if batch else []
 
     def selection(self, batch_id: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         batch = self.db.execute("SELECT * FROM selection_run_batches WHERE batch_id=?", (batch_id,)).fetchone()
@@ -225,20 +312,26 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, default=Path(DEFAULT_DB_PATH))
     parser.add_argument("--batch-id", default="")
+    parser.add_argument("--selection-attention-only", action="store_true")
     args = parser.parse_args()
     try:
         if not args.db.is_file():
+            if args.selection_attention_only:
+                return emit({"ok": True, "selectionAttention": []})
             return emit({"ok": True, "batches": [], "batchId": "", "batch": None, "accounts": [],
-                         "batchAccounts": [], "removals": {"totals": [], "recent": []}})
+                         "batchAccounts": [], "selectionAttention": [], "removals": {"totals": [], "recent": []}})
         with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True, timeout=8)) as db:
             db.row_factory = sqlite3.Row
             db.execute("BEGIN")
             reader = Overview(db)
+            if args.selection_attention_only:
+                return emit({"ok": True, "selectionAttention": reader.active_selection_attention()})
             batches = reader.batches()
             batch_id = args.batch_id or (batches[0]["batch_id"] if batches else "")
             batch, accounts = reader.selection(batch_id) if batch_id else (None, [])
             return emit({"ok": True, "batches": batches, "batchId": batch_id, "batch": batch,
-                         "accounts": reader.accounts(), "batchAccounts": accounts, "removals": reader.removals()})
+                         "accounts": reader.accounts(), "batchAccounts": accounts,
+                         "selectionAttention": reader.active_selection_attention(), "removals": reader.removals()})
     except (ValueError, sqlite3.Error) as error:
         return emit({"ok": False, "error": str(error)}, 1)
 

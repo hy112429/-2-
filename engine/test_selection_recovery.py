@@ -156,6 +156,107 @@ class SelectionRecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "不能更换采集账号候选份额上限"):
             selection_recovery.refresh_candidate_fetch_batch(self.connection, "capped", batch)
 
+    def test_sequential_pool_saves_each_round_using_snapshot_account_order(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        cases = [
+            (100, 60, [(11, 60), (12, 40)]),
+            (200, 60, [(11, 60), (12, 60), (11, 60), (12, 20)]),
+            (85, 30, [(11, 30), (12, 30), (11, 25)]),
+        ]
+        for target, limit, turns in cases:
+            with self.subTest(target=target, limit=limit):
+                batch_id = f"sequential-{target}"
+                batch = self._collector_batch(target, capped=False)
+                batch["settingsSnapshot"].update(
+                    candidateCollectorShareLimit=limit, candidateCollectorSequentialQuota=True,
+                )
+                selection_recovery.create_batch(self.connection, batch_id, batch)
+                count = 0
+                for collector, take in turns:
+                    rows = [self._collected_candidate(index, collector) for index in range(count, count + take)]
+                    saved = self._save_collector_rows(batch_id, target, rows)
+                    count += take
+                    self.assertEqual(saved["count"], count)
+                    if target == 100 and count == 60:
+                        with self.assertRaisesRegex(ValueError, "超过本批份额 60 件"):
+                            self._save_collector_rows(batch_id, target, [self._collected_candidate(count)])
+                self.assertEqual(saved["status"], "ready")
+                stored_rows = selection_recovery.recent_batch(self.connection)["payload"]["candidatePool"]["rows"]
+                self.assertEqual(sum(row["collectedByAccountId"] == 11 for row in stored_rows),
+                                 sum(take for collector, take in turns if collector == 11))
+                selection_recovery.update_batch(self.connection, batch_id, "completed")
+
+    def test_sequential_category_pool_keeps_rule_caps_and_credits_blocked_collector(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        rules = [
+            {"id": "square", "sourceKey": "selectionSquare", "categoryPath": ["101"], "target": 35},
+            {"id": "rank", "sourceKey": "allianceRank", "categoryPath": ["101"], "target": 15},
+        ]
+        batch = self._collector_batch(50, capped=False)
+        batch["settingsSnapshot"].update(
+            candidateCollectorShareLimit=30, candidateCollectorSequentialQuota=True,
+            candidateCollectorSourceShares=True, candidatePoolMode="quota", candidatePoolQuotas=rules,
+        )
+        selection_recovery.create_batch(self.connection, "sequential-category", batch)
+
+        def save(rows):
+            return selection_recovery.save_candidate_pool(self.connection, "sequential-category", {
+                "target": 50, "mode": "quota", "quotaRules": rules,
+                "collectorAccountIds": [11, 12], "collectorAccountId": 11,
+                "filterFingerprint": "sequential-category", "sourceState": {"collectors": {}}, "rows": rows,
+            })
+
+        initial = [{**self._collected_candidate(index), "quotaRuleId": "square"} for index in range(30)]
+        self.assertEqual(save(initial)["count"], 30)
+        square = [{**self._collected_candidate(index), "quotaRuleId": "square", "fillsCollectorAccountId": 12}
+                  for index in range(30, 36)]
+        with self.assertRaisesRegex(ValueError, "受阻账号"):
+            save(square[:1])
+        selection_recovery.append_run_log(self.connection, "sequential-category", 0, {
+            "stage": "采集账号状态", "code": "WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED",
+            "message": "账号受阻", "detail": "collectorId=12",
+        })
+        with self.assertRaisesRegex(ValueError, "超过单条有效品类配额"):
+            save(square)
+        rank = [{**self._collected_candidate(index), "quotaRuleId": "rank", "sourceKey": "allianceRank",
+                 "fillsCollectorAccountId": 12} for index in range(36, 51)]
+        self.assertEqual(save(square[:5] + rank)["status"], "ready")
+        rows = selection_recovery.recent_batch(self.connection)["payload"]["candidatePool"]["rows"]
+        self.assertEqual({row["collectedByAccountId"] for row in rows}, {11})
+        self.assertEqual(sum(row.get("fillsCollectorAccountId") == 12 for row in rows), 20)
+
+    def test_pool_refresh_preserves_legacy_and_sequential_snapshot_rules(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        for limit, sequential in [(None, False), (60, False), (100, False), (60, True)]:
+            with self.subTest(limit=limit, sequential=sequential):
+                batch_id = f"refresh-{limit}-{sequential}"
+                batch = self._collector_batch(100, capped=False)
+                settings = batch["settingsSnapshot"]
+                if limit is not None:
+                    settings["candidateCollectorShareLimit"] = limit
+                if sequential:
+                    settings["candidateCollectorSequentialQuota"] = True
+                selection_recovery.create_batch(self.connection, batch_id, batch)
+                refresh = {**batch, "settingsSnapshot": {**settings, "candidateLimit": 3}}
+                saved = selection_recovery.refresh_candidate_fetch_batch(self.connection, batch_id, refresh)
+                self.assertEqual(saved["payload"]["settingsSnapshot"], refresh["settingsSnapshot"])
+                refresh["settingsSnapshot"]["candidateCollectorSequentialQuota"] = not sequential
+                with self.assertRaisesRegex(ValueError, "不能更换采集账号候选份额分配方式"):
+                    selection_recovery.refresh_candidate_fetch_batch(self.connection, batch_id, refresh)
+                selection_recovery.update_batch(self.connection, batch_id, "completed")
+
+    def test_sequential_pool_rejects_invalid_collector_limits(self):
+        selection_recovery.update_batch(self.connection, "batch-a", "completed")
+        batch = self._collector_batch(10, capped=False)
+        batch["settingsSnapshot"]["candidateCollectorSequentialQuota"] = True
+        with self.assertRaisesRegex(ValueError, "候选配额须为正整数"):
+            selection_recovery.create_batch(self.connection, "missing-limit", batch)
+        for invalid_limit in (0, -1, 2.5, True, "30"):
+            with self.subTest(limit=invalid_limit):
+                batch["settingsSnapshot"]["candidateCollectorShareLimit"] = invalid_limit
+                with self.assertRaisesRegex(ValueError, "候选配额须为正整数"):
+                    selection_recovery.create_batch(self.connection, "invalid-limit", batch)
+
     def test_legacy_batch_is_unchanged_and_new_history_import_respects_shares(self):
         selection_recovery.update_batch(self.connection, "batch-a", "completed")
         legacy = self._collector_batch(300, capped=False)

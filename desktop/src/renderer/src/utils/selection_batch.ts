@@ -15,6 +15,7 @@ export function hasBatchCandidatePoolReachedThreshold(validCount: number, target
 
 export function hasPreparedBatchVideo(item: Record<string, unknown>): boolean {
   return item.batchVideoReady === true && item.cartAdded === true && item.skipped !== true &&
+    item.publishSpeechModelWaiting !== true &&
     item.publishPermanentFailure !== true && item.publishQueueStatus !== 'published' &&
     item.videoProcessingFailed !== true && item.publishQueueUnknown !== true &&
     typeof item.video9x16 === 'string' && item.video9x16.trim().length > 0
@@ -27,7 +28,7 @@ export function batchPublicationProgress(items: readonly Record<string, unknown>
     const id = String(item.productId ?? '').trim()
     if (!id || item.cartAdded !== true) continue
     if (item.publishQueueStatus === 'published') published.add(id)
-    else if (item.publishPermanentFailure !== true) pending.add(id)
+    else if (item.publishPermanentFailure !== true && item.skipReason !== 'INVALID_DETAIL_IMAGE') pending.add(id)
   }
   for (const id of published) pending.delete(id)
   return { published: published.size, pending: pending.size }

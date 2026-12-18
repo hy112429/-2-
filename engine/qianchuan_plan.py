@@ -352,6 +352,39 @@ def _rate(value: Any) -> float:
     return rate if 0 < rate <= 100 else 0
 
 
+
+def _has_table_columns(db: sqlite3.Connection, table: str, required: set[str]) -> bool:
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is None:
+        return False
+    columns = {str(row["name"]) for row in db.execute(f"PRAGMA table_info({table})")}
+    return required.issubset(columns)
+
+
+def _commission_sql(db: sqlite3.Connection) -> tuple[str, str]:
+    """优先同账号详情佣金另存表，再回落到同账号 baiying_products。"""
+    db.create_function("valid_commission_rate", 1, _rate, deterministic=True)
+    columns = {"account_id", "product_id", "cos_ratio"}
+    joins: list[str] = []
+    rates: list[str] = []
+    for table, alias in (("baiying_account_commissions", "ac"), ("baiying_products", "b")):
+        if _has_table_columns(db, table, columns):
+            joins.append(
+                f"LEFT JOIN {table} {alias} ON {alias}.product_id=p.product_id AND {alias}.account_id=p.account_id"
+            )
+            rates.append(f"NULLIF(valid_commission_rate({alias}.cos_ratio), 0)")
+    expression = f"COALESCE({', '.join(rates)}, 0)" if rates else "0"
+    return expression, " ".join(joins)
+
+
+def _commission_rate_for(db: sqlite3.Connection, account_id: int, product_id: str) -> float:
+    commission, joins = _commission_sql(db)
+    row = db.execute(
+        f"SELECT {commission} FROM (SELECT ? AS account_id, ? AS product_id) p {joins}",
+        (account_id, str(product_id or "")),
+    ).fetchone()
+    return float(row[0])
+
+
 def _parameters(settings: dict[str, Any], commission_rate: float) -> dict[str, Any]:
     profile = _profile(settings)
     rate = commission_rate if settings["delivery_mode"] == COST_MODE else 0.0
@@ -380,20 +413,18 @@ def _date_issue(settings: dict[str, Any], day: date) -> str:
     return ""
 
 
-def save_settings(db: sqlite3.Connection, qc_id: int, budget: int, source: str,
-                  enabled: bool, long_running: bool, coupon: bool, aigc: bool,
-                  strategy: dict[str, Any] | None = None) -> dict[str, Any]:
+def _plan_setting_profile(budget: int, source: str, long_running: bool, coupon: bool, aigc: bool,
+                          strategy: dict[str, Any] | None) -> tuple[str, dict[str, Any]]:
     strategy = strategy or {}
     key = str(strategy.get("strategyKey") or "cost_custom")
-    activate = strategy.get("activateStrategy", True) is True
     if key not in STRATEGIES:
         raise ValueError("千川计划组合无效")
     mode, custom = STRATEGIES[key]
     review_before_publish = strategy.get("reviewBeforePublish") is True
     if review_before_publish and (not custom or source != "uploaded"):
         raise ValueError("审核后投放须使用智能优选加自选，且自选素材来源须为已上传视频")
-    if not 0 <= budget <= 10000000 or (activate and enabled and budget < 50):
-        raise ValueError("启用自动发布时须设置每账户日预算，至少 50 元")
+    if not 0 <= budget <= 10000000:
+        raise ValueError("每账户日预算须在 0 至 10000000 元之间")
     if custom and source not in CUSTOM_SOURCES:
         raise ValueError("视频来源无效")
     visibility = str(strategy.get("homeVisibility") or "") if custom else ""
@@ -409,34 +440,38 @@ def save_settings(db: sqlite3.Connection, qc_id: int, budget: int, source: str,
             raise ValueError("请选择投放开始和结束日期")
         if date.fromisoformat(start) < datetime.now(SCHEDULE_TZ).date() or date.fromisoformat(end) < date.fromisoformat(start):
             raise ValueError("投放起止日期无效，请选择从今天起的有效区间")
-    profile = {
+    return key, {
         "delivery_mode": mode, "video_source": source if custom else SMART_SOURCE,
         "daily_budget_yuan": budget, "long_running": int(long_running),
         "smart_coupon": int(coupon and mode == COST_MODE), "aigc_enabled": int(aigc),
         "delivery_start_date": start, "delivery_end_date": end, "home_visibility": visibility, "roi_override": roi,
         "review_before_publish": int(review_before_publish),
     }
-    db.commit()
-    db.execute("BEGIN IMMEDIATE")
-    with db:
-        previous = _settings(db, qc_id)
-        old_profile = _profile(previous)
-        profiles = json.loads(previous["strategy_profiles_json"])
-        profiles[_strategy_key(previous)] = old_profile
-        profiles[key] = profile
-        if activate and db.execute(
-            "SELECT 1 FROM qianchuan_plan_jobs WHERE qianchuan_account_id=? AND status='submitting' LIMIT 1", (qc_id,)
-        ).fetchone():
-            raise ValueError("该账户有计划正在提交，请等结果明确后再修改执行组合")
-        if not activate and key == _strategy_key(previous):
-            raise ValueError("当前执行组合，请用「保存并应用」更新")
-        selected = profile if activate else old_profile
-        auto = enabled if activate else bool(previous["enabled"])
-        activated_at = (
-            str(previous["activated_at"] or "") if previous["enabled"] and selected == old_profile
-            else now_text()
-        ) if auto else ""
-        db.execute("""INSERT INTO qianchuan_plan_settings
+
+
+def _write_plan_settings(db: sqlite3.Connection, qc_id: int, key: str, profile: dict[str, Any],
+                         *, activate: bool, enabled: bool | None) -> None:
+    previous = _settings(db, qc_id)
+    old_profile = _profile(previous)
+    current_key = _strategy_key(previous)
+    auto = enabled if activate and enabled is not None else bool(previous["enabled"])
+    if activate and auto and profile["daily_budget_yuan"] < 50:
+        raise ValueError("启用自动发布时须设置每账户日预算，至少 50 元")
+    if activate and db.execute(
+        "SELECT 1 FROM qianchuan_plan_jobs WHERE qianchuan_account_id=? AND status='submitting' LIMIT 1", (qc_id,)
+    ).fetchone():
+        raise ValueError("该账户有计划正在提交，请等结果明确后再修改执行组合")
+    if not activate and key == current_key:
+        raise ValueError("当前执行组合，请用「保存并应用」更新")
+    profiles = json.loads(previous["strategy_profiles_json"])
+    profiles[current_key] = old_profile
+    profiles[key] = profile
+    selected = profile if activate else old_profile
+    activated_at = (
+        str(previous["activated_at"] or "") if previous["enabled"] and selected == old_profile
+        else now_text()
+    ) if auto else ""
+    db.execute("""INSERT INTO qianchuan_plan_settings
             (qianchuan_account_id,enabled,daily_budget_yuan,video_source,delivery_mode,
              long_running,smart_coupon,aigc_enabled,delivery_start_date,delivery_end_date,
              home_visibility,roi_override,review_before_publish,strategy_profiles_json,activated_at,updated_at)
@@ -454,9 +489,60 @@ def save_settings(db: sqlite3.Connection, qc_id: int, budget: int, source: str,
              selected["long_running"], selected["smart_coupon"], selected["aigc_enabled"], selected["delivery_start_date"],
              selected["delivery_end_date"], selected["home_visibility"], selected["roi_override"], selected["review_before_publish"],
              json.dumps(profiles, ensure_ascii=False), activated_at, now_text()))
+
+
+def save_settings(db: sqlite3.Connection, qc_id: int, budget: int, source: str,
+                  enabled: bool, long_running: bool, coupon: bool, aigc: bool,
+                  strategy: dict[str, Any] | None = None) -> dict[str, Any]:
+    activate = (strategy or {}).get("activateStrategy", True) is True
+    key, profile = _plan_setting_profile(budget, source, long_running, coupon, aigc, strategy)
+    if activate and enabled and budget < 50:
+        raise ValueError("启用自动发布时须设置每账户日预算，至少 50 元")
+    db.commit()
+    db.execute("BEGIN IMMEDIATE")
+    with db:
+        _write_plan_settings(db, qc_id, key, profile, activate=activate, enabled=enabled)
         if activate:
             sync_schedules(db)
-    return _settings(db, qc_id)
+        return _settings(db, qc_id)
+
+
+def apply_batch_settings(db: sqlite3.Connection, targets: Any, budget: int, source: str,
+                         long_running: bool, coupon: bool, aigc: bool,
+                         strategy: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("请选择已绑定的千川账户")
+    key, profile = _plan_setting_profile(budget, source, long_running, coupon, aigc, strategy)
+    accounts: dict[int, str] = {}
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
+    with db:
+        for target in targets:
+            if not isinstance(target, dict):
+                raise ValueError("千川账户绑定参数无效")
+            account_id = target.get("accountId")
+            qc_id = target.get("qianchuanAccountId")
+            principal_id = target.get("principalAccountId")
+            advertiser = target.get("advertiserId")
+            if (any(type(identifier) is not int or identifier < 1 for identifier in (account_id, qc_id, principal_id))
+                    or not isinstance(advertiser, str) or not re.fullmatch(r"\d{8,20}", advertiser)):
+                raise ValueError("千川账户绑定参数无效")
+            try:
+                if _account_target_snapshot(db, account_id, qc_id, advertiser)[0] != principal_id:
+                    raise ValueError("主体千川账号已变化，请刷新后重新确认")
+            except ValueError as error:
+                raise ValueError(f"广告主 {advertiser}（抖音账号 {account_id}）：{error}") from error
+            accounts[qc_id] = advertiser
+        for qc_id, advertiser in accounts.items():
+            try:
+                _write_plan_settings(db, qc_id, key, profile, activate=True, enabled=None)
+            except (ValueError, sqlite3.Error) as error:
+                raise ValueError(f"广告主 {advertiser}：{error}") from error
+        schedules = sync_schedules(db, qc_ids=tuple(accounts))
+        return {
+            "ok": True, "appliedCount": len(accounts), "pausedSchedules": schedules["paused"],
+            "settings": [_settings(db, qc_id) for qc_id in accounts],
+        }
 
 
 def schedule_context(db: sqlite3.Connection, queue_id: int, qc_id: int) -> dict[str, Any]:
@@ -476,11 +562,7 @@ def schedule_context(db: sqlite3.Connection, queue_id: int, qc_id: int) -> dict[
     settings = _settings(db, qc_id)
     if not 50 <= int(settings["daily_budget_yuan"]) <= 10000000:
         raise ValueError("请先保存至少 50 元的日预算，再设置定时")
-    columns = {r["name"] for r in db.execute("PRAGMA table_info(baiying_products)")}
-    rate_row = (db.execute("SELECT cos_ratio FROM baiying_products WHERE account_id=? AND product_id=?",
-                          (row["account_id"], row["product_id"])).fetchone()
-                if {"account_id", "product_id", "cos_ratio"}.issubset(columns) else None)
-    params = _parameters(settings, _rate(rate_row["cos_ratio"]) if rate_row else 0)
+    params = _parameters(settings, _commission_rate_for(db, int(row["account_id"]), str(row["product_id"])))
     if params["delivery_mode"] == COST_MODE and not params["roi_target"]:
         raise ValueError("商品佣金率缺失或无效，不能确认定时预算与 ROI")
     if settings["video_source"] == "my_video" and not str(row["title"] or "").strip():
@@ -522,10 +604,12 @@ def _pause_schedule(db: sqlite3.Connection, row: sqlite3.Row, reason: str) -> No
                      "定时授权暂停，需重新确认", reason)
 
 
-def sync_schedules(db: sqlite3.Connection) -> dict[str, Any]:
+def sync_schedules(db: sqlite3.Connection, *, qc_ids: tuple[int, ...] = ()) -> dict[str, Any]:
     if not db.in_transaction:
         db.execute("BEGIN IMMEDIATE")
-    rows = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE schedule_state='scheduled' AND status='ready' AND submit_attempted=0").fetchall()
+    account_filter = f" AND qianchuan_account_id IN ({','.join('?' for _ in qc_ids)})" if qc_ids else ""
+    rows = db.execute("SELECT * FROM qianchuan_plan_jobs WHERE schedule_state='scheduled' AND status='ready' "
+                      "AND submit_attempted=0" + account_filter, qc_ids).fetchall()
     changed = 0
     for row in rows:
         reason = _schedule_problem(db, row)
@@ -680,15 +764,7 @@ def schedule_preflight(db: sqlite3.Connection, job_id: int) -> dict[str, Any]:
 def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
                     qianchuan_account_id: int = 0, before_publish_queue_id: int = 0) -> dict[str, Any]:
     """列出已发布且绑定目标千川账户的商品，并说明是否可手动建计划或设定到点自动创建。"""
-    has_products = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baiying_products'"
-    ).fetchone() is not None
-    product_columns = ({str(row["name"]) for row in db.execute("PRAGMA table_info(baiying_products)")}
-                       if has_products else set())
-    has_products = {"product_id", "account_id", "cos_ratio"}.issubset(product_columns)
-    commission = "b.cos_ratio" if has_products else "NULL"
-    commission_join = ("LEFT JOIN baiying_products b ON b.product_id=p.product_id AND b.account_id=p.account_id"
-                       if has_products else "")
+    commission, commission_join = _commission_sql(db)
     filters = ["p.platform_status='published'", "a.status='active'", "p.product_id<>''"]
     params: list[Any] = []
     if account_id:
@@ -817,14 +893,7 @@ def plan_candidates(db: sqlite3.Connection, account_id: int = 0,
 def create_manual_plan(db: sqlite3.Connection, publish_queue_id: int,
                        qianchuan_account_id: int) -> dict[str, Any]:
     """由千川计划工作区显式创建本地待发布任务；不触发平台提交。"""
-    has_products = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baiying_products'"
-    ).fetchone() is not None
-    product_columns = ({str(item["name"]) for item in db.execute("PRAGMA table_info(baiying_products)")}
-                       if has_products else set())
-    commission_column = "b.cos_ratio" if {"product_id", "account_id", "cos_ratio"}.issubset(product_columns) else "NULL"
-    commission_join = ("LEFT JOIN baiying_products b ON b.product_id=p.product_id AND b.account_id=p.account_id"
-                       if commission_column != "NULL" else "")
+    commission_column, commission_join = _commission_sql(db)
     row = db.execute(f"""SELECT p.id publish_queue_id,p.account_id,p.product_id,p.product_name,p.title,
         a.qianchuan_principal_id,
         q.id qianchuan_account_id,q.qc_id advertiser_id,{commission_column} commission_rate
@@ -1276,15 +1345,7 @@ def automatic_material_jobs(db: sqlite3.Connection) -> dict[str, Any]:
 
 def sync(db: sqlite3.Connection) -> dict[str, Any]:
     """仅为已发布作品、已配置预算且有可识别素材的商品生成一个任务。"""
-    has_baiying_products = db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='baiying_products'"
-    ).fetchone() is not None
-    if has_baiying_products:
-        columns = {str(column["name"]) for column in db.execute("PRAGMA table_info(baiying_products)")}
-        has_baiying_products = {"product_id", "account_id", "cos_ratio"}.issubset(columns)
-    commission_column = "b.cos_ratio" if has_baiying_products else "NULL"
-    commission_join = ("LEFT JOIN baiying_products b ON b.product_id=p.product_id "
-                       "AND b.account_id=p.account_id") if has_baiying_products else ""
+    commission_column, commission_join = _commission_sql(db)
     candidates = db.execute(f"""SELECT p.id publish_queue_id,p.account_id,p.product_id,
         p.product_name,p.title,a.qianchuan_principal_id principal_account_id,
         q.id qianchuan_account_id,q.qc_id advertiser_id,
@@ -1485,14 +1546,13 @@ def claim(db: sqlite3.Connection, job_id: int, expected_daily_budget_yuan: int =
         if issue:
             raise ValueError(issue)
         if params["delivery_mode"] == COST_MODE:
-            cache_columns = ({str(column["name"]) for column in db.execute("PRAGMA table_info(baiying_products)")}
-                             if db.execute("SELECT 1 FROM sqlite_master WHERE name='baiying_products'").fetchone()
-                             else set())
-            if not {"product_id", "account_id", "cos_ratio"}.issubset(cache_columns):
+            has_commission_store = (
+                _has_table_columns(db, "baiying_account_commissions", {"account_id", "product_id", "cos_ratio"})
+                or _has_table_columns(db, "baiying_products", {"account_id", "product_id", "cos_ratio"})
+            )
+            if not has_commission_store:
                 raise ValueError("百应佣金率缓存不可用，请先同步商品数据")
-            cached = db.execute("SELECT cos_ratio FROM baiying_products WHERE product_id=? AND account_id=?",
-                                (row["product_id"], row["account_id"])).fetchone()
-            current_rate = _rate(cached["cos_ratio"]) if cached else 0
+            current_rate = _commission_rate_for(db, int(row["account_id"]), str(row["product_id"]))
             if not current_rate:
                 raise ValueError("商品佣金率未就绪，无法计算控成本投放 ROI")
             if current_rate != params["commission_rate"] or _parameters(params, current_rate)["roi_target"] != params["roi_target"]:
@@ -2020,7 +2080,8 @@ def product_plan_logs(db: sqlite3.Connection, args: argparse.Namespace) -> dict[
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", type=Path, default=Path(DEFAULT_DB_PATH))
-    parser.add_argument("command", choices=["settings", "set-settings", "sync", "candidates", "create-manual", "jobs", "logs", "claim", "finish", "defer", "recover", "retry-blocked", "resolve-present", "resolve-absent", "sync-supplements", "supplement-jobs", "supplement-preflight", "set-supplement-enabled", "claim-supplement", "finish-supplement", "schedule-context", "save-schedule", "cancel-schedule", "sync-schedules", "schedule-preflight", "material-preflight", "release-preflight", "automatic-material-jobs", "pause-schedule"])
+    parser.add_argument("command", choices=["settings", "set-settings", "apply-batch-settings", "sync", "candidates", "create-manual", "jobs", "logs", "claim", "finish", "defer", "recover", "retry-blocked", "resolve-present", "resolve-absent", "sync-supplements", "supplement-jobs", "supplement-preflight", "set-supplement-enabled", "claim-supplement", "finish-supplement", "schedule-context", "save-schedule", "cancel-schedule", "sync-schedules", "schedule-preflight", "material-preflight", "release-preflight", "automatic-material-jobs", "pause-schedule"])
+    parser.add_argument("--binding-targets-json", default="[]")
     parser.add_argument("--scheduled-at", default="")
     parser.add_argument("--confirmation-json", default="{}")
     parser.add_argument("--expected-scheduled-at", default="")
@@ -2082,6 +2143,10 @@ def main() -> int:
                 result = {"ok": True, "settings": save_settings(db, args.qianchuan_account_id,
                     args.daily_budget_yuan, args.video_source, bool(args.enabled), bool(args.long_running),
                     bool(args.smart_coupon), bool(args.aigc_enabled), json.loads(args.strategy_json))}
+            elif args.command == "apply-batch-settings":
+                result = apply_batch_settings(db, json.loads(args.binding_targets_json), args.daily_budget_yuan,
+                    args.video_source, bool(args.long_running), bool(args.smart_coupon), bool(args.aigc_enabled),
+                    json.loads(args.strategy_json))
             elif args.command == "sync":
                 result = sync(db)
             elif args.command == "automatic-material-jobs":

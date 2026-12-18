@@ -152,7 +152,13 @@ try {
     $newPath = Resolve-LocalPath $InstallDir
     if ($Action -eq 'Prepare') {
         $oldPaths = @(@($OldUserDir, $OldMachineDir) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } |
-            ForEach-Object { Resolve-LocalPath $_ } | Select-Object -Unique)
+            ForEach-Object { Resolve-LocalPath $_ } | Select-Object -Unique |
+            Where-Object {
+                # 登记仍在但程序已被手动删除时，不做旧程序验证和备份。
+                # 非空目录（含隐藏文件）、非目录路径和显式便携目录仍按原规则核验。
+                -not (Test-Path -LiteralPath $_ -PathType Container) -or
+                $null -ne (Get-ChildItem -LiteralPath $_ -Force | Select-Object -First 1)
+            })
         if ((Test-Path -LiteralPath (Join-Path $newPath 'touguang-client.exe')) -and $oldPaths -notcontains $newPath) {
             throw '新安装目录内已有未登记的客户端。请选择新目录，并在便携目录一栏登记旧目录。'
         }

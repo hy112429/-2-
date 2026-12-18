@@ -105,29 +105,62 @@ const queryAccountName = ref('')
 const queryAccountSource = ref('')
 const queryDiagnosticId = ref<string>()
 const queryAccountDownloadPath = ref('')
-const queryQuota = ref(10)
+const quotaAccountId = ref<number | null>(null)
+const loadedQuotaAccountId = ref<number | null>(null)
+const quotaDraft = ref<number | ''>('')
+const quotaReading = ref(false)
+const quotaSaving = ref(false)
 const quotaNotice = ref('')
 const foundVideoUrls = computed(() => promotionVideos.value.map((video) => video.url))
 
-watch(queryAccountId, async (accountId) => {
+function isDownloadQuota(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 10 && value <= 500
+}
+
+const canSaveQuota = computed(() => quotaAccountId.value !== null &&
+  loadedQuotaAccountId.value === quotaAccountId.value && !batchAccountsBusy.value &&
+  !quotaReading.value && !quotaSaving.value && isDownloadQuota(quotaDraft.value))
+
+watch(quotaAccountId, async (accountId, _previous, onCleanup) => {
+  loadedQuotaAccountId.value = null
+  quotaDraft.value = ''
+  quotaNotice.value = ''
+  quotaReading.value = accountId !== null
   if (accountId === null) return
-  const result = await window.api.baiying.promotionQuota({ accountId })
-  if (result.ok && result.quota && queryAccountId.value === accountId) queryQuota.value = result.quota
-})
+  let current = true
+  onCleanup(() => { current = false })
+  try {
+    const result = await window.api.baiying.promotionQuota({ accountId })
+    if (!current) return
+    if (!result.ok || !isDownloadQuota(result.quota)) {
+      throw new Error(result.error ?? '读取下载额度失败')
+    }
+    quotaDraft.value = result.quota
+    loadedQuotaAccountId.value = accountId
+  } catch (cause) {
+    if (current) quotaNotice.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    if (current) quotaReading.value = false
+  }
+}, { flush: 'sync' })
 
 async function saveQueryQuota(): Promise<void> {
-  const accountId = queryAccountId.value
-  if (accountId === null) {
-    quotaNotice.value = '请先查询商品，让软件自动确定选品账号'
-    return
+  const accountId = quotaAccountId.value
+  const limit = quotaDraft.value
+  if (!canSaveQuota.value || accountId === null || !isDownloadQuota(limit)) return
+  quotaSaving.value = true
+  quotaNotice.value = ''
+  try {
+    const result = await window.api.baiying.promotionQuota({ accountId, limit })
+    if (!result.ok || !isDownloadQuota(result.quota)) throw new Error(result.error ?? '保存失败')
+    if (quotaAccountId.value === accountId) {
+      quotaNotice.value = `已为该账号保存每商品 ${result.quota} 条的下载额度`
+    }
+  } catch (cause) {
+    if (quotaAccountId.value === accountId) quotaNotice.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    quotaSaving.value = false
   }
-  const limit = Number(queryQuota.value)
-  if (!Number.isSafeInteger(limit) || limit < 10 || limit > 500) {
-    quotaNotice.value = '每账号下载额度必须是 10–500 条的整数'
-    return
-  }
-  const result = await window.api.baiying.promotionQuota({ accountId, limit })
-  quotaNotice.value = result.ok ? `已为该账号保存每商品 ${result.quota} 条的下载额度` : result.error ?? '保存失败'
 }
 
 function videoUrlsOf(product: CachedProduct): string[] {
@@ -256,7 +289,6 @@ async function search(): Promise<void> {
   queryAccountSource.value = ''
   queryDiagnosticId.value = undefined
   queryAccountDownloadPath.value = ''
-  quotaNotice.value = ''
   previewText.value = ''
   let diagnosticId: string | undefined
   let failureTitle = '商品视频搜索失败'
@@ -276,7 +308,6 @@ async function search(): Promise<void> {
     queryAccountName.value = result.accountName || `账号-${result.accountId}`
     queryAccountSource.value = result.accountSource || '选品记录'
     queryAccountDownloadPath.value = result.downloadPath || ''
-    if (Number.isSafeInteger(result.limit) && result.limit && result.limit >= 10) queryQuota.value = result.limit
     foundProduct.value = { ...product, account_id: result.accountId, commodity_id: result.commodityId ?? product.commodity_id }
     promotionVideos.value = result.videos ?? []
     promotionAvailable.value = result.available ?? promotionVideos.value.length
@@ -971,9 +1002,11 @@ async function loadBaiyingBatchAccounts(): Promise<void> {
     if (result.ok !== true) throw new Error(result.error ?? '读取百应采集账号失败')
     batchAccounts.value = result.accounts ?? []
     if (!batchAccounts.value.some((account) => account.id === batchAccountId.value)) batchAccountId.value = null
+    if (!batchAccounts.value.some((account) => account.id === quotaAccountId.value)) quotaAccountId.value = null
   } catch (cause) {
     batchAccounts.value = []
     batchAccountId.value = null
+    quotaAccountId.value = null
     batchSummary.value = `读取百应采集账号失败：${cause instanceof Error ? cause.message : String(cause)}`
   } finally {
     batchAccountsBusy.value = false
@@ -1566,14 +1599,21 @@ onBeforeUnmount(() => {
       <summary>账号额度与千川授权设置</summary>
     <div class="search-bar">
       <label class="fld">
-        <span class="fld-label">选品账号（自动匹配）</span>
-        <span class="input">{{ queryAccountId === null ? '查询商品后自动识别' : `${queryAccountName}（ID ${queryAccountId}）` }}</span>
+        <span class="fld-label">额度设置账号</span>
+        <select v-model.number="quotaAccountId" class="input" :disabled="batchAccountsBusy || quotaSaving">
+          <option :value="null">{{ batchAccountsBusy ? '正在读取账号…' : '请选择账号' }}</option>
+          <option v-for="account in batchAccounts" :key="account.id" :value="account.id">
+            {{ account.name }}（ID {{ account.id }}）
+          </option>
+        </select>
       </label>
       <label class="fld">
         <span class="fld-label">该账号每商品下载额度（10–500 条）</span>
-        <input v-model.number="queryQuota" class="input" type="number" min="10" max="500" step="1" :disabled="queryAccountId === null" />
+        <input v-model.number="quotaDraft" class="input" type="number" min="10" max="500" step="1"
+          :disabled="quotaAccountId === null || loadedQuotaAccountId !== quotaAccountId || quotaSaving" />
       </label>
-      <button class="btn" :disabled="queryAccountId === null" @click="saveQueryQuota">保存额度</button>
+      <button class="btn" :disabled="!canSaveQuota" @click="saveQueryQuota">{{ quotaSaving ? '正在保存…' : '保存额度' }}</button>
+      <p v-if="quotaReading" class="notice" role="status">正在读取该账号的下载额度…</p>
       <p v-if="quotaNotice" class="notice">{{ quotaNotice }}</p>
     </div>
 

@@ -72,7 +72,7 @@ const browser = {
   }> => ipcRenderer.invoke('browser:inspectAccountPages', toPlainIpcPayload(params)),
 
   /** 关闭当前账号的客户端专属 Chrome 窗口，保留 profile 与登录态。 */
-  closeAccount: (params: { accountId: number; profilePath?: string }): Promise<{ ok: boolean; closed: boolean }> =>
+  closeAccount: (params: { accountId: number; profilePath?: string }): Promise<{ ok: boolean; closed: boolean; preservedForDownload?: boolean }> =>
     ipcRenderer.invoke('browser:closeAccount', toPlainIpcPayload(params)),
 
   /** 只解析 profile 并校验自定义目录含 Default，不会启动 Chrome。 */
@@ -529,6 +529,13 @@ const qianchuan = {
     deliveryStartDate?: string; deliveryEndDate?: string; homeVisibility?: string
   }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:saveSettings', toPlainIpcPayload(params)),
+  applyBatchPlanSettings: (params: {
+    targets: Array<{ accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }>
+    dailyBudgetYuan: number; videoSource: string; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean
+    strategyKey: string; roiOverride: number | string; reviewBeforePublish: boolean
+    deliveryStartDate: string; deliveryEndDate: string; homeVisibility: string
+  }): Promise<Record<string, unknown>> =>
+    ipcRenderer.invoke('qianchuan:plan:applyBatchSettings', toPlainIpcPayload(params)),
   planJobs: (params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean; includeSupplementProgress?: boolean }): Promise<Record<string, unknown>> =>
     ipcRenderer.invoke('qianchuan:plan:jobs', toPlainIpcPayload(params)),
   planLogs: (params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number; productLogs?: boolean; publishQueueId?: number; keyword?: string; stage?: 'douyin' | 'download' | 'upload' | 'plan' }): Promise<Record<string, unknown>> =>

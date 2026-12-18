@@ -43,6 +43,33 @@ def resolve_ffmpeg(override: Optional[str] = None) -> str:
     return found
 
 
+def validate_detail_image(ffmpeg: str, image: Path) -> None:
+    with image.open("rb") as stream:
+        header = stream.read(512)
+    valid_header = (
+        header.startswith((b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a", b"BM",
+                           b"II*\x00", b"MM\x00*", b"\x00\x00\x01\x00", b"\x00\x00\x00\x0cjP  \r\n\x87\n",
+                           b"\xff\x0a", b"\x00\x00\x00\x0cJXL \r\n\x87\n", b"\x76\x2f\x31\x01"))
+        or (header.startswith(b"RIFF") and header[8:12] == b"WEBP")
+        or (header[4:8] == b"ftyp" and header[8:12] in (b"avif", b"avis", b"heic", b"heix", b"mif1", b"msf1"))
+        or (header[:2] in (b"P1", b"P2", b"P3", b"P4", b"P5", b"P6", b"P7") and header[2:3].isspace())
+        or (b"<svg" in header.lstrip().lower() and header.lstrip().startswith((b"<svg", b"<?xml")))
+    )
+    if not valid_header:
+        raise ValueError(f"INVALID_DETAIL_IMAGE：商品详情图 {image.name} 文件头无效，已跳过本商品")
+    # 只解码首帧，及时识别带正常文件头的损坏图片，不进入两轮长时间转码。
+    try:
+        result = subprocess.run(
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror", "-i", str(image),
+             "-frames:v", "1", "-an", "-f", "null", "-"],
+            capture_output=True, timeout=10,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise ValueError(f"INVALID_DETAIL_IMAGE：商品详情图 {image.name} 首帧核验超时") from error
+    if result.returncode != 0:
+        raise ValueError(f"INVALID_DETAIL_IMAGE：商品详情图 {image.name} 无法解码")
+
+
 def build_video(
     ffmpeg: str, images: list[Path], output: Path, width: int, height: int, *, aspect: str, percent: int,
 ) -> None:
@@ -140,6 +167,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         images = [path for path in images if path.is_file()][:5]
         if not images:
             raise ValueError("没有可用的商品详情图")
+        ffmpeg = resolve_ffmpeg(args.ffmpeg)
+        for image in images:
+            validate_detail_image(ffmpeg, image)
         source_count = len(images)
         # 百应部分商品只提供主图和白底图；按原顺序循环到 5 个画面，
         # 保持单画面 2 秒、成片约 10 秒的业务规格。
@@ -147,7 +177,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             images = [images[index % len(images)] for index in range(5)]
         output_dir = Path(args.output_dir).expanduser().resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
-        ffmpeg = resolve_ffmpeg(args.ffmpeg)
         vertical = output_dir / "商品详情图视频_9比16.mp4"
         square = output_dir / "商品详情图视频_1比1.mp4"
         emit_stage("生成 9:16 视频", 0)

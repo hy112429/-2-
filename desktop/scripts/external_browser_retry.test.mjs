@@ -23,7 +23,12 @@ const localRequire = (specifier) => {
 
 function loadBrowserModule(requireStub = localRequire, globals = {}) {
   const moduleValue = { exports: {} }
-  new Function('exports', 'require', 'module', ...Object.keys(globals), compiled)(
+  new Function('exports', 'require', 'module', ...Object.keys(globals), compiled + `
+    module.exports.occupyDownloadForTest = options => {
+      const key = canonicalProfilePath(resolveProfilePath(options, false));
+      productVideoProfiles.add(key);
+      return () => { productVideoProfiles.delete(key); deferredProductVideoClose.delete(key); };
+    };`)(
     moduleValue.exports, requireStub, moduleValue, ...Object.values(globals)
   )
   return moduleValue.exports
@@ -368,6 +373,112 @@ test('同一账号的重复关闭请求共用一次关闭，会话确认前禁�
     assert.deepEqual(await Promise.all([first, second]), [true, true])
   }
   assert.deepEqual(commands, [{ id: 1, method: 'Browser.close' }])
+})
+
+test('选择账号收尾时下载正在占用 profile，返回明确保留且不发送关闭命令', async () => {
+  const { client, options, commands, attempts } = browserCloseFixture({
+    onCloseCommand: fixture => { fixture.listening = false }
+  })
+  const release = client.occupyDownloadForTest(options)
+  assert.equal(await client.closeManagedAccountBrowser(options), 'download_active')
+  assert.equal(await client.closeAutomationLaunchedBrowser(options), false)
+  assert.deepEqual(attempts, [])
+  assert.deepEqual(commands, [])
+  release()
+  assert.equal(await client.closeManagedAccountBrowser(options), true)
+  assert.deepEqual(commands, [{ id: 1, method: 'Browser.close' }])
+})
+
+test('账号关窗 IPC 单独返回下载保留标志，不把没有退出的浏览器报为已关闭', async () => {
+  const login = await readFile(new URL('../src/main/login.ts', import.meta.url), 'utf8')
+  const start = login.indexOf("ipcMain.handle('browser:closeAccount'")
+  const end = login.indexOf("ipcMain.handle('browser:recoverHistoricalCart'", start)
+  assert.ok(start >= 0 && end > start)
+  const compile = ts.transpileModule(login.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  for (const [result, response] of [
+    ['download_active', { ok: true, closed: false, preservedForDownload: true }],
+    [true, { ok: true, closed: true }], [false, { ok: true, closed: false }]
+  ]) {
+    let handler
+    new Function('ipcMain', 'closeManagedAccountBrowser', compile)(
+      { handle: (_, fn) => { handler = fn } }, async options => {
+        assert.equal(options.profileKey, 'account-2')
+        return result
+      })
+    assert.deepEqual(await handler(null, { accountId: 2 }), response)
+  }
+})
+
+test('选品账号实际收尾仅在关闭未确认时停止后续账号，下载占用保留原结果', async () => {
+  const view = (await readFile(new URL('../src/renderer/src/components/SelectionSettingsView.vue', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  const start = view.indexOf('if (!keepBrowserOpenForLogin) {', view.indexOf('const runAccount = async'))
+  const end = view.indexOf('\n    }\n    let phaseAccounts', start)
+  assert.ok(start >= 0 && end > start)
+  const tail = ts.transpileModule(view.slice(start, end), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const closeAccount = new Function('fixture', `return (async () => {
+    const { window, account, context, task, accountOutcome, appendAccountLog, persist, manualPausePending } = fixture;
+    let browserCloseFailure = '', accountFailure = null;
+    const keepBrowserOpenForLogin = false;
+    ${tail}
+  })()`)
+  const utilsSource = await readFile(new URL('../src/renderer/src/utils/selection_batch.ts', import.meta.url), 'utf8')
+  const utils = { exports: {} }
+  new Function('exports', 'require', 'module', ts.transpileModule(utilsSource, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }
+  }).outputText)(utils.exports, () => ({ classifySelectionError: () => 'UNKNOWN' }), utils)
+  for (const [reply, expected] of [
+    [{ ok: true, closed: false, preservedForDownload: true }, true],
+    [{ ok: true, closed: true }, true],
+    [{ ok: true, closed: false }, false],
+    [{ ok: false, closed: false, preservedForDownload: true }, false]
+  ]) {
+    const calls = [], logs = [], saved = []
+    const accounts = [{ id: 1, name: '账号一', status: 'active' }, { id: 2, name: '账号二', status: 'active' }]
+    await utils.exports.runSequentialSelectionBatch(accounts, async account => {
+      calls.push(account.id)
+      return closeAccount({ account, context: {}, task: { state: 'needs_retry', stage: 'video_pending' },
+        accountOutcome: { status: '部分完成', continueBatch: true, message: '原缺额保留' },
+        appendAccountLog: async entry => logs.push(entry), persist: async patch => saved.push(patch),
+        manualPausePending: () => false,
+        window: { api: { browser: { closeAccount: async () => account.id === 1 ? reply : { ok: true, closed: true } } } }
+      })
+    }, () => {}, null, true)
+    assert.deepEqual(calls, expected ? [1, 2] : [1])
+    assert.equal(saved.length, expected ? 0 : 1)
+    if (reply.ok && reply.preservedForDownload) assert.equal(logs[0].code, 'INFO_ACCOUNT_BROWSER_DOWNLOAD_ACTIVE')
+    if (!expected) assert.equal(logs[0].code, 'ACCOUNT_BROWSER_CLOSE_FAILED')
+  }
+})
+
+test('登录重连必须确认旧窗口退出，下载占用时保持原预检结果', async () => {
+  const view = (await readFile(new URL('../src/renderer/src/components/SelectionSettingsView.vue', import.meta.url), 'utf8')).replace(/\r\n/g, '\n')
+  const start = view.indexOf('if (reconnectLoginCheckNeeded(blocked, switchFailure) && !manualPausePending()) {')
+  const end = view.indexOf('\n          if (manualPausePending()) {', start)
+  assert.ok(start >= 0 && end > start)
+  const reconnect = new Function('fixture', `return (async () => {
+    const { window, account, context, checkLoginTargets, appendAccountLog } = fixture;
+    const blocked = {}, target = {}, batchId = 'isolated', loginPreflight = { value: null };
+    const reconnectLoginCheckNeeded = () => true, manualPausePending = () => false;
+    const loginTargetsPassed = () => true, recordLoginAttempt = () => async () => {};
+    let waitingForLogin = true, switchFailure = { classification: 'ACCOUNT_SWITCH_DISCONNECT' };
+    ${view.slice(start, end)}
+    return { switchFailure, waitingForLogin };
+  })()`)
+  for (const [reply, shouldReconnect] of [
+    [{ ok: true, closed: false, preservedForDownload: true }, false],
+    [{ ok: true, closed: true }, true]
+  ]) {
+    let calls = 0
+    const result = await reconnect({ account: { id: 1 }, context: {}, appendAccountLog: async () => {},
+      window: { api: { browser: { closeAccount: async () => reply } } },
+      checkLoginTargets: async () => { calls++; return [{}] } })
+    assert.equal(calls, shouldReconnect ? 1 : 0)
+    assert.equal(result.waitingForLogin, !shouldReconnect)
+    assert.equal(Boolean(result.switchFailure), !shouldReconnect)
+  }
+  await assert.rejects(reconnect({ account: { id: 1 }, context: {}, appendAccountLog: async () => {},
+    window: { api: { browser: { closeAccount: async () => ({ ok: true, closed: false }) } } },
+    checkLoginTargets: () => assert.fail('旧浏览器退出未确认，不能重连') }), /未能确认旧浏览器关闭/)
 })
 
 

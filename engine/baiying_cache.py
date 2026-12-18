@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 from contextlib import contextmanager
@@ -68,6 +69,15 @@ CREATE TABLE IF NOT EXISTS baiying_products (
     video_urls_json TEXT,                        -- 商品全部视频直链 JSON 数组
     gallery_json TEXT,                           -- 百应商品详情图 URL 列表
     captured_at TEXT    NOT NULL                 -- 抓取时间（本地 ISO8601）
+);
+
+CREATE TABLE IF NOT EXISTS baiying_account_commissions (
+    account_id  INTEGER NOT NULL,                 -- 本机抖音账号 ID
+    product_id  TEXT    NOT NULL,                 -- 业务商品 ID
+    cos_ratio   REAL    NOT NULL,                 -- 该账号已核对的详情佣金率（%）
+    source      TEXT    NOT NULL DEFAULT '商品详情',
+    captured_at TEXT    NOT NULL,
+    PRIMARY KEY (account_id, product_id)
 );
 """
 
@@ -228,6 +238,47 @@ def upsert_product(
     return {"ok": True, "created": existing is None, "product": row_to_dict(row)}
 
 
+
+def upsert_account_commission(
+    db_path: Path,
+    account_id: int,
+    product_id: str,
+    cos_ratio: float,
+    source: str = "商品详情",
+) -> Dict[str, Any]:
+    """按抖音账号 + 商品 ID 另存已核对的详情佣金率，不改 baiying_products 覆盖规则。"""
+    if type(account_id) is not int or account_id < 1:
+        raise ValueError("account_id 无效")
+    product_id = str(product_id or "").strip()
+    if not re.fullmatch(r"\d{8,20}", product_id):
+        raise ValueError("product_id 无效")
+    try:
+        rate = float(cos_ratio)
+    except (TypeError, ValueError) as error:
+        raise ValueError("cos_ratio 无效") from error
+    if not (0 < rate <= 100):
+        raise ValueError("cos_ratio 须为 0 到 100 的有限正数")
+    source_text = str(source or "").strip() or "商品详情"
+    init_db(db_path)
+    with connect(db_path) as connection:
+        connection.execute(
+            "INSERT INTO baiying_account_commissions "
+            "(account_id, product_id, cos_ratio, source, captured_at) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(account_id, product_id) DO UPDATE SET "
+            "cos_ratio = excluded.cos_ratio, "
+            "source = excluded.source, "
+            "captured_at = excluded.captured_at",
+            (account_id, product_id, rate, source_text, now_text()),
+        )
+        row = connection.execute(
+            "SELECT * FROM baiying_account_commissions "
+            "WHERE account_id = ? AND product_id = ?",
+            (account_id, product_id),
+        ).fetchone()
+    return {"ok": True, "commission": row_to_dict(row)}
+
+
 def set_commodity(db_path: Path, product_id: str, commodity_id: str, account_id: Optional[int] = None) -> Dict[str, Any]:
     """补全/更新 product_id 对应的 commodity_id（推广ID），行不存在则建占位行。"""
     with connect(db_path) as connection:
@@ -310,6 +361,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_upsert.add_argument("--gallery-stdin", action="store_true", help="从 stdin 读取商品详情图 URL JSON 列表")
     p_upsert.add_argument("--detail-stdin", action="store_true", help="从 stdin 读取 {gallery, videoUrls} 商品详情数据")
 
+    p_account_commission = sub.add_parser(
+        "upsert-account-commission",
+        help="按抖音账号+商品ID另存已核对的详情佣金率",
+    )
+    p_account_commission.add_argument("--account-id", type=int, required=True)
+    p_account_commission.add_argument("--product-id", required=True)
+    p_account_commission.add_argument("--cos-ratio", type=float, required=True)
+    p_account_commission.add_argument("--source", default="商品详情")
+
     p_commodity = sub.add_parser("set-commodity", help="补全 product_id 的 commodity_id（推广ID）")
     p_commodity.add_argument("--product-id", required=True)
     p_commodity.add_argument("--commodity-id", required=True)
@@ -356,6 +416,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 gallery,
                 video_urls,
                 account_id,
+            )
+        elif args.command == "upsert-account-commission":
+            payload = upsert_account_commission(
+                db_path,
+                args.account_id,
+                args.product_id,
+                args.cos_ratio,
+                args.source,
             )
         elif args.command == "set-commodity":
             payload = set_commodity(db_path, args.product_id, args.commodity_id, args.account_id)

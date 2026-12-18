@@ -415,7 +415,7 @@ declare global {
           baiyingOpen: boolean
           creatorCenterOpen: boolean
         }>
-        closeAccount(params: { accountId: number; profilePath?: string }): Promise<{ ok: boolean; closed: boolean }>
+        closeAccount(params: { accountId: number; profilePath?: string }): Promise<{ ok: boolean; closed: boolean; preservedForDownload?: boolean }>
         validateProfilePath(options: { profileKey: string; profilePath?: string }): Promise<{ ok: boolean; path?: string; error?: string }>
         recoverHistoricalCart(params: {
           batchId: string
@@ -672,6 +672,12 @@ declare global {
           qianchuanAccountId: number; dailyBudgetYuan: number; videoSource: string; enabled: boolean; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean
           strategyKey?: string; activateStrategy?: boolean; roiOverride?: number | string; reviewBeforePublish?: boolean
           deliveryStartDate?: string; deliveryEndDate?: string; homeVisibility?: string
+        }): Promise<Record<string, unknown>>
+        applyBatchPlanSettings(params: {
+          targets: Array<{ accountId: number; qianchuanAccountId: number; principalAccountId: number; advertiserId: string }>
+          dailyBudgetYuan: number; videoSource: string; longRunning: boolean; smartCoupon: boolean; aigcEnabled: boolean
+          strategyKey: string; roiOverride: number | string; reviewBeforePublish: boolean
+          deliveryStartDate: string; deliveryEndDate: string; homeVisibility: string
         }): Promise<Record<string, unknown>>
         planJobs(params?: { qianchuanAccountId?: number; accountId?: number; status?: string; offset?: number; limit?: number; allRows?: boolean; includeSupplementProgress?: boolean }): Promise<Record<string, unknown>>
         planLogs(params?: { id?: number; qianchuanAccountId?: number; accountId?: number; status?: string; startDate?: string; endDate?: string; offset?: number; limit?: number; productLogs?: boolean; publishQueueId?: number; keyword?: string; stage?: 'douyin' | 'download' | 'upload' | 'plan' }): Promise<Record<string, unknown>>

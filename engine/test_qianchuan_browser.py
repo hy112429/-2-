@@ -8,7 +8,7 @@ import sqlite3
 import tempfile
 import types
 import unittest
-from contextlib import closing, contextmanager, ExitStack
+from contextlib import closing, contextmanager, ExitStack, redirect_stderr
 from io import StringIO
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -513,6 +513,141 @@ class QianchuanBrowserTests(unittest.TestCase):
         self.assertEqual(chosen,[])
         self.assertEqual(len(confirmed),1)
 
+    def test_batch_diagnostic_retains_initial_reselect_and_replacement_attempts(self):
+        original_save = qc._save_evidence
+        with upload_fixture(batch=True) as (options, chosen, confirmed), ExitStack() as stack:
+            fixture_choose = qc._choose_files.side_effect
+
+            def select_chunk(page, paths, timeout, mark_started):
+                method = fixture_choose(page, paths, timeout, mark_started)
+                qc._log_file_handoff_stage(handoff_path="file_input", step="set_input_files", result="ok", pathWritten=True)
+                return method
+
+            replacements = []
+            for job_id in range(101, 109):
+                path = options[0].asset_path.with_name(f"replacement-{job_id}.mp4")
+                path.write_bytes(b"isolated replacement")
+                replacements.append({"id": job_id, "filePath": str(path), "verificationName": f"TG-{job_id:024x}"})
+            stack.enter_context(patch.object(qc, "_save_evidence", original_save))
+            stack.enter_context(patch.object(qc, "_choose_files", side_effect=select_chunk))
+            stack.enter_context(patch.object(qc, "_wait_full_batch_round", side_effect=[{"two.mp4": "上传失败"}, {}, {}, {}]))
+            stack.enter_context(patch.object(qc, "_remove_rejected_upload_row"))
+            stack.enter_context(patch("qianchuan_upload.record_removed_transfer_failure", return_value={"outcome": "same_panel"}))
+            stack.enter_context(patch("qianchuan_upload.claim_upload_refills", return_value=replacements))
+            stderr = stack.enter_context(redirect_stderr(StringIO()))
+            result = qc.upload_material_batch(options, fill_to_ten=True)
+            records = json.loads(Path(result["diagnosticPath"]).read_text(encoding="utf-8"))["fileHandoffStages"]
+            self.assertEqual(records, [json.loads(line) for line in stderr.getvalue().splitlines()])
+            self.assertEqual([(r["attempt"], r["attemptKind"], r["jobIds"], r["assetCount"])
+                              for r in records if r["step"] == "attempt"], [
+                (1, "initial", [1, 2], 2),
+                (2, "reselect", [2], 1),
+                (3, "replacement", list(range(101, 109)), 8),
+            ])
+            self.assertEqual([(r["attempt"], r["jobIds"]) for r in records if r.get("pathWritten")], [
+                (1, [1, 2]), (2, [2]), (3, list(range(101, 109))),
+            ])
+            self.assertEqual([item.name for item in chosen],
+                             ["one.mp4", "two.mp4", "two.mp4", *[f"replacement-{job_id}.mp4" for job_id in range(101, 109)]])
+            self.assertEqual(confirmed, [True])
+            self.assertNotIn("fileHandoffStages", result)
+
+        with upload_fixture(batch=True) as (options, _, _), \
+             patch.object(qc, "_save_evidence", original_save), redirect_stderr(StringIO()):
+            result = qc.upload_material_batch(options)
+            records = json.loads(Path(result["diagnosticPath"]).read_text(encoding="utf-8"))["fileHandoffStages"]
+            self.assertEqual([(r["attempt"], r["jobIds"]) for r in records], [(1, [1, 2])])
+
+        original_choose_one = qc._choose_file
+        with upload_fixture() as (options, _, _), \
+             patch.object(qc, "_choose_file", original_choose_one), \
+             patch.object(qc, "_save_evidence", original_save), redirect_stderr(StringIO()):
+            result = qc.upload_material(options[0])
+            records = json.loads(Path(result["diagnosticPath"]).read_text(encoding="utf-8"))["fileHandoffStages"]
+            self.assertEqual(result["fileHandoffStages"], records)
+            self.assertEqual([(r["attempt"], r["attemptKind"], r["jobIds"]) for r in records], [(1, "initial", [1])])
+
+    def test_handoff_exception_and_upload_result_logs_keep_only_allowed_state(self):
+        original_save = qc._save_evidence
+        payload = r'Bearer secret-token {"Cookie":"secret-cookie"} D:\private-folder\secret.mp4'
+        file_input = MagicMock()
+        file_input.evaluate.return_value = True
+        file_input.set_input_files.side_effect = RuntimeError(payload)
+
+        def set_files(page, paths, timeout, before_write):
+            return qc._set_file_input_files(page, file_input, paths, timeout, before_write)
+
+        with upload_fixture(batch=True) as (options, _, confirmed), \
+             patch.object(qc, "_choose_files", side_effect=set_files), \
+             patch.object(qc, "_save_evidence", original_save), redirect_stderr(StringIO()) as stderr:
+            result = qc.upload_material_batch(options)
+            raw_diagnostic = Path(result["diagnosticPath"]).read_text(encoding="utf-8")
+            diagnostic = json.loads(raw_diagnostic)
+            records = [json.loads(line) for line in stderr.getvalue().splitlines()]
+            self.assertEqual(payload, result["reason"])
+            self.assertEqual(records, diagnostic["fileHandoffStages"])
+            self.assertEqual((records[-1]["step"], records[-1]["result"], records[-1]["pathWritten"]),
+                             ("set_input_files", "failed", False))
+            self.assertEqual([item["jobId"] for item in diagnostic["result"]["items"]], [1, 2])
+            for sensitive in ("secret-token", "secret-cookie", "private-folder", "secret.mp4", "one.mp4", "two.mp4"):
+                self.assertNotIn(sensitive, raw_diagnostic)
+                self.assertNotIn(sensitive, stderr.getvalue())
+            self.assertNotIn("reason", diagnostic["result"])
+            self.assertNotIn("reason", diagnostic["result"]["items"][0])
+            self.assertEqual(confirmed, [])
+
+    def test_windows_handoff_diagnostics_never_change_the_fallback_boundary(self):
+        with upload_fixture() as (options, _, _):
+            for replies, expected_reply, falls_back in (
+                ("NO_BROWSER\n", "NO_BROWSER", True),
+                ("READY\n", "NO_REPLY", False),
+                ("READY\nPATH_NOT_WRITTEN\n", "PATH_NOT_WRITTEN", False),
+                ("READY\nPRIVATE_DEBUG_TOKEN\n", "UNEXPECTED_REPLY", False),
+                ('READY\nBearer secret-token {"Cookie":"secret-cookie"}\n', "UNEXPECTED_REPLY", False),
+            ):
+                with self.subTest(expected_reply=expected_reply, falls_back=falls_back):
+                    helper = MagicMock(stdin=StringIO(), stdout=StringIO(replies))
+                    page, trigger, started = MagicMock(), MagicMock(), MagicMock()
+                    context_cdp = page.context.new_cdp_session.return_value
+                    browser_cdp = page.context.browser.new_browser_cdp_session.return_value
+                    browser_cdp.send.return_value = {"processInfo": [{"id": 321, "type": "browser"}]}
+                    context_cdp.send.return_value = {"node": {"nodeName": "INPUT", "attributes": ["type", "file"]}}
+                    trigger.click.side_effect = lambda **kwargs: (
+                        context_cdp.on.call_args.args[1]({"backendNodeId": 20}) if falls_back else None
+                    )
+                    log = qc._FileHandoffLog()
+                    token = qc._FILE_HANDOFF_LOG.set(log)
+                    try:
+                        with (
+                            patch.object(qc.sys, "platform", "win32"),
+                            patch.object(qc.subprocess, "CREATE_NO_WINDOW", 0, create=True),
+                            patch.object(qc.subprocess, "Popen", return_value=helper),
+                            redirect_stderr(StringIO()) as stderr,
+                        ):
+                            qc._begin_file_handoff_attempt(options, "initial")
+                            args = (page, trigger, [options[0].asset_path], started)
+                            if falls_back:
+                                self.assertEqual(qc._choose_files_from_upload_control(*args), "local_cdp")
+                                started.assert_called_once()
+                                page.context.new_cdp_session.assert_called_once_with(page)
+                                trigger.click.assert_called_once_with(timeout=5_000)
+                                phases = [r for r in log.stages if r["step"] == "helper_ready"]
+                                self.assertEqual(phases[0]["readyReply"], expected_reply)
+                            else:
+                                with self.assertRaisesRegex(qc.UploadStopped, "点击上传后未能核对") as error:
+                                    qc._choose_files_from_upload_control(*args)
+                                self.assertEqual(error.exception.stage, "file_input")
+                                started.assert_not_called()
+                                page.context.new_cdp_session.assert_not_called()
+                                trigger.click.assert_called_once_with(timeout=5_000, no_wait_after=True)
+                                self.assertEqual(log.stages[-1]["postClickReply"], expected_reply)
+                                self.assertTrue(log.stages[-1]["stopNoFallback"])
+                                self.assertFalse(log.stages[-1]["pathWritten"])
+                            for secret in ("PRIVATE_DEBUG_TOKEN", "secret-token", "secret-cookie", "one.mp4"):
+                                self.assertNotIn(secret, stderr.getvalue())
+                    finally:
+                        qc._FILE_HANDOFF_LOG.reset(token)
+
     def test_failure_with_page_saves_screenshot_and_diagnostic(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -520,10 +655,10 @@ class QianchuanBrowserTests(unittest.TestCase):
                                        root / "video.mp4", "视频素材", root / "evidence")
 
             class Page:
-                url = "https://qianchuan.jinritemai.com/dashboard"
+                url = "https://qianchuan.jinritemai.com/dashboard?token=private-url-token"
 
                 def title(self):
-                    return "巨量千川"
+                    return "private-page-title"
 
                 def evaluate(self, expression):
                     return "complete" if expression == "document.readyState" else {"buttons": [], "fileInputs": []}
@@ -531,9 +666,12 @@ class QianchuanBrowserTests(unittest.TestCase):
                 def screenshot(self, *, path, **_kwargs):
                     Path(path).write_bytes(b"screenshot")
 
-            result = qc._save_evidence(Page(), options, qc._result("failed", "未找到入口", "navigate", False))
+            result = qc._save_evidence(Page(), options, qc._result("failed", "未找到入口", "navigate", False),
+                                       "https://qianchuan.jinritemai.com/api?token=private-endpoint-token")
             self.assertTrue(Path(result["screenshotPath"]).is_file())
-            self.assertTrue(Path(result["diagnosticPath"]).is_file())
+            raw = Path(result["diagnosticPath"]).read_text(encoding="utf-8")
+            self.assertTrue(json.loads(raw)["responseObserved"])
+            self.assertNotIn("private-", raw)
 
 
 class QianchuanNoticeTests(unittest.TestCase):

@@ -8,7 +8,7 @@ import {
   commandManagedBrowser,
   inspectManagedBrowserPages,
   validateManagedProfilePath,
-  withManagedCollectorBrowser
+  withProductVideoBrowser, ProductVideoBrowserExitError
 } from './external_browser'
 import { getClientPaths, getDownloadDir } from './app-dirs'
 import { withCartDownloadSlot } from './cart_download_slots'
@@ -562,10 +562,15 @@ async function runCartVideoDownload(
         if (useOwnerCommodity) args.push('--commodity-id', ownerCommodityId)
         else if (ownerCommodityId) args.push('--fallback-commodity-id', ownerCommodityId)
         const lookupMode = useOwnerCommodity ? '使用已存推广 ID' : '由采集会话定位'
-        const outcome = await withCartCollector(() => withManagedCollectorBrowser(collector.options, () =>
+        const outcome = await withCartCollector(() => withProductVideoBrowser(collector.options, () =>
           runScript('baiying_promotion_videos.py', {
             internal: true, args, onEvent: () => undefined
-          }).promise
+          }).promise,
+          (result, reason, detail) => {
+            const message = `[浏览器回收] 加车后视频采集账号 ${collectorId}：${result}${reason ? '，' + reason : ''}${detail ? '，' + detail : ''}`
+            if (result === 'unconfirmed') console.warn(message)
+            else console.info(message)
+          }, 'cart'
         )).catch((error: unknown): ScriptOutcome => ({
           ok: false, error: error instanceof Error ? error.message : String(error)
         }))
@@ -915,7 +920,7 @@ export function registerBaiyingBatchIpc(): void {
             '--collector-account-id', String(accountId), '--diagnostics']
           if (savedPromotionId) args.push('--commodity-id', savedPromotionId)
           else if (owner?.commodityId) args.push('--fallback-commodity-id', owner.commodityId)
-          const outcome = await withCartCollector(() => withManagedCollectorBrowser(options, () =>
+          const outcome = await withCartCollector(() => withProductVideoBrowser(options, () =>
             runScript('baiying_promotion_videos.py', {
               args,
               onEvent: (event) => {
@@ -923,7 +928,8 @@ export function registerBaiyingBatchIpc(): void {
                   appendProductDownloadLog(accountLog, event.data as Record<string, unknown>)
                 }
               }
-            }).promise
+            }).promise,
+            (result, reason, detail) => appendProductDownloadLog(accountLog, { stage: 'account_window_cleanup', result, reason, detail })
           ))
           if (!outcome.ok || !outcome.result) throw new Error(outcome.error ?? '读取百应同款带货作品失败')
           const result = outcome.result as { ok?: boolean; productId?: string; commodityId?: string; videos?: unknown[]; available?: number }
@@ -966,6 +972,18 @@ export function registerBaiyingBatchIpc(): void {
           }
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
+          if (error instanceof ProductVideoBrowserExitError) {
+            failedStage = 'close_account_browser'
+            appendProductDownloadLog(accountLog, {
+              stage: 'account_window_cleanup', result: 'unconfirmed', reason: error.reason,
+              elapsedMs: Date.now() - attemptStartedAt
+            })
+            if (error.reason === 'exit_unconfirmed') {
+              failures.push(`账号-${accountId}：${reason}`)
+              continue
+            }
+            throw new Error(`账号“${account.name}”：${reason}`)
+          }
           appendProductDownloadLog(accountLog, {
             stage: 'account_lookup_failed', elapsedMs: Date.now() - attemptStartedAt,
             reason: /11001|限流|风控/i.test(reason) ? '平台限制'

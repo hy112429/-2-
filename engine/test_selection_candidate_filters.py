@@ -6,6 +6,7 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import closing
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock, patch
 
@@ -254,6 +255,65 @@ class SharedPoolQualificationTests(unittest.TestCase):
         open_page.assert_not_called()
         self.assertFalse(completed[0]["cartAttempted"])
         self.assertEqual(untouched, [candidate["productId"]])
+
+    def test_blocked_collector_share_is_filled_in_original_source(self):
+        rules = [
+            {"id": "h", "sourceKey": "hotSpot", "categoryPath": [], "target": 4},
+            {"id": "s", "sourceKey": "selectionSquare", "categoryPath": [], "target": 2},
+        ]
+        settings = {
+            "candidateCollectorAccountIds": [4, 5], "candidatePoolTarget": 6,
+            "candidateCollectorShareLimit": 60, "candidateCollectorSourceShares": True,
+            "candidatePoolMode": "quota", "candidatePoolQuotas": rules,
+        }
+        request = {
+            "target": 6, "collectorAccountIds": [4, 5], "collectorAccountId": 4,
+            "mode": "quota", "quotaRules": rules, "filterFingerprint": "fixture", "sourceState": {},
+        }
+
+        def candidate(index, rule="h", account=4, **extra):
+            return {
+                "productId": str(100000000 + index), "title": f"商品 {index}",
+                "quotaRuleId": rule, "sourceKey": "hotSpot" if rule == "h" else "selectionSquare",
+                "categoryStatus": "source_level", "sourceCategoryIds": ["1"],
+                "collectedByAccountId": account, **extra,
+            }
+
+        with TemporaryDirectory() as folder:
+            with closing(selection_recovery.connect(Path(folder) / "selection.db")) as connection:
+                selection_recovery.create_batch(connection, "fill", {
+                    "accounts": [{"id": 4, "name": "正常"}, {"id": 5, "name": "受阻"}],
+                    "settingsSnapshot": settings,
+                })
+
+                def save(*rows):
+                    return selection_recovery.save_candidate_pool(connection, "fill", {**request, "rows": list(rows)})
+
+                def collector_event(code):
+                    selection_recovery.append_run_log(connection, "fill", 0, {
+                        "stage": "采集账号状态", "code": code, "message": code, "detail": "collectorId=5",
+                    })
+
+                save(candidate(1), candidate(2), candidate(3, "s"), candidate(4, "s", account=5))
+                extra = candidate(5, fillsCollectorAccountId=5)
+                with self.assertRaisesRegex(ValueError, "受阻账号"):
+                    save(extra)
+                collector_event("WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED")
+                self.assertEqual(save(extra)["count"], 5)
+                with self.assertRaisesRegex(ValueError, "来源分配份额"):
+                    save(candidate(6, "s", fillsCollectorAccountId=5))
+                collector_event("INFO_CANDIDATE_COLLECTOR_PAGE_RECOVERED")
+                self.assertEqual(save(extra)["count"], 5)
+                with self.assertRaisesRegex(ValueError, "受阻账号"):
+                    save(candidate(6, fillsCollectorAccountId=5))
+                collector_event("WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED")
+                self.assertEqual(save(candidate(6, fillsCollectorAccountId=5))["status"], "ready")
+                pool = selection_recovery.recent_batch(connection)["payload"]["candidatePool"]
+                self.assertEqual(len(pool["rows"]), 6)
+                preserved = {row["productId"]: row for row in pool["rows"]}
+                self.assertEqual(preserved["100000004"]["collectedByAccountId"], 5)
+                self.assertEqual(preserved["100000005"]["collectedByAccountId"], 4)
+                self.assertEqual(preserved["100000005"]["fillsCollectorAccountId"], 5)
 
     def test_pool_save_requires_full_filter_evidence(self):
         product_id = "3856971732535607580"
@@ -1233,6 +1293,32 @@ class SelectionCandidateFilterTests(unittest.TestCase):
         self.assertEqual(seen, [2, 3, 4])
         self.assertEqual(results[0]["categoryTabNextOffset"], 5)
         self.assertEqual(results[0]["categoryTabTotal"], 6)
+
+    def test_slow_hotspot_timeout_moves_cursor_to_next_category(self):
+        tabs = [
+            {"index": index, "name": str(index), "categoryId": str(index + 1),
+             "categoryIds": [str(index + 1)], "status": "mapped", "selected": False}
+            for index in range(3)
+        ]
+
+        def read_source(page, source_key, tree, category_tab=None, settings=None):
+            if category_tab is None:
+                return set(), [], {"sourceCategoryTabs": tabs, "productCount": 0}
+            if category_tab["index"] == 0:
+                raise browser_cdp.HotspotCategoryListTimeout("等待列表刷新超时")
+            return set(), [], {"hotSpotCategoryVerification": {"emptyReason": "explicit_empty"}}
+
+        with patch.object(browser_cdp, "_read_priority_source_product_ids", side_effect=read_source):
+            _, _, results, _ = browser_cdp._collect_priority_source_ids(object(), self.settings(
+                categoryTree=[{"id": str(index + 1), "children": []} for index in range(3)],
+                sources={"hotSpotEnabled": True, "allianceRankEnabled": False, "priority": ["hotSpot"]},
+                excludedCategorySelection={"level1": [], "level2": [], "level3": []},
+                _candidatePoolSlowCollection=True,
+            ))
+        result = results[0]
+        self.assertEqual(result["deferredCategories"][0]["categoryIds"], ["1"])
+        self.assertGreater(result["categoryTabNextOffset"], 0)
+        self.assertNotIn("readError", result)
 
     def test_fatal_detail_state_stops_later_detail_reads(self):
         rows = [promotion_row(str(index), ("1", "201", "301"), None, 4.8) for index in range(1, 3)]

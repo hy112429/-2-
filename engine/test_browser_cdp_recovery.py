@@ -4,6 +4,8 @@
 import unittest
 import tempfile
 import re
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -972,6 +974,60 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         create.click.assert_called_once_with(timeout=5_000)
         direct.assert_not_called()
 
+    def test_baiying_creator_failed_transition_only_closes_owned_temporary_pages(self):
+        product_id = "3856431359086166056"
+        detail_url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL + "/merch-promoting"
+        cart_page = MagicMock(url=browser_cdp.BAIYING_SELECTION_CART_URL)
+        cart_page.is_closed.return_value = False
+
+        def popup(url, opener=cart_page):
+            page = MagicMock(url=url)
+            page.is_closed.return_value = False
+            page.opener.return_value = opener
+            page.evaluate.return_value = True
+            page.frames = []
+            return page
+
+        blank = popup("about:blank")
+        blank.close.side_effect = browser_cdp.PlaywrightError("页面已关闭")
+        detail = popup(f"{detail_url}?product_id={product_id}")
+        old_blank = popup("about:blank")
+        before_click_blank = popup("about:blank")
+        unrelated_blank = popup("about:blank", None)
+        nonempty_blank = popup("about:blank")
+        nonempty_blank.evaluate.return_value = False
+        other_detail = popup(f"{detail_url}?product_id=123")
+        unverified_detail = popup(detail_url)
+        protected_detail = popup(detail.url)
+        protected_detail.frames = [MagicMock(url="https://buyin.jinritemai.com/rc-verifycenter/nocaptcha")]
+        needs_attention = popup(detail.url)
+        waiting_draft = popup(browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+        preserved = [unrelated_blank, nonempty_blank, other_detail, unverified_detail,
+                     protected_detail, needs_attention, waiting_draft]
+        context = MagicMock(pages=[cart_page, old_blank])
+        create = MagicMock()
+        create.click.side_effect = lambda **_: context.pages.extend([blank, detail, *preserved])
+
+        def creator_actions(_dialog):
+            context.pages.append(before_click_blank)
+            return [create]
+
+        with (
+            patch.object(browser_cdp, "_visible_baiying_copy_dialog", return_value=MagicMock()),
+            patch.object(browser_cdp, "_baiying_dialog_creator_actions", side_effect=creator_actions),
+            patch.object(browser_cdp, "_page_requires_user_attention", side_effect=lambda page: page is needs_attention),
+            patch.object(browser_cdp, "_open_creator_directly") as direct,
+            patch.object(browser_cdp.time, "monotonic", side_effect=[0, 1, 2, 3, 33]),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "未确认本次投稿页.*新增页 10.*未上传视频"):
+                browser_cdp._open_creator_from_baiying(context, cart_page, product_id=product_id)
+        create.click.assert_called_once_with(timeout=5_000)
+        direct.assert_not_called()
+        blank.close.assert_called_once_with()
+        detail.close.assert_called_once_with()
+        for page in [cart_page, old_blank, before_click_blank, *preserved]:
+            page.close.assert_not_called()
+
     def test_baiying_creator_late_official_tabs_reopen_once_before_upload(self):
         for failure in (None, RuntimeError("官方投稿页也未正常打开")):
             with self.subTest(reopen_failed=failure is not None):
@@ -1017,11 +1073,12 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
     def test_reopened_creator_post_uploads_only_after_login_check(self):
         product_id = "3657286420504173317"
-        video_path = Path("recorded.mp4")
+        video_path = self._creator_preparation_video(product_id)
         product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
         command = {
             "accountId": 4, "queueId": 9001, "productId": product_id, "productName": "隔离验证商品",
             "productUrl": product_url, "description": "隔离验证简介", "publishMode": "prepare",
+            "videoPath": str(video_path),
         }
         for login_required in (False, True):
             with self.subTest(login_required=login_required):
@@ -1033,7 +1090,8 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 file_input = page.locator.return_value.nth.return_value
                 file_input.get_attribute.return_value = "video/mp4"
                 with (
-                    patch.object(browser_cdp, "_creator_verified_video_path", return_value=video_path),
+                    patch.object(browser_cdp, "transcribe_for_publish",
+                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
                     patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(cart_page, product_url)),
                     patch.object(browser_cdp, "_open_creator_from_baiying", return_value=page) as reopen,
                     patch.object(browser_cdp, "_discard_creator_unpublished_video_draft", return_value=False),
@@ -1043,6 +1101,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     expected = "尚未登录" if login_required else "已到新投稿表单"
                     with self.assertRaisesRegex(RuntimeError, expected):
                         browser_cdp.prepare_douyin_publish(context, command)
+                transcribe.assert_called_once_with(video_path, "")
                 reopen.assert_called_once()
                 if login_required:
                     bind_upload.assert_not_called()
@@ -1053,7 +1112,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
     def test_existing_creator_upload_stays_on_original_post_without_reopening(self):
         product_id = "3657286420504173317"
-        video_path = Path("recorded.mp4")
+        video_path = self._creator_preparation_video(product_id)
         product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
         context, page = MagicMock(), MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
         page.locator.return_value.count.return_value = 0
@@ -1061,9 +1120,11 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         command = {
             "accountId": 4, "queueId": 9001, "productId": product_id, "productName": "隔离验证商品",
             "productUrl": product_url, "description": "隔离验证简介", "resumeAfterUpload": True,
+            "videoPath": str(video_path),
         }
         with (
-            patch.object(browser_cdp, "_creator_verified_video_path", return_value=video_path),
+            patch.object(browser_cdp, "transcribe_for_publish",
+                         return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
             patch.object(browser_cdp, "_creator_page_for_uploaded_file", return_value=page),
             patch.object(browser_cdp, "_creator_upload_complete", return_value=(True, "可见视频预览")),
             patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(None, product_url)),
@@ -1074,11 +1135,302 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "已到原投稿表单"):
                 browser_cdp.prepare_douyin_publish(context, command)
+        transcribe.assert_called_once_with(video_path, "")
         form.assert_called_once_with(page)
         direct.assert_not_called()
         from_baiying.assert_not_called()
         bind_upload.assert_not_called()
         page.locator.return_value.set_input_files.assert_not_called()
+
+    def test_creator_reuse_requires_owned_published_management_page_for_same_account(self):
+        manage_url = "https://creator.douyin.com/creator-micro/content/manage"
+        for case in ("eligible", "manual", "wrong account", "same queue", "closed", "different page",
+                     "not management", "other host", "verification", "verification frame",
+                     "draft", "visible dialog", "unclear body", "submitted review", "no receipt"):
+            with self.subTest(case=case):
+                page = MagicMock(url=manage_url)
+                page.is_closed.return_value = case == "closed"
+                page.frames = [MagicMock(url="https://creator.douyin.com/verify-center")] if case == "verification frame" else []
+                page.get_by_role.return_value.count.return_value = int(case == "visible dialog")
+                page._touguang_publish_owned = case != "manual"
+                context = MagicMock(pages=[] if case == "different page" else [page, MagicMock(url=manage_url)])
+                if case == "not management":
+                    page.url = browser_cdp.DOUYIN_CREATOR_UPLOAD_URL
+                if case == "other host":
+                    page.url = "https://example.invalid/creator-micro/content/manage"
+                body = "作品管理"
+                if case == "draft":
+                    body += "你还有上次未发布的视频"
+                if case == "unclear body":
+                    body = "正在加载"
+                context._touguang_published_creator_page = None
+                if case != "no receipt":
+                    browser_cdp._record_creator_publication(
+                        context, page, 4, 9001, "submitted_review" if case == "submitted review" else "published"
+                    )
+                with (
+                    patch.object(browser_cdp, "_login_page_state",
+                                 return_value={"state": "verification_required" if case == "verification" else "unknown"}),
+                    patch.object(browser_cdp, "_read_login_page_snapshot", return_value=(page.url, body, None)),
+                ):
+                    result = browser_cdp._reusable_published_creator_page(
+                        context, context._touguang_published_creator_page, 5 if case == "wrong account" else 4,
+                        9001 if case == "same queue" else 9002,
+                    )
+                self.assertIs(result, page if case == "eligible" else None)
+                page.goto.assert_not_called()
+                page.close.assert_not_called()
+
+    def _creator_preparation_video(self, product_id: str) -> Path:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        video_path = Path(directory.name).resolve() / product_id / "next-task.mp4"
+        video_path.parent.mkdir()
+        video_path.write_bytes(b"placeholder for mocked transcription and upload")
+        return video_path
+
+    def test_creator_next_ordinary_preparation_reuses_published_tab_and_checks_new_upload(self):
+        product_id = "3657286420504173317"
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        video_path = self._creator_preparation_video(product_id)
+        manage_url = "https://creator.douyin.com/creator-micro/content/manage"
+        for cached_link in (False, True):
+            with self.subTest(cached_link=cached_link):
+                cart_page, page = MagicMock(), MagicMock(url=manage_url)
+                context = MagicMock(pages=[page])
+                page._touguang_publish_owned = True
+                page.is_closed.return_value = False
+                page.frames = []
+                page.get_by_role.return_value.count.return_value = 0
+                page.goto.side_effect = lambda url, **_: setattr(page, "url", url)
+                page.locator.return_value.inner_text.return_value = ""
+                page.locator.return_value.count.side_effect = [0, 1]
+                file_input = page.locator.return_value.nth.return_value
+                file_input.get_attribute.return_value = "video/mp4"
+                browser_cdp._record_creator_publication(context, page, 4, 9001, "published")
+                command = {
+                    "accountId": 4, "queueId": 9002, "productId": product_id, "productName": "第二个商品",
+                    "productUrl": product_url, "description": "第二个任务", "publishMode": "prepare",
+                    "selectionSettingsDbPath": str(video_path.parent / "isolated-only.sqlite"),
+                    "videoPath": str(video_path),
+                }
+                with (
+                    patch.object(browser_cdp, "transcribe_for_publish",
+                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
+                    patch.object(browser_cdp, "_login_page_state", return_value={"state": "unknown"}),
+                    patch.object(browser_cdp, "_read_login_page_snapshot", return_value=(manage_url, "作品管理", None)),
+                    patch.object(browser_cdp, "task_verified_promotion_url",
+                                 side_effect=[product_url] if cached_link else ["", product_url]) as verify_link,
+                    patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(cart_page, product_url)) as copy_link,
+                    patch.object(browser_cdp, "_dismiss_baiying_copy_dialog") as dismiss,
+                    patch.object(browser_cdp, "_open_creator_from_baiying") as from_baiying,
+                    patch.object(browser_cdp, "_creator_verified_video_path",
+                                 wraps=browser_cdp._creator_verified_video_path) as verify_file,
+                    patch.object(browser_cdp, "_discard_creator_unpublished_video_draft", return_value=False) as check_draft,
+                    patch.object(browser_cdp, "_bind_creator_upload_file") as bind_upload,
+                    patch.object(browser_cdp, "_creator_description_field", side_effect=RuntimeError("已到第二条投稿表单")),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "已到第二条投稿表单"):
+                        browser_cdp.prepare_douyin_publish(context, command)
+                self.assertEqual(verify_link.call_count, 1 if cached_link else 2)
+                self.assertEqual(verify_link.call_args.args[1:], (9002, 4, product_id, video_path))
+                self.assertEqual(copy_link.call_count, 0 if cached_link else 1)
+                self.assertEqual(dismiss.call_count, 0 if cached_link else 1)
+                transcribe.assert_called_once_with(video_path, "")
+                self.assertEqual(verify_file.call_count, 2)
+                check_draft.assert_called_once_with(page, preserve_existing=True)
+                bind_upload.assert_called_once_with(page, file_input, (4, 9002, product_id, video_path))
+                file_input.set_input_files.assert_called_once_with(str(video_path), timeout=30_000)
+                page.goto.assert_called_once_with(
+                    browser_cdp.DOUYIN_CREATOR_UPLOAD_URL, wait_until="commit", timeout=45_000
+                )
+                context.new_page.assert_not_called()
+                from_baiying.assert_not_called()
+                self.assertIsNone(context._touguang_published_creator_page)
+
+    def test_creator_fresh_retry_and_draft_preservation_keep_original_entry(self):
+        product_id = "3657286420504173317"
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        video_path = self._creator_preparation_video(product_id)
+        for options in ({"forceFreshPage": True}, {"preserveExistingDraft": True}):
+            with self.subTest(options=options):
+                context = MagicMock()
+                command = {
+                    "accountId": 4, "queueId": 9002, "productId": product_id, "productName": "商品",
+                    "productUrl": product_url, "description": "简介", "publishMode": "prepare",
+                    "selectionSettingsDbPath": str(video_path.parent / "isolated-only.sqlite"),
+                    "videoPath": str(video_path), **options,
+                }
+                with (
+                    patch.object(browser_cdp, "transcribe_for_publish",
+                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
+                    patch.object(browser_cdp, "task_verified_promotion_url", return_value=product_url),
+                    patch.object(browser_cdp, "_reusable_published_creator_page") as reuse,
+                    patch.object(browser_cdp, "_open_creator_directly", side_effect=RuntimeError("原入口")) as direct,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "原入口"):
+                        browser_cdp.prepare_douyin_publish(context, command)
+                transcribe.assert_called_once_with(video_path, "")
+                reuse.assert_not_called()
+                direct.assert_called_once_with(context)
+
+    def test_creator_fresh_entry_retires_only_safe_published_management_tabs(self):
+        url = "https://creator.douyin.com/creator-micro/content/manage"
+        pages = {name: MagicMock(url=url) for name in (
+            "safe", "user", "draft", "verification", "dialog", "other_account", "unpublished", "current",
+        )}
+        context = MagicMock(pages=list(pages.values()))
+        context._touguang_published_creator_page = (pages["safe"], 4, 9000)
+        for name, page in pages.items():
+            page.is_closed.return_value = False
+            page.frames = []
+            page.get_by_role.return_value.count.return_value = int(name == "dialog")
+            page.get_by_role.return_value.nth.return_value.is_visible.return_value = True
+            page._touguang_publish_owned = name != "user"
+            page._touguang_published_creator_receipt = (page, 5 if name == "other_account" else 4, 9000)
+        pages["unpublished"]._touguang_published_creator_receipt = None
+        pages["unpublished"].url = browser_cdp.DOUYIN_CREATOR_UPLOAD_URL
+        pages["current"]._touguang_published_creator_receipt = None
+        bodies = {page: "作品管理" for page in pages.values()}
+        bodies[pages["draft"]] += "你还有上次未发布的视频"
+        product_id = "3657286420504173317"
+        video_path = self._creator_preparation_video(product_id)
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        command = {"accountId": 4, "queueId": 9002, "productId": product_id,
+                   "productName": "普通商品", "description": "普通商品",
+                   "videoPath": str(video_path), "productUrl": product_url, "forceFreshPage": True,
+                   "selectionSettingsDbPath": str(video_path.parent / "isolated-only.sqlite")}
+        with (
+            patch.object(browser_cdp, "transcribe_for_publish", return_value=[(0.5, 2.0, "普通商品。")]),
+            patch.object(browser_cdp, "task_verified_promotion_url", return_value=product_url),
+            patch.object(browser_cdp, "_login_page_state", side_effect=lambda page, _: {
+                "state": "verification_required" if page is pages["verification"] else "unknown"}),
+            patch.object(browser_cdp, "_read_login_page_snapshot", side_effect=lambda page: (page.url, bodies[page], None)),
+            patch.object(browser_cdp, "_open_creator_directly", side_effect=RuntimeError("原入口")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "原入口"):
+                browser_cdp.prepare_douyin_publish(context, command)
+            pages["safe"].close.assert_called_once()
+            self.assertIsNone(context._touguang_published_creator_page)
+            for name, page in pages.items():
+                if name != "safe":
+                    page.close.assert_not_called()
+            browser_cdp._record_creator_publication(context, pages["current"], 4, 9002, "published")
+            self.assertEqual(context._touguang_published_creator_page, (pages["current"], 4, 9002))
+            self.assertEqual(pages["draft"]._touguang_published_creator_receipt, (pages["draft"], 4, 9000))
+            bodies[pages["draft"]] = "作品管理"
+            browser_cdp._retire_published_creator_pages(context, 4, 9003, keep=pages["current"])
+            pages["draft"].close.assert_called_once()
+            pages["current"].close.assert_not_called()
+
+    def test_creator_failed_reuse_navigation_keeps_receipt_until_successful_transition(self):
+        product_id = "3657286420504173317"
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        video_path = self._creator_preparation_video(product_id)
+        url = "https://creator.douyin.com/creator-micro/content/manage"
+        page = MagicMock(url=url, _touguang_publish_owned=True)
+        page.is_closed.return_value = False
+        page.frames = []
+        page.get_by_role.return_value.count.return_value = 0
+        page.goto.side_effect = RuntimeError("跳转失败")
+        context = MagicMock(pages=[page])
+        browser_cdp._record_creator_publication(context, page, 4, 9001, "published")
+        command = {"accountId": 4, "queueId": 9002, "productId": product_id, "productName": "普通商品",
+                   "description": "普通商品", "productUrl": product_url, "videoPath": str(video_path),
+                   "publishMode": "prepare", "selectionSettingsDbPath": str(video_path.parent / "isolated-only.sqlite")}
+        with (
+            patch.object(browser_cdp, "transcribe_for_publish", return_value=[(0.5, 2.0, "普通商品。")]),
+            patch.object(browser_cdp, "task_verified_promotion_url", return_value=product_url),
+            patch.object(browser_cdp, "_login_page_state", return_value={"state": "unknown"}),
+            patch.object(browser_cdp, "_read_login_page_snapshot", return_value=(url, "作品管理", None)),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "跳转失败"):
+                browser_cdp.prepare_douyin_publish(context, command)
+            self.assertEqual(context._touguang_published_creator_page, (page, 4, 9001))
+            page.close.side_effect = browser_cdp.PlaywrightError("关闭失败")
+            with patch("builtins.print") as report:
+                browser_cdp._retire_published_creator_pages(context, 4, 9002)
+            report.assert_called_once()
+            self.assertIn("关闭失败", report.call_args.args[0])
+            self.assertEqual(context._touguang_published_creator_page, (page, 4, 9001))
+            context.new_page.assert_not_called()
+
+    def test_creator_efficacy_review_stops_before_any_post_page_or_file_selection(self):
+        product_id = "3657286420504173317"
+        video_path = self._creator_preparation_video(product_id)
+        page = MagicMock(url="https://creator.douyin.com/creator-micro/content/manage")
+        page._touguang_publish_owned = True
+        context = MagicMock(pages=[page])
+        browser_cdp._record_creator_publication(context, page, 4, 9001, "published")
+        previous_publication = context._touguang_published_creator_page
+        command = {
+            "accountId": 4, "queueId": 9002, "productId": product_id, "productName": "竹柏",
+            "productUrl": f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}",
+            "description": "竹柏盆栽", "publishMode": "prepare", "videoPath": str(video_path),
+        }
+        spoken_line = "还能驱赶房间的蚊虫"
+        with (
+            patch.object(browser_cdp, "transcribe_for_publish", return_value=[(1.25, 3.5, spoken_line)]) as transcribe,
+            patch.object(browser_cdp, "_copy_baiying_product_link") as copy_link,
+            patch.object(browser_cdp, "_reusable_published_creator_page") as reuse,
+            patch.object(browser_cdp, "_open_creator_from_baiying") as from_baiying,
+            patch.object(browser_cdp, "_open_creator_directly") as direct,
+            patch.object(browser_cdp, "_bind_creator_upload_file") as bind_upload,
+        ):
+            result = browser_cdp.prepare_douyin_publish(context, command)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["classification"], "CREATOR_SPOKEN_EFFICACY_REVIEW")
+        self.assertIs(result["submissionAttempted"], False)
+        self.assertIn(spoken_line, result["error"])
+        self.assertIn("00:00:01.250 至 00:00:03.500", result["error"])
+        self.assertIs(context._touguang_published_creator_page, previous_publication)
+        transcribe.assert_called_once_with(video_path, "")
+        for action in (copy_link, reuse, from_baiying, direct, bind_upload, context.new_page, page.goto):
+            action.assert_not_called()
+        page.locator.assert_not_called()
+
+    def test_creator_submit_registers_reuse_only_after_published_receipt(self):
+        product_id = "3657286420504173317"
+        video_path = self._creator_preparation_video(product_id)
+        product_url = f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}"
+        command = {
+            "accountId": 4, "queueId": 9001, "productId": product_id, "productName": "商品名称",
+            "productUrl": product_url, "description": "简介", "videoPath": str(video_path),
+        }
+        for status in ("published", "submitted_review", "uncertain"):
+            with self.subTest(status=status):
+                page = MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+                page._touguang_publish_owned = True
+                context = MagicMock(pages=[page])
+                prior_receipt = (MagicMock(), 4, 9000)
+                context._touguang_published_creator_page = prior_receipt
+                with (
+                    patch.object(browser_cdp, "transcribe_for_publish",
+                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
+                    patch.object(browser_cdp, "_creator_page_for_uploaded_file", return_value=page),
+                    patch.object(browser_cdp, "_creator_publication_title", return_value="商品名称"),
+                    patch.object(browser_cdp, "_creator_description_field", return_value=MagicMock()),
+                    patch.object(browser_cdp, "_creator_work_title_field", return_value=MagicMock()),
+                    patch.object(browser_cdp, "_creator_text_value", side_effect=["简介", "商品名称"]),
+                    patch.object(browser_cdp, "_creator_text_limit", return_value=30),
+                    patch.object(browser_cdp, "_creator_upload_complete", return_value=(True, "")),
+                    patch.object(browser_cdp, "_require_creator_linked_product"),
+                    patch.object(browser_cdp, "_creator_product_short_title", return_value="短标题"),
+                    patch.object(browser_cdp, "_creator_card_short_title", return_value="短标题"),
+                    patch.object(browser_cdp, "_ensure_creator_radio"),
+                    patch.object(browser_cdp, "_require_creator_bound_upload"),
+                    patch.object(browser_cdp, "_publish_creator_post", return_value=(status, "回执")) as submit,
+                ):
+                    if status == "uncertain":
+                        submit.side_effect = browser_cdp.PublishSubmissionError("提交结果不明", True)
+                        with self.assertRaisesRegex(RuntimeError, "提交结果不明"):
+                            browser_cdp.submit_douyin_publish(context, command)
+                    else:
+                        self.assertEqual(browser_cdp.submit_douyin_publish(context, command)["platformStatus"], status)
+                transcribe.assert_called_once_with(video_path, "")
+                expected = (page, 4, 9001) if status == "published" else prior_receipt
+                self.assertEqual(context._touguang_published_creator_page, expected)
+                context.new_page.assert_not_called()
 
     def test_baiying_creator_jump_reuses_only_new_creator_home_page(self):
         cart_page = MagicMock()
@@ -1093,6 +1445,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         new_home_page = MagicMock()
         new_home_page.url = "https://creator.douyin.com/creator-micro/home"
         new_home_page.is_closed.return_value = False
+        new_home_page.opener.return_value = cart_page
         context = MagicMock()
         context.pages = [cart_page, old_post_page]
         create = MagicMock()
@@ -1107,6 +1460,8 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         self.assertIs(result, new_home_page)
         create.click.assert_called_once_with(timeout=5_000)
         direct.assert_called_once_with(context, new_home_page)
+        self.assertIs(new_home_page._touguang_publish_owned, True)
+        self.assertIsNot(old_post_page._touguang_publish_owned, True)
         old_post_page.bring_to_front.assert_not_called()
 
     def test_baiying_parallel_library_tab_allows_only_exact_upload_transition(self):
@@ -2799,6 +3154,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             "manual_verification": "<h1>开票服务升级了</h1>",
             "click_failed": "<h1>开票服务升级了</h1>",
             "not_closed": "<h1>开票服务升级了</h1>",
+            "reused_dialog": "<h1>开票服务升级了</h1>",
         }
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(executable_path=str(chrome), headless=True)
@@ -2810,6 +3166,9 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                             verification = '<div id="verification" role="dialog">请完成安全验证</div>'
                             html = fixture.replace("HEADING", heading).replace("DESTINATION", square)
                             html = html.replace("VERIFICATION", verification if mode == "manual_verification" else "")
+                            if mode == "reused_dialog":
+                                html = html.replace("document.querySelector('#prompt').hidden = true",
+                                                    "document.querySelector('#prompt').replaceChildren(); document.querySelector('#prompt').style.pointerEvents = 'none'")
                             if mode == "delayed":
                                 html = html.replace('id="selection"', 'id="selection" hidden')
                                 html = html.replace('id="prompt"', 'id="prompt" hidden')
@@ -5136,13 +5495,14 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
 
 
 class BaiyingPoolDetailNavigationTests(unittest.TestCase):
-    def run_pool_selection(self, context, candidates, checkpoint=None, *, settings=None, download_path=""):
+    def run_pool_selection(self, context, candidates, checkpoint=None, *, settings=None, download_path="", stop_after_cart=False):
         return run_selection_command(None, context, {
             "accountId": 1,
             "settings": {"_visibleSourcesOnly": True, "_poolConsumerOnly": True, **(settings or {})},
             "candidateSnapshot": candidates,
             "selectedIndexes": [candidate["cardIndex"] for candidate in candidates],
             "downloadPath": download_path,
+            "stopAfterCart": stop_after_cart,
         }, checkpoint=checkpoint)
 
     def test_pool_preview_does_not_visit_product_or_start_cart(self):
@@ -5171,7 +5531,9 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
             operation.assert_not_called()
 
     def test_saved_promotion_id_opens_exact_detail_without_search(self):
-        candidate = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品"}
+        candidate = {"cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品",
+                     "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+                     "capturedAt": browser_cdp.datetime.now(browser_cdp.timezone.utc).isoformat()}
         context = MagicMock()
         context.browser = MagicMock(spec=browser_cdp.Browser)
         page = MagicMock()
@@ -5181,9 +5543,13 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
                 patch.object(browser_cdp, "_read_baiying_decision_detail", return_value=(payload, "")) as read_detail, \
                 patch.object(browser_cdp, "_cache_detail_payload"), \
                 patch.object(browser_cdp, "_search_pool_product_on_account") as search, \
+                patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list, \
                 patch.object(browser_cdp, "execute_selected_candidates", return_value=[]) as execute_cart:
-            self.run_pool_selection(context, [candidate])
+            self.run_pool_selection(context, [candidate], stop_after_cart=True)
 
+        read_list.assert_not_called()
+        self.assertTrue(execute_cart.call_args.kwargs["stop_after_cart"])
+        self.assertTrue(execute_cart.call_args.kwargs["analyze_before_cart"])
         create_page.assert_called_once_with(context, context.browser)
         search.assert_not_called()
         opened_page, url, product_id, promotion_id = read_detail.call_args.args
@@ -5265,7 +5631,7 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
         pages[0].close.assert_not_called()
         pages[1].close.assert_called_once()
 
-    def test_strict_list_trend_skips_missing_or_stale_evidence_before_opening_detail(self):
+    def test_strict_list_trend_rejects_missing_or_stale_evidence_after_opening_detail(self):
         now = browser_cdp.datetime.now(browser_cdp.timezone.utc)
         for source, captured_at in (("selectionSquare", now), ("allianceRank", now - browser_cdp.timedelta(days=2))):
             with self.subTest(source=source):
@@ -5275,14 +5641,20 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
                 }
                 if source == "allianceRank":
                     candidate.update(trendKnown=True, trendStatus="rising", trendRising=True, trendPoints=30, trendSlope=3)
+                page = MagicMock()
                 with (
-                    patch.object(browser_cdp, "_open_baiying_decision_page") as open_detail,
+                    patch.object(browser_cdp, "_open_baiying_decision_page", return_value=(page, {})) as open_detail,
+                    patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+                    patch.object(browser_cdp, "_search_pool_product_on_account") as search,
                     patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
                 ):
                     result = self.run_pool_selection(
                         MagicMock(), [candidate], settings={"_poolSharedSettings": {"trendPreference": "只选上升"}},
                     )
-                open_detail.assert_not_called()
+                open_detail.assert_called_once()
+                self.assertEqual(open_detail.call_args.args[1]["productId"], candidate["productId"])
+                read_list.assert_not_called()
+                search.assert_not_called()
                 execute_cart.assert_not_called()
                 item, = result["completed"]
                 self.assertTrue(item["skipped"])
@@ -5291,243 +5663,289 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
                 self.assertEqual(item["thresholdReasons"], ["缺少可核验的销量走势"])
                 self.assertEqual(result["preCartUntouchedProductIds"], [candidate["productId"]])
 
-    def test_list_cart_click_and_readback_without_a_decision_page(self):
-        product_id = "9000000001"
-        promotion_id = "8000000001"
-        for source, response_received, cart_confirmed, has_images in (
-            ("selectionSquare", True, True, True), ("allianceRank", True, True, True),
-            ("allianceRank", False, True, True), ("selectionSquare", False, False, True),
-            ("selectionSquare", True, True, False),
-        ):
-            with self.subTest(source=source, response_received=response_received, cart_confirmed=cart_confirmed,
-                              has_images=has_images):
-                candidate = {
-                    "cardIndex": 0, "productId": product_id, "commodityId": promotion_id, "title": "测试商品",
-                    "sourceKey": source, "sourceCategoryIds": ["1"],
-                    "capturedAt": browser_cdp.datetime.now(browser_cdp.timezone.utc).isoformat(),
-                    "dataMetrics": {"commissionRate": 40, "salesCount": 800, "monthlySales": 800},
-                }
-                live_row = {
-                    "product_id": product_id, "promotion_id": promotion_id,
-                    "base_model": {"promotion_info": {"cos_info": {"cos_ratio": 18}},
-                                   "product_info": {"name": "测试商品", "main_img": {
-                                       "url_list": ["https://example.invalid/product.jpg"] if has_images else [],
-                                   }}},
-                }
-                context = MagicMock()
-                context.browser = MagicMock(spec=browser_cdp.Browser)
-                image = context.request.get.return_value
-                image.ok = True
-                image.headers = {"content-type": "image/jpeg"}
-                image.body.return_value = b"fixture image bytes"
-                page = FakePage({})
-                page.url = (browser_cdp.BAIYING_SELECTION_SQUARE_SOURCE[1] if source == "selectionSquare"
-                            else browser_cdp.BAIYING_PRIORITY_SOURCES["allianceRank"][1])
-                page.is_closed = MagicMock(return_value=False)
-                page.close = MagicMock()
-                card = MagicMock()
-                card.inner_text.return_value = ""
-                button = MagicMock()
-                title = MagicMock()
-
-                def click_add(**_kwargs):
-                    if not response_received:
-                        raise RuntimeError("本次写入回执丢失")
-                    response = MagicMock()
-                    response.url = "https://buyin.jinritemai.com/selection_cart_pc_api/card/m_add_card"
-                    response.json.return_value = {"code": 0, "msg": "加车成功"}
-                    for callback in list(page.listeners["response"]):
-                        callback(response)
-
-                button.click.side_effect = click_add
-                checkpoint = MagicMock()
-                with (
-                    tempfile.TemporaryDirectory() as download_path,
-                    patch.object(browser_cdp, "_create_background_page", return_value=page),
-                    patch.object(browser_cdp, "_read_pool_cart_source_rows", return_value={product_id: live_row}) as read_list,
-                    patch.object(browser_cdp, "_require_pool_list_cart_access"),
-                    patch.object(browser_cdp, "_ensure_priority_source_candidate_visible", return_value=True),
-                    patch.object(browser_cdp, "_search_pool_product_on_account") as search_list,
-                    patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
-                    patch.object(browser_cdp, "_locate_candidate_card", return_value=(title, card)),
-                    patch.object(browser_cdp, "_candidate_card_product_ids", return_value=[product_id]),
-                    patch.object(browser_cdp, "_candidate_source_category_satisfies_general_exclusions", return_value=True),
-                    patch.object(browser_cdp, "_locate_alliance_row_add_cart_control", return_value=(button, "本行加车")),
-                    patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
-                    patch.object(browser_cdp, "_confirm_baiying_cart_product",
-                                 side_effect=None if cart_confirmed else RuntimeError("选品车未确认"),
-                                 return_value=(MagicMock(), "同账号选品车查到唯一商品")) as readback,
-                    patch.object(browser_cdp, "_click_candidate_detail_target") as asset_detail,
-                ):
-                    result = self.run_pool_selection(
-                        context, [candidate], checkpoint=checkpoint, download_path=download_path,
-                        settings={"thresholds": {"commissionRate": 10}},
-                    )
-
-                decision.assert_not_called()
-                asset_detail.assert_not_called()
-                search_list.assert_not_called()
-                read_list.assert_called_once()
-                self.assertEqual(read_list.call_args.args[1], (source, ("1",)))
-                button.click.assert_called_once()
-                readback.assert_called_once_with(context, product_id, "测试商品", progress=None, single_query=True)
-                item, = result["completed"]
-                self.assertEqual(item["cartAdded"], cart_confirmed)
-                self.assertTrue(item["cartAttempted"])
-                self.assertEqual(item["cartPath"], "listVerifiedCart")
-                phases = [call.args[0]["phase"] for call in checkpoint.call_args_list]
-                self.assertEqual(phases, ["ready", "started", "attempting", "confirmed", "finished"] if cart_confirmed
-                                 else ["ready", "started", "attempting", "finished"])
-                if cart_confirmed:
-                    self.assertEqual(item["dataMetrics"]["commissionRate"], 18)
-                    if has_images:
-                        self.assertIn("列表商品图已回收", item["status"])
-                        context.request.get.assert_called_once_with("https://example.invalid/product.jpg", timeout=30_000)
-                    else:
-                        self.assertIn("已保留素材缺额", item["status"])
-                        context.request.get.assert_not_called()
-                else:
-                    context.request.get.assert_not_called()
-                    self.assertEqual(result["preCartUntouchedProductIds"], [])
-
-    def test_list_cart_uses_real_chrome_dom_without_search_or_detail_offline(self):
-        chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
-        if not chrome.is_file():
-            self.skipTest("本机没有可用于隔离 DOM 测试的 Chrome")
-
-        product_id = "9000000001"
-        promotion_id = "8000000001"
-        site = browser_cdp.BAIYING_SELECTION_SQUARE_SOURCE[1]
-        fixture = """
-            <div class="searchInput__input"><input role="combobox"></div>
-            <article class="kol-product-card" data-product-id="9000000002">
-              <span>测试商品</span><button class="add-cart">加选品车</button>
-            </article>
-            <article class="kol-product-card" data-product-id="9000000001">
-              <span>测试商品</span><button class="add-cart">加选品车</button>
-            </article>
-            <script>
-              document.querySelector('input').addEventListener('keydown', event => {
-                if (event.key === 'Enter') fetch('/fixture/material_list', {
-                  method: 'POST', headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify({search_text: event.target.value})
-                });
-              });
-              document.querySelectorAll('article button').forEach(button => {
-                button.onclick = () => fetch('/selection_cart_pc_api/card/m_add_card', {
-                  method: 'POST', headers: {'Content-Type': 'application/json'},
-                  body: JSON.stringify({product_id: button.parentElement.dataset.productId})
-                });
-              });
-            </script>
-        """
-        row = {
-            "product_id": product_id, "promotion_id": promotion_id,
-            "base_model": {"promotion_info": {"cos_info": {"cos_ratio": 18}},
-                           "product_info": {"main_img": {"url_list": ["https://example.invalid/list.jpg"]}}},
-        }
-        observed = []
-
-        def fixture_response(route):
-            request = route.request
-            if request.url == site:
-                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=fixture)
-            elif request.url.endswith("/fixture/material_list"):
-                observed.append(("unexpected search", request.post_data_json["search_text"]))
-                route.abort()
-            elif request.url.endswith("/selection_cart_pc_api/card/m_add_card"):
-                observed.append(("click", request.post_data_json["product_id"]))
-                route.fulfill(json={"code": 0, "msg": "加车成功"})
-            else:
-                route.abort()
-
+    def test_stale_list_metrics_do_not_replace_required_detail_or_list_metrics(self):
         candidate = {
-            "cardIndex": 0, "productId": product_id, "commodityId": promotion_id, "title": "测试商品",
+            "cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品",
             "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
-            "capturedAt": browser_cdp.datetime.now(browser_cdp.timezone.utc).isoformat(),
+            "capturedAt": (browser_cdp.datetime.now(browser_cdp.timezone.utc) - browser_cdp.timedelta(days=2)).isoformat(),
+            "dataMetrics": {"salesCount": 900, "monthlySales": 900, "commissionRate": 30},
         }
-        with sync_playwright() as playwright, tempfile.TemporaryDirectory() as download_path:
-            browser = playwright.chromium.launch(executable_path=str(chrome), headless=True)
-            try:
-                context = browser.new_context(service_workers="block")
-                context.route("**/*", fixture_response)
-                page = context.new_page()
-                page.goto(site)
-                image = MagicMock(ok=True, headers={"content-type": "image/jpeg"})
-                image.body.return_value = b"fixture image bytes"
+        cases = (
+            ({"commissionRate": 15}, {"name": "测试商品"}, "缺少有效佣金率实测数据"),
+            ({"commissionRate": 15}, {"commission_rate": 8}, "低于设定"),
+            ({"salesCount": 100}, {"month_sale": 900}, "缺少销量实测数据"),
+            ({"commissionRate": 15}, {"commission_rate": 20}, None),
+        )
+        for thresholds, product_base, expected in cases:
+            with self.subTest(thresholds=thresholds, product_base=product_base):
+                page = MagicMock()
+                page.locator.return_value.inner_text.return_value = "测试商品"
+                payload = {"data": {"product_id": candidate["productId"], "model": {
+                    "product": {"product_base": product_base},
+                }}}
                 with (
-                    patch.object(type(context.request), "get", return_value=image),
-                    patch.object(browser_cdp, "_create_background_page", return_value=page),
-                    patch.object(browser_cdp, "_apply_one_category_and_collect_candidates", return_value={}) as apply_category,
-                    patch.object(browser_cdp, "_get_cached_material_list", return_value={"data": {"summary_promotions": [row]}}),
-                    patch.object(browser_cdp, "_scroll_selection_square_rows", return_value=([], [], False)),
-                    patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
+                    patch.object(browser_cdp, "_open_baiying_decision_page", return_value=(page, payload)) as open_detail,
+                    patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+                    patch.object(browser_cdp, "_locate_baiying_decision_add_cart_control",
+                                 return_value=(None, "隔离用例无加车控件")) as cart_button,
+                    patch.object(browser_cdp, "_cart_control_failure_result", return_value={
+                        "productId": candidate["productId"], "cartAdded": False, "cartAttempted": False, "skipped": True,
+                    }) as record_control_failure,
+                    patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
                     patch.object(browser_cdp, "_search_pool_product_on_account") as search,
-                    patch.object(browser_cdp, "_confirm_baiying_cart_product",
-                                 return_value=(page, "同账号选品车查到唯一商品")) as readback,
                 ):
                     result = self.run_pool_selection(
-                        context, [candidate], settings={"thresholds": {"commissionRate": 10}}, download_path=download_path,
+                        MagicMock(), [candidate], settings={"thresholds": thresholds, "commissionRateRule": "minimum"},
+                        stop_after_cart=True,
                     )
-                decision.assert_not_called()
+                open_detail.assert_called_once()
+                read_list.assert_not_called()
                 search.assert_not_called()
-                self.assertFalse(apply_category.call_args.kwargs["allow_search"])
-                readback.assert_called_once_with(context, product_id, "测试商品", progress=None, single_query=True)
-            finally:
-                browser.close()
-        self.assertEqual(observed, [("click", product_id)])
+                item, = result["completed"]
+                if expected is None:
+                    cart_button.assert_called_once_with(page)
+                    self.assertEqual(record_control_failure.call_args.args[1]["dataMetrics"]["commissionRate"], 20)
+                else:
+                    cart_button.assert_not_called()
+                    self.assertIn(expected, item["status"])
+                self.assertFalse(item["cartAttempted"])
+                self.assertTrue(item["skipped"])
+                self.assertEqual(result["preCartUntouchedProductIds"], [candidate["productId"]])
+
+    def test_stale_candidate_detail_with_wrong_product_response_never_reaches_cart(self):
+        candidate = {
+            "cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+        }
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        response = MagicMock(status=200)
+        response.url = "https://buyin.jinritemai.com/pack_detail?product_id=9000000001&commodity_id=8000000001"
+        response.request.url = response.url
+        response.json.return_value = {"data": {"product_id": "9000000009"}}
+
+        def open_detail(url, **_kwargs):
+            page.url = url
+            page.on.call_args.args[1](response)
+            return None
+
+        page.goto.side_effect = open_detail
+        with (
+            patch.object(browser_cdp, "_create_background_page", return_value=page),
+            patch.object(browser_cdp, "_visible_baiying_prompt", return_value=("", "")),
+            patch.object(browser_cdp, "_search_pool_product_on_account") as search,
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
+        ):
+            result = self.run_pool_selection(context, [candidate])
+        page.goto.assert_called_once()
+        self.assertIn("commodity_id=8000000001", page.goto.call_args.args[0])
+        search.assert_not_called()
+        read_list.assert_not_called()
+        execute_cart.assert_not_called()
+        item, = result["completed"]
+        self.assertIn("响应商品 ID 不一致", item["status"])
+        self.assertFalse(item["cartAttempted"])
+
+    def test_source_candidate_without_promotion_id_searches_then_opens_detail(self):
+        # 有来源但无推广 ID：按商品 ID 搜索一次后直达详情，不读同来源当前列表。
+        candidate = {
+            "cardIndex": 0, "productId": "9000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+            "capturedAt": (browser_cdp.datetime.now(browser_cdp.timezone.utc) - browser_cdp.timedelta(days=2)).isoformat(),
+        }
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "about:blank"
+        payload = {"data": {"product_id": candidate["productId"]}}
+
+        def open_square(work_page, **_kwargs):
+            work_page.url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL
+            return work_page
+
+        with (
+            patch.object(browser_cdp, "_create_background_page", return_value=page),
+            patch.object(browser_cdp, "_navigate_to_baiying_selection_library", side_effect=open_square) as navigate,
+            patch.object(browser_cdp, "_search_pool_product_on_account", return_value=("8000000001", "")) as search,
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_read_baiying_decision_detail", return_value=(payload, "")) as read_detail,
+            patch.object(browser_cdp, "_cache_detail_payload"),
+            patch.object(browser_cdp, "execute_selected_candidates", return_value=[]) as execute_cart,
+        ):
+            self.run_pool_selection(context, [candidate], stop_after_cart=True)
+
+        read_list.assert_not_called()
+        navigate.assert_called_once()
+        search.assert_called_once_with(page, candidate["productId"])
+        self.assertIn("commodity_id=8000000001", read_detail.call_args.args[1])
+        self.assertTrue(execute_cart.call_args.kwargs["analyze_before_cart"])
+
+    def test_missing_promotion_id_search_failure_skips_without_list(self):
+        candidate = {
+            "cardIndex": 0, "productId": "9000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+        }
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL
+        with (
+            patch.object(browser_cdp, "_create_background_page", return_value=page),
+            patch.object(browser_cdp, "_search_pool_product_on_account",
+                         return_value=("", "百应搜索结果未返回当前商品的可核验推广 ID")) as search,
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
+            patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
+        ):
+            result = self.run_pool_selection(context, [candidate])
+        read_list.assert_not_called()
+        search.assert_called_once()
+        decision.assert_not_called()
+        execute_cart.assert_not_called()
+        item, = result["completed"]
+        self.assertTrue(item["skipped"])
+        self.assertFalse(item["cartAttempted"])
+        self.assertIn("缺少推广 ID", item["status"])
+
+    def test_unconfirmed_cart_only_reads_cart_by_product_id(self):
+        # 曾点加车未确认：只回读选品车；成功后若有推广 ID 再开详情，绝不回列表。
+        product_id = "9000000001"
+        candidate = {
+            "cardIndex": 0, "productId": product_id, "commodityId": "8000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+            "cartAttempted": True, "cartAdded": False,
+        }
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        with (
+            patch.object(browser_cdp, "_confirm_baiying_cart_product",
+                         return_value=(MagicMock(), "同账号选品车查到唯一商品")) as readback,
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_search_pool_product_on_account") as search,
+            patch.object(browser_cdp, "_open_baiying_decision_page", return_value=(page, {})) as decision,
+            patch.object(browser_cdp, "execute_selected_candidates",
+                         return_value=[{"productId": product_id, "cartAdded": True, "cartAttempted": True}]) as execute_cart,
+        ):
+            result = self.run_pool_selection(context, [candidate])
+        read_list.assert_not_called()
+        search.assert_not_called()
+        readback.assert_called_once_with(context, product_id, "测试商品", progress=None, single_query=True)
+        decision.assert_called_once()
+        self.assertFalse(execute_cart.call_args.kwargs["analyze_before_cart"])
+        self.assertTrue(result["completed"][0]["cartAdded"])
+
+    def test_unconfirmed_cart_readback_failure_skips_without_reclick_or_list(self):
+        candidate = {
+            "cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+            "cartAttempted": True, "cartAdded": False,
+        }
+        with (
+            patch.object(browser_cdp, "_confirm_baiying_cart_product", side_effect=RuntimeError("选品车未确认")),
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
+            patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
+        ):
+            result = self.run_pool_selection(MagicMock(), [candidate])
+        read_list.assert_not_called()
+        decision.assert_not_called()
+        execute_cart.assert_not_called()
+        item, = result["completed"]
+        self.assertTrue(item["cartAttempted"])
+        self.assertFalse(item["cartAdded"])
+        self.assertIn("同账号选品车未确认原加车结果", item["status"])
+
+    def test_confirmed_cart_opens_detail_without_list_or_cart_reread(self):
+        product_id = "9000000001"
+        candidate = {
+            "cardIndex": 0, "productId": product_id, "commodityId": "8000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+            "cartAdded": True, "cartAttempted": True,
+        }
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        with (
+            patch.object(browser_cdp, "_confirm_baiying_cart_product") as readback,
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_search_pool_product_on_account") as search,
+            patch.object(browser_cdp, "_open_baiying_decision_page", return_value=(page, {})) as decision,
+            patch.object(browser_cdp, "execute_selected_candidates",
+                         return_value=[{"productId": product_id, "cartAdded": True, "cartAttempted": True}]) as execute_cart,
+        ):
+            result = self.run_pool_selection(context, [candidate])
+        readback.assert_not_called()
+        read_list.assert_not_called()
+        search.assert_not_called()
+        decision.assert_called_once()
+        self.assertFalse(execute_cart.call_args.kwargs["analyze_before_cart"])
+        self.assertTrue(result["completed"][0]["cartAdded"])
+
+    def test_confirmed_cart_missing_promotion_id_skips_without_list(self):
+        product_id = "9000000001"
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = browser_cdp.BAIYING_SELECTION_LIBRARY_URL
+        command = {
+            "accountId": 1, "recoverExistingCart": True, "refreshCandidatesById": True,
+            "settings": {"_visibleSourcesOnly": True, "_poolConsumerOnly": True},
+            "candidateSnapshot": [{
+                "cardIndex": 0, "productId": product_id, "title": "测试商品", "sourceKey": "selectionSquare",
+                "sourceCategoryIds": ["1"], "cartAdded": True, "cartAttempted": True,
+            }],
+            "selectedIndexes": [0],
+        }
+        with (
+            patch.object(browser_cdp, "_create_background_page", return_value=page),
+            patch.object(browser_cdp, "_search_pool_product_on_account", return_value=("", "未搜到")) as search,
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
+            patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
+        ):
+            result = run_selection_command(None, MagicMock(), command)
+        read_list.assert_not_called()
+        search.assert_called_once()
+        decision.assert_not_called()
+        execute_cart.assert_not_called()
         item, = result["completed"]
         self.assertTrue(item["cartAdded"])
-        self.assertEqual(item["cartPath"], "listVerifiedCart")
+        self.assertIn("缺少推广 ID", item["status"])
 
-    def test_list_cart_requires_current_commission_exact_row_and_unique_control(self):
-        product_id = "9000000001"
-        for commission, visible_ids, has_control, expected_reason in (
-            (None, [product_id], True, "实际佣金"),
-            (4, [product_id], True, "佣金率"),
-            (18, ["9000000002"], True, "商品 ID"),
-            (18, [product_id, "9000000002"], True, "商品 ID"),
-            (18, [product_id], False, "没有加车按钮"),
+    def test_retry_with_saved_promotion_id_opens_detail_not_list(self):
+        # 重试场景：即使曾有列表失败记录，有推广 ID 仍直达详情。
+        candidate = {
+            "cardIndex": 0, "productId": "9000000001", "commodityId": "8000000001", "title": "测试商品",
+            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
+            "capturedAt": (browser_cdp.datetime.now(browser_cdp.timezone.utc) - browser_cdp.timedelta(days=2)).isoformat(),
+            "status": "本轮列表核验未通过，未点击加车：同来源同类目的当前列表未取得唯一商品行",
+            "skipReason": "POOL_LIST_CART_UNAVAILABLE",
+        }
+        context = MagicMock()
+        context.browser = MagicMock(spec=browser_cdp.Browser)
+        page = MagicMock()
+        page.is_closed.return_value = False
+        payload = {"data": {"product_id": candidate["productId"]}}
+        with (
+            patch.object(browser_cdp, "_create_background_page", return_value=page),
+            patch.object(browser_cdp, "_read_pool_cart_source_rows") as read_list,
+            patch.object(browser_cdp, "_search_pool_product_on_account") as search,
+            patch.object(browser_cdp, "_read_baiying_decision_detail", return_value=(payload, "")) as read_detail,
+            patch.object(browser_cdp, "_cache_detail_payload"),
+            patch.object(browser_cdp, "execute_selected_candidates", return_value=[]) as execute_cart,
         ):
-            with self.subTest(commission=commission, visible_ids=visible_ids, has_control=has_control):
-                candidate = {
-                    "cardIndex": 0, "productId": product_id, "commodityId": "8000000001", "title": "测试商品",
-                    "sourceKey": "allianceRank", "sourceCategoryIds": ["1"],
-                    "capturedAt": browser_cdp.datetime.now(browser_cdp.timezone.utc).isoformat(),
-                    "dataMetrics": {"commissionRate": 50},
-                }
-                list_page = MagicMock(url=browser_cdp.BAIYING_PRIORITY_SOURCES["allianceRank"][1])
-                list_page.is_closed.return_value = False
-                context = MagicMock()
-                card = MagicMock()
-                card.inner_text.return_value = ""
-                button = MagicMock()
-                rows = {product_id: {
-                    "product_id": product_id, "promotion_id": "8000000001",
-                    "base_model": {"promotion_info": {"cos_info": {"cos_ratio": commission}}},
-                }}
-                with (
-                    patch.object(browser_cdp, "_create_background_page", return_value=list_page),
-                    patch.object(browser_cdp, "_read_pool_cart_source_rows", return_value=rows),
-                    patch.object(browser_cdp, "_require_pool_list_cart_access"),
-                    patch.object(browser_cdp, "_ensure_priority_source_candidate_visible", return_value=True),
-                    patch.object(browser_cdp, "_search_pool_product_on_account") as search,
-                    patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
-                    patch.object(browser_cdp, "_locate_candidate_card", return_value=(MagicMock(), card)),
-                    patch.object(browser_cdp, "_candidate_card_product_ids", return_value=visible_ids),
-                    patch.object(browser_cdp, "_candidate_source_category_satisfies_general_exclusions", return_value=True),
-                    patch.object(browser_cdp, "_locate_alliance_row_add_cart_control",
-                                 return_value=(button if has_control else None, "没有加车按钮")),
-                    patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
-                ):
-                    result = self.run_pool_selection(context, [candidate], settings={"thresholds": {"commissionRate": 10}})
-
-                decision.assert_not_called()
-                search.assert_not_called()
-                execute_cart.assert_not_called()
-                button.click.assert_not_called()
-                self.assertFalse(result["completed"][0]["cartAttempted"])
-                self.assertIn(expected_reason, result["completed"][0]["status"])
+            self.run_pool_selection(context, [candidate], stop_after_cart=True)
+        read_list.assert_not_called()
+        search.assert_not_called()
+        read_detail.assert_called_once()
+        execute_cart.assert_called_once()
 
     def test_square_category_without_list_response_does_not_submit_a_search(self):
         page = MagicMock()
@@ -5543,108 +5961,6 @@ class BaiyingPoolDetailNavigationTests(unittest.TestCase):
                     page, {"searchKeyword": ""}, force_refresh=True, allow_search=False,
                 )
         search.assert_not_called()
-
-    def test_confirmed_cart_material_recovery_uses_list_when_the_row_is_missing(self):
-        product_id = "9000000001"
-        page = MagicMock()
-        page.is_closed.return_value = False
-        command = {
-            "accountId": 1, "recoverExistingCart": True, "refreshCandidatesById": True,
-            "settings": {"_visibleSourcesOnly": True, "_poolConsumerOnly": True},
-            "candidateSnapshot": [{
-                "cardIndex": 0, "productId": product_id, "title": "测试商品", "sourceKey": "selectionSquare",
-                "sourceCategoryIds": ["1"], "cartAdded": True, "cartAttempted": True,
-            }],
-            "selectedIndexes": [0],
-        }
-        with (
-            patch.object(browser_cdp, "_create_background_page", return_value=page),
-            patch.object(browser_cdp, "_read_pool_cart_source_rows", return_value={}) as read_list,
-            patch.object(browser_cdp, "_search_pool_product_on_account") as search,
-            patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
-            patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
-        ):
-            result = run_selection_command(None, MagicMock(), command)
-        read_list.assert_called_once()
-        search.assert_not_called()
-        decision.assert_not_called()
-        execute_cart.assert_not_called()
-        item, = result["completed"]
-        self.assertTrue(item["cartAdded"])
-        self.assertIn("列表素材待补", item["status"])
-
-    def test_list_cart_does_not_fall_back_when_platform_reports_risk_or_rate_limit(self):
-        product_ids = ("9000000001", "9000000002")
-        context = MagicMock()
-        page = MagicMock()
-        page.is_closed.return_value = False
-        candidates = [{
-            "cardIndex": index, "productId": product_id, "commodityId": "8000000001", "title": "测试商品",
-            "sourceKey": "selectionSquare", "sourceCategoryIds": ["1"],
-            "capturedAt": browser_cdp.datetime.now(browser_cdp.timezone.utc).isoformat(),
-        } for index, product_id in enumerate(product_ids)]
-        for reason in ("当前环境存在风险", "HTTP 429 百应暂时限流"):
-            with (
-                self.subTest(reason=reason),
-                patch.object(browser_cdp, "_create_background_page", return_value=page),
-                patch.object(browser_cdp, "_read_pool_cart_source_rows",
-                             side_effect=browser_cdp.BaiyingCollectorPageBlocked(reason)) as read_source,
-                patch.object(browser_cdp, "_search_pool_product_on_account") as search,
-                patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
-                patch.object(browser_cdp, "execute_selected_candidates") as execute_cart,
-            ):
-                with self.assertRaisesRegex(browser_cdp.BaiyingCollectorPageBlocked, reason):
-                    self.run_pool_selection(context, candidates)
-                read_source.assert_called_once()
-                search.assert_not_called()
-                decision.assert_not_called()
-                execute_cart.assert_not_called()
-                page.close.assert_not_called()
-
-    def test_shared_list_reads_once_per_category_and_continues_when_a_row_is_missing(self):
-        candidates = [{
-            "cardIndex": i, "productId": str(9000000001 + i), "title": f"商品 {i}",
-            "sourceKey": "selectionSquare", "sourceCategoryIds": [category_id],
-            "capturedAt": browser_cdp.datetime.now(browser_cdp.timezone.utc).isoformat(),
-        } for i, category_id in enumerate(("1", "2", "1", "2"))]
-        page = MagicMock()
-        page.is_closed.return_value = False
-        context = MagicMock()
-        present = (candidates[2]["productId"], candidates[1]["productId"], candidates[3]["productId"])
-        rows_by_category = {
-            "1": {present[0]: {"product_id": present[0]}},
-            "2": {product_id: {"product_id": product_id} for product_id in present[1:]},
-        }
-
-        def read_rows(_page, group, _settings, _progress):
-            return rows_by_category[group[1][0]]
-
-        def execute_cart(_page, _context, batch, _indexes, _root, _settings, **_kwargs):
-            return [{"productId": batch[0]["productId"], "cartAdded": True}]
-
-        with (
-            patch.object(browser_cdp, "_create_background_page", return_value=page) as create,
-            patch.object(browser_cdp, "_read_pool_cart_source_rows", side_effect=read_rows) as read_source,
-            patch.object(browser_cdp, "_require_pool_list_cart_access"),
-            patch.object(browser_cdp, "_ensure_priority_source_candidate_visible", return_value=True),
-            patch.object(browser_cdp, "_qualify_pool_list_cart", side_effect=lambda _p, row, _r, _s: (row, [])),
-            patch.object(browser_cdp, "execute_selected_candidates", side_effect=execute_cart),
-            patch.object(browser_cdp, "_search_pool_product_on_account") as search,
-            patch.object(browser_cdp, "_open_baiying_decision_page") as decision,
-        ):
-            result = self.run_pool_selection(context, candidates)
-
-        create.assert_called_once()
-        self.assertEqual([call.args[1] for call in read_source.call_args_list],
-                         [("selectionSquare", ("1",)), ("selectionSquare", ("2",))])
-        search.assert_not_called()
-        decision.assert_not_called()
-        skipped, *added = result["completed"]
-        self.assertFalse(skipped["cartAttempted"])
-        self.assertEqual(skipped["productId"], candidates[0]["productId"])
-        self.assertEqual(result["preCartUntouchedProductIds"], [skipped["productId"]])
-        self.assertEqual([item["productId"] for item in added], list(present))
-        page.close.assert_called_once()
 
     def test_unloaded_detail_skips_candidate_without_starting_cart(self):
         candidate = {
@@ -5708,3 +6024,267 @@ class BaiyingCartSearchLoadTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ManagedBrowserRecycleDecisionTests(unittest.TestCase):
+    """空白账号浏览器窗口回收：空闲页判定与 onlyLaunchPage 决策。"""
+
+    def test_only_explicit_launch_placeholder_is_idle_for_window_recycling(self):
+        self.assertTrue(browser_cdp._is_managed_idle_page_url(browser_cdp.MANAGED_START_PAGE))
+        for url in ("about:blank", "chrome://newtab/", "chrome://newtab", "chrome://new-tab-page/", ""):
+            with self.subTest(url=url):
+                self.assertFalse(browser_cdp._is_managed_idle_page_url(url))
+                self.assertEqual(browser_cdp._close_browser_only_launch_page_decision([url]), "refuse_busy")
+
+    def test_busy_buyin_decision_is_not_idle(self):
+        url = "https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting?commodity_id=1"
+        self.assertFalse(browser_cdp._is_managed_idle_page_url(url))
+        self.assertEqual(browser_cdp._close_browser_only_launch_page_decision([url]), "refuse_busy")
+
+    def test_preserve_login_and_captcha_urls(self):
+        self.assertTrue(browser_cdp._is_preserve_for_user_page_url("https://buyin.jinritemai.com/login"))
+        self.assertTrue(browser_cdp._is_preserve_for_user_page_url("https://buyin.jinritemai.com/verify-center/xxx"))
+        self.assertTrue(browser_cdp._is_preserve_for_user_page_url("https://passport.douyin.com/sso"))
+
+    def test_window_recycle_closes_a_lone_placeholder_but_preserves_extra_newtab(self):
+        self.assertEqual(browser_cdp._close_browser_only_launch_page_decision([browser_cdp.MANAGED_START_PAGE]), "close")
+        self.assertEqual(browser_cdp._close_browser_only_launch_page_decision([]), "close")
+        self.assertEqual(browser_cdp._close_browser_only_launch_page_decision([
+            browser_cdp.MANAGED_START_PAGE, "chrome://newtab/",
+        ]), "refuse_busy")
+
+    def test_only_launch_page_refuses_preserve_and_busy(self):
+        self.assertEqual(
+            browser_cdp._close_browser_only_launch_page_decision(["https://buyin.jinritemai.com/verify-center/a"]),
+            "refuse_preserve",
+        )
+        self.assertEqual(
+            browser_cdp._close_browser_only_launch_page_decision([
+                "https://creator.douyin.com/creator-micro/content/post/video"
+            ]),
+            "refuse_busy",
+        )
+
+    def test_qianchuan_window_is_not_collector_recyclable(self):
+        url = "https://qianchuan.jinritemai.com/uni-prom?a=1"
+        self.assertFalse(browser_cdp._is_managed_idle_page_url(url))
+        self.assertEqual(browser_cdp._close_browser_only_launch_page_decision([url]), "refuse_busy")
+
+    @staticmethod
+    def _video_browser_page(url, name="", preflight=None):
+        page = MagicMock(url=url, _touguang_login_preflight_marker=preflight,
+                         _touguang_background_selection_page=False)
+        page.evaluate.return_value = name
+        return page
+
+    def test_product_video_lease_requires_positive_managed_page_ownership(self):
+        startup = self._video_browser_page(browser_cdp.MANAGED_START_PAGE)
+        managed = self._video_browser_page("https://buyin.jinritemai.com/dashboard", "__touguangBackgroundSelectionPage")
+        old_bridge = self._video_browser_page("https://buyin.jinritemai.com/dashboard", "__touguangBackgroundSelectionPage")
+        managed._touguang_background_selection_page = True
+        unknown = self._video_browser_page("chrome://newtab/")
+        inspect = browser_cdp._product_video_browser_protection
+        self.assertEqual(inspect([startup]), "")
+        self.assertEqual(inspect([managed]), "")
+        self.assertEqual(inspect([old_bridge]), "unknown")
+        self.assertEqual(inspect([unknown]), "unknown")
+        self.assertEqual(inspect([startup, unknown]), "unknown")
+        self.assertEqual(inspect([startup, unknown], {startup}), "unknown")
+
+    def test_product_video_startup_waits_for_a_unique_current_marker_without_claiming_other_pages(self):
+        marker = "about:blank#touguang-product-video-12345678-1234-1234-1234-123456789abc"
+        start_page = self._video_browser_page(marker)
+        ordinary_blank = self._video_browser_page("chrome://newtab/")
+        generic_start = self._video_browser_page(browser_cdp.MANAGED_START_PAGE)
+        old_marker = self._video_browser_page(marker.replace("12345678", "87654321"))
+        restored = self._video_browser_page("https://buyin.jinritemai.com/dashboard")
+        restored._touguang_background_selection_page = True
+        preflight = self._video_browser_page("about:blank", preflight="__touguangLoginPreflight__account_9")
+        studio = self._video_browser_page("https://creator.douyin.com/creator-micro/content/manage")
+        qianchuan = self._video_browser_page("https://qianchuan.jinritemai.com/uni-prom")
+        inspect = browser_cdp._product_video_browser_protection
+        for pages in ([], [ordinary_blank], [start_page, ordinary_blank]):
+            self.assertEqual(inspect(pages, startup_marker=marker), "startup_pending")
+        ordinary_blank.evaluate.side_effect = browser_cdp.PlaywrightError("页面仍在跳转")
+        self.assertEqual(inspect([ordinary_blank], startup_marker=marker), "startup_pending")
+        self.assertEqual(inspect([start_page], startup_marker=marker), "")
+        for extra in (generic_start, old_marker, restored, self._video_browser_page(marker)):
+            self.assertEqual(inspect([start_page, extra], startup_marker=marker), "unknown")
+        self.assertEqual(inspect([start_page, preflight], startup_marker=marker), "login_preflight")
+        for extra in (studio, qianchuan):
+            self.assertEqual(inspect([start_page, extra], startup_marker=marker), "protected_platform")
+        self.assertEqual(inspect([start_page], {start_page}, startup_marker=marker), "")
+        self.assertEqual(inspect([start_page, ordinary_blank], {start_page}, startup_marker=marker), "unknown")
+        self.assertEqual(inspect([self._video_browser_page(marker)], {start_page}, startup_marker=marker), "unknown")
+        start_page._touguang_download_start_marker = marker
+        start_page.url = "chrome://newtab/"
+        self.assertEqual(inspect([start_page], {start_page}, startup_marker=marker), "")
+        self.assertEqual(inspect([start_page, ordinary_blank], {start_page}, startup_marker=marker), "unknown")
+        start_page.url = "https://buyin.jinritemai.com/dashboard"
+        self.assertEqual(inspect([start_page], {start_page}, startup_marker=marker), "unknown")
+
+    def test_product_video_accepts_only_previously_owned_login_or_captcha_pages(self):
+        inspect = browser_cdp._product_video_browser_protection
+        page = self._video_browser_page("https://buyin.jinritemai.com/login")
+        self.assertEqual(inspect([page]), "unknown")
+        self.assertEqual(inspect([page], {page}), "")
+        page.url = "https://buyin.jinritemai.com/verify-center/check"
+        self.assertEqual(inspect([page], {page}), "")
+        page.evaluate.return_value = "__touguangLoginPreflight__account_9"
+        self.assertEqual(inspect([page], {page}), "login_preflight")
+
+    def test_product_video_preserves_preflight_qianchuan_and_manual_business_pages(self):
+        inspect = browser_cdp._product_video_browser_protection
+        startup = self._video_browser_page(browser_cdp.MANAGED_START_PAGE)
+        manual = self._video_browser_page("https://buyin.jinritemai.com/dashboard")
+        qianchuan = self._video_browser_page("https://qianchuan.jinritemai.com/uni-prom")
+        login = self._video_browser_page("https://buyin.jinritemai.com/dashboard",
+                                         preflight="__touguangLoginPreflight__account_9")
+        self.assertEqual(inspect([startup, manual]), "unknown")
+        self.assertEqual(inspect([startup, manual, qianchuan]), "protected_platform")
+        self.assertEqual(inspect([startup, manual, login]), "login_preflight")
+
+    def test_product_video_borrowed_automation_preserves_unknown_or_manual_attention_pages(self):
+        marker = browser_cdp.MANAGED_START_PAGE
+        startup = self._video_browser_page("chrome://newtab/")
+        startup._touguang_download_start_marker = marker
+        unknown = self._video_browser_page("chrome://newtab/")
+        managed = self._video_browser_page("https://buyin.jinritemai.com/dashboard")
+        managed._touguang_background_selection_page = True
+        inspect = browser_cdp._product_video_browser_protection
+        self.assertEqual(inspect([startup], known_start_marker=marker), "")
+        self.assertEqual(inspect([startup, unknown], known_start_marker=marker), "unknown")
+        self.assertEqual(inspect([startup], {startup}, known_start_marker=marker), "")
+        with patch.object(browser_cdp, "_login_page_state", return_value={"state": "logged_in"}):
+            self.assertEqual(inspect([startup, managed], known_start_marker=marker), "")
+        with patch.object(browser_cdp, "_login_page_state", return_value={"state": "verification_required"}):
+            self.assertEqual(inspect([startup, managed], known_start_marker=marker), "login_preflight")
+        startup._touguang_login_preflight_marker = "__touguangLoginPreflight__account_2"
+        self.assertEqual(inspect([startup], known_start_marker=marker), "login_preflight")
+
+    def test_download_browser_rechecks_task_checkpoints_without_writing_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.sqlite"
+            check = browser_cdp._download_account_protection
+            self.assertEqual(check(str(path), 2), "unknown")
+            self.assertFalse(path.exists())
+            with closing(sqlite3.connect(path)) as connection:
+                connection.executescript("""
+                    CREATE TABLE selection_run_batches(batch_id TEXT, state TEXT);
+                    CREATE TABLE selection_run_accounts(batch_id TEXT, account_id INT, state TEXT);
+                    CREATE TABLE publish_queue(account_id INT, status TEXT, platform_status TEXT);
+                    INSERT INTO selection_run_batches VALUES('batch','in_progress');
+                    INSERT INTO selection_run_accounts VALUES('batch',2,'in_progress');
+                    INSERT INTO publish_queue VALUES(3,'scheduled','uploading');
+                    INSERT INTO publish_queue VALUES(4,'scheduled','submitting');
+                    INSERT INTO publish_queue VALUES(5,'scheduled','not_uploaded');
+                    INSERT INTO publish_queue VALUES(6,'scheduled','uploaded_waiting_publish');
+                    INSERT INTO publish_queue VALUES(7,'scheduled','submission_uncertain');
+                    """)
+                connection.commit()
+                self.assertEqual(check(str(path), 2), "busy")
+                self.assertEqual(check(str(path), 3), "busy")
+                self.assertEqual(check(str(path), 4), "busy")
+                self.assertEqual(check(str(path), 5), "")
+                self.assertEqual(check(str(path), 6), "busy")
+                self.assertEqual(check(str(path), 7), "busy")
+                connection.execute("UPDATE selection_run_accounts SET state='completed'")
+                connection.commit()
+                self.assertEqual(check(str(path), 2), "")
+
+    def test_product_video_reads_only_a_unique_browser_pid(self):
+        browser = MagicMock()
+        session = browser.new_browser_cdp_session.return_value
+        session.send.return_value = {"processInfo": [{"type": "renderer", "id": 44}, {"type": "browser", "id": 42}]}
+        self.assertEqual(browser_cdp._product_video_browser_pid(browser), 42)
+        session.detach.assert_called_once()
+        session.send.return_value["processInfo"].append({"type": "browser", "id": 45})
+        with self.assertRaisesRegex(RuntimeError, "无法确认.*Chrome 进程"):
+            browser_cdp._product_video_browser_pid(browser)
+
+    def test_captcha_overlay_on_buyin_page_is_kept_for_user(self):
+        class FakePage:
+            url = "https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting?commodity_id=1"
+
+        original = browser_cdp._login_page_state
+        try:
+            browser_cdp._login_page_state = lambda page, platform: {"state": "verification_required"}
+            self.assertTrue(browser_cdp._page_requires_user_attention(FakePage()))
+            browser_cdp._login_page_state = lambda page, platform: {"state": "login_required"}
+            self.assertTrue(browser_cdp._page_requires_user_attention(FakePage()))
+            browser_cdp._login_page_state = lambda page, platform: {"state": "logged_in"}
+            self.assertFalse(browser_cdp._page_requires_user_attention(FakePage()))
+        finally:
+            browser_cdp._login_page_state = original
+
+    def test_idle_newtab_does_not_need_user_attention(self):
+        class FakePage:
+            url = "chrome://newtab/"
+
+        self.assertFalse(browser_cdp._page_requires_user_attention(FakePage()))
+
+    def test_collection_cleanup_keeps_manual_and_borrowed_pages_even_with_the_same_url(self):
+        url = "https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting?commodity_id=1"
+
+        def page(address):
+            result = MagicMock(url=address)
+            result.is_closed.return_value = False
+            return result
+
+        created = page(url)
+        manual = page(url)
+        borrowed = page(url)
+        login = page("https://buyin.jinritemai.com/login")
+        captcha = page("https://buyin.jinritemai.com/verify-center/check")
+        challenge = page(url)
+        unknown = page(url)
+        qianchuan = page("https://qianchuan.jinritemai.com/uni-prom")
+        token = browser_cdp._collection_pages.set({created, login, captcha, challenge, unknown, qianchuan})
+        try:
+            states = {created: "logged_in", challenge: "verification_required", unknown: "unknown"}
+            with patch.object(browser_cdp, "_login_page_state", side_effect=lambda tab, _: {"state": states[tab]}):
+                for tab in (created, manual, borrowed, login, captcha, challenge, unknown, qianchuan):
+                    browser_cdp._close_collection_page(tab)
+            created.close.assert_called_once()
+            for tab in (manual, borrowed, login, captcha, challenge, unknown, qianchuan):
+                tab.close.assert_not_called()
+        finally:
+            browser_cdp._collection_pages.reset(token)
+
+    def test_collection_background_page_checks_target_before_claiming_it(self):
+        for actual_id in ("collection-target", "concurrent-manual-target"):
+            with self.subTest(actual_id=actual_id):
+                context, browser, page = MagicMock(), MagicMock(), MagicMock()
+                context.expect_page.return_value.__enter__.return_value.value = page
+                browser.new_browser_cdp_session.return_value.send.return_value = {"targetId": "collection-target"}
+                context.new_cdp_session.return_value.send.return_value = {"targetInfo": {"targetId": actual_id}}
+                owned = set()
+                token = browser_cdp._collection_pages.set(owned)
+                try:
+                    if actual_id == "collection-target":
+                        self.assertIs(browser_cdp._create_background_page(context, browser), page)
+                        self.assertEqual(owned, {page})
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "无法确认本轮采集打开"):
+                            browser_cdp._create_background_page(context, browser)
+                        self.assertFalse(owned)
+                    page.close.assert_not_called()
+                    self.assertEqual(browser.new_browser_cdp_session.return_value.send.call_count, 1)
+                    context.new_cdp_session.return_value.detach.assert_called_once()
+                finally:
+                    browser_cdp._collection_pages.reset(token)
+
+    def test_collection_popup_requires_the_current_owned_opener(self):
+        owned, borrowed, popup = MagicMock(), MagicMock(), MagicMock()
+        popup.is_closed.return_value = False
+        token = browser_cdp._collection_pages.set({owned})
+        try:
+            popup.opener.return_value = borrowed
+            browser_cdp._remember_collection_popup(owned, popup)
+            browser_cdp._remember_collection_popup(borrowed, popup)
+            self.assertNotIn(popup, browser_cdp._collection_pages.get())
+            popup.opener.return_value = owned
+            browser_cdp._remember_collection_popup(owned, popup)
+            self.assertIn(popup, browser_cdp._collection_pages.get())
+        finally:
+            browser_cdp._collection_pages.reset(token)

@@ -3,7 +3,7 @@ import type { Cookie } from 'electron'
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs'
 import { dirname, join } from 'path'
 import { attachProbe } from './probe'
-import { closeAutomationLaunchedBrowser, closeManagedAccountBrowser, commandManagedBrowser, inspectManagedBrowserPages, openManagedBrowser, validateManagedProfilePath, withManagedCollectorBrowser, type ManagedBrowserProgress } from './external_browser'
+import { closeAutomationLaunchedBrowser, closeManagedAccountBrowser, commandManagedBrowser, inspectManagedBrowserPages, openManagedBrowser, validateManagedProfilePath, withManagedCollectorBrowser, type ManagedBrowserProgress, recycleIdleAutomationBrowsers} from './external_browser'
 import { getClientPaths } from './app-dirs'
 import {
   beginRegistryReservation,
@@ -626,6 +626,22 @@ async function cacheVerifiedCartCommissions(
       warnings.push(warning)
       console.warn(`[自动选品] ${warning}`)
     }
+    try {
+      const accountOutcome = await runScript('baiying_cache.py', {
+        internal: true,
+        args: [
+          '--db', getClientPaths().databasePath, 'upsert-account-commission',
+          '--product-id', productId, '--account-id', String(accountId),
+          '--cos-ratio', String(rate), '--source', '商品详情'
+        ],
+        onEvent: () => undefined
+      }).promise
+      if (!accountOutcome.ok) throw new Error(accountOutcome.error ?? '同账号佣金率保存失败')
+    } catch (error) {
+      const warning = `${productId}的同账号佣金率未能保存：${error instanceof Error ? error.message : String(error)}`
+      warnings.push(warning)
+      console.warn(`[自动选品] ${warning}`)
+    }
   }
   return warnings
 }
@@ -711,7 +727,9 @@ export function registerLoginIpc(): void {
       profileKey: `account-${params.accountId}`,
       profilePath: params.profilePath
     })
-    return { ok: true, closed }
+    return closed === 'download_active'
+      ? { ok: true, closed: false, preservedForDownload: true }
+      : { ok: true, closed }
   })
 
   ipcMain.handle('browser:recoverHistoricalCart', async (event, params: {
@@ -821,6 +839,11 @@ export function registerLoginIpc(): void {
       throw new Error('旧商品回核与详情必须从原批次检查点恢复')
     }
     const browserOptions = { profileKey: params.profileKey, profilePath: params.profilePath }
+    const recycleAfterSelection = (): void => {
+      void recycleIdleAutomationBrowsers().catch((error) => {
+        console.warn('[浏览器回收] 选品批次账号结束后回收失败：' + (error instanceof Error ? error.message : String(error)))
+      })
+    }
     const onProgress = (progress: ManagedBrowserProgress): void => {
       if (!event.sender.isDestroyed()) {
         event.sender.send('browser:selectionProgress', { accountId: params.accountId, ...progress })
@@ -838,7 +861,13 @@ export function registerLoginIpc(): void {
       return withManagedCollectorBrowser(browserOptions, run)
     }
     if (params.previewOnly === true) {
-      return runManagedSelection(params)
+      try {
+        return await runManagedSelection(params)
+      } finally {
+        void recycleIdleAutomationBrowsers().catch((error) => {
+          console.warn('[浏览器回收] 选品预览结束后回收失败：' + (error instanceof Error ? error.message : String(error)))
+        })
+      }
     }
 
     const accountKey = params.accountKey ?? `local:${params.accountId}`
@@ -864,9 +893,13 @@ export function registerLoginIpc(): void {
         throw new Error('详情恢复只允许读取一个已确认加车的原商品；本次未执行加车。')
       }
       // 商品已在前序阶段确认加车；这里只恢复详情素材，不重新占用登记或发起第二次加车。
-      const result = await runManagedSelection(params)
-      const completed = Array.isArray(result.completed) ? result.completed as Array<Record<string, unknown>> : []
-      return { ...result, commissionCacheWarnings: await cacheVerifiedCartCommissions(params.accountId, completed) }
+      try {
+        const result = await runManagedSelection(params)
+        const completed = Array.isArray(result.completed) ? result.completed as Array<Record<string, unknown>> : []
+        return { ...result, commissionCacheWarnings: await cacheVerifiedCartCommissions(params.accountId, completed) }
+      } finally {
+        recycleAfterSelection()
+      }
     }
     const maxSelected = Number(params.maxSelectedProducts)
     const fallbackRows = params.allowCandidateFallback === true
@@ -953,6 +986,7 @@ export function registerLoginIpc(): void {
       // 全部候选都因重复登记、类目互斥或缺少 ID 被拒绝时，这是可解释的跳过结果，
       // 不应把账号留在待恢复状态；renderer 会记录这些跳过项并继续批次中的后续账号。
       const completed = skippedRegistryRows()
+      recycleAfterSelection()
       return {
         ok: true,
         completed,
@@ -1083,6 +1117,8 @@ export function registerLoginIpc(): void {
       }
       const reason = error instanceof Error ? error.message : String(error)
       throw new Error(`百应执行结果不确定；本机登记已将本批预留保留为待核查，禁止重复选品。${warnings.length ? ` 本机登记结算也未确认：${warnings[0]}` : ''} ${reason}`)
+    } finally {
+      recycleAfterSelection()
     }
   })
 

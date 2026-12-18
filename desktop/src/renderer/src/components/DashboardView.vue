@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
 
@@ -80,6 +80,7 @@ interface WorkflowOverview {
   batch: { poolCount: number | null; poolTarget: number | null; manualPause: boolean } | null
   accounts: Array<QueueAccount & { followers: number | null }>
   batchAccounts: WorkflowAccount[]
+  selectionAttention: Array<{ accountId: number; accountName: string; reasons: string[] }>
   removals: {
     totals: RemovalTotal[]
     recent: Array<{ id: number; accountId: number | null; advertiserId: string | null; materialId: string;
@@ -382,11 +383,23 @@ function fileName(value: string): string {
   return value.split(/[\\/]/).filter(Boolean).pop() ?? '视频文件未读取'
 }
 
+async function openSelectionAccountStatus(): Promise<void> {
+  emit('navigate', '选品设置')
+  await nextTick()
+  document.querySelector<HTMLElement>('[data-workspace-section-trigger~="selection-accounts"]')?.click()
+  await nextTick()
+  const section = document.querySelector<HTMLDetailsElement>('details[data-workspace-section="selection-accounts"]')
+  if (section) {
+    section.open = true
+    section.scrollIntoView({ block: 'nearest' })
+  }
+}
+
 useAppRefresh(() => refresh())
 onMounted(() => {
   void refresh()
   overviewTimer = setInterval(() => {
-    const currentRun = !batchFilter.value && currentBatch.value?.state === 'in_progress' && !workflow.value?.batch?.manualPause
+    const currentRun = workflow.value?.batches.some(batch => ['in_progress', 'needs_retry'].includes(batch.state))
     if (!workflowLoading.value && (overviewDialog.value?.open || currentRun)) void refreshWorkflow()
   }, 15_000)
 })
@@ -416,6 +429,21 @@ onBeforeUnmount(() => {
       <span>{{ loadError }}</span>
       <button type="button" @click="refresh">重试</button>
     </div>
+
+    <section v-if="workflow?.selectionAttention?.length" class="task-card" aria-label="选品账号待处理">
+      <div class="task-heading">
+        <div>
+          <h2>选品账号待处理</h2>
+          <span>{{ workflow.selectionAttention.length }} 个账号</span>
+        </div>
+        <button type="button" class="text-action" @click="openSelectionAccountStatus">查看账号状态 <span>→</span></button>
+      </div>
+      <ul class="selection-attention-list">
+        <li v-for="account in workflow.selectionAttention" :key="account.accountId" class="attention-item">
+          <span><strong>{{ account.accountName }}</strong><small>{{ account.reasons.join('；') }}</small></span>
+        </li>
+      </ul>
+    </section>
 
     <section class="workflow-card overview-card" aria-label="执行进度">
       <div class="section-heading">
@@ -806,6 +834,7 @@ h1,h2,p { margin:0; }
 .attention-item span:first-child { display:flex; flex-direction:column; min-width:0; gap:4px; }
 .attention-item strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
 .attention-item small { color:#a24d41; font-size:11px; }
+.selection-attention-list { display:grid; gap:6px; list-style:none; margin:0; padding:0; }
 .attention-arrow { flex-shrink:0; color:var(--brand); font-size:11px; }
 .attention-empty { margin:0 0 13px; padding:13px; border-radius:7px; background:#f1f8f4; color:#3f7557; font-size:12px; }
 .task-details { border-top:1px solid #edf0f5; padding:11px 0 14px; }

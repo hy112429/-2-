@@ -129,6 +129,14 @@ interface ScheduleSummary extends PlanStrategy {
   advertiser_id: string
 }
 type StrategyKey = 'cost_custom' | 'cost_smart' | 'scale_custom' | 'scale_smart'
+type BatchSettingsPayload = Parameters<typeof window.api.qianchuan.applyBatchPlanSettings>[0]
+interface BatchSettingsAccount {
+  id: number
+  name: string
+  advertiserId: string
+  accountNames: string[]
+  targets: BatchSettingsPayload['targets']
+}
 const activeStrategy = ref<StrategyKey>('cost_custom')
 const editingStrategy = ref<StrategyKey>('cost_custom')
 const savedEnabled = ref(false)
@@ -140,6 +148,13 @@ const scheduleTime = ref('')
 const scheduleError = ref('')
 const schedulePanel = ref<HTMLElement>()
 const scheduleMinimum = ref('')
+const batchSettingsDialog = ref<{
+  accounts: BatchSettingsAccount[]
+  parameters: Omit<BatchSettingsPayload, 'targets' | 'strategyKey'> & { strategyKey: StrategyKey }
+} | null>(null)
+const batchSettingsPanel = ref<HTMLElement>()
+const batchSettingsSelected = ref<number[]>([])
+const batchSettingsError = ref('')
 const settings = reactive({
   enabled: false,
   dailyBudgetYuan: 0,
@@ -202,6 +217,24 @@ const linkedTargets = computed(() => targets.value.filter(row =>
   row.account_id === accountId.value && row.qianchuan_account_id && row.account_status === 'active' && row.target_ready === true))
 const selectedBinding = computed(() => linkedTargets.value.find(row => row.qianchuan_account_id === qianchuanAccountId.value))
 const selectedQcName = computed(() => selectedBinding.value?.qc_name || selectedBinding.value?.qc_id || `千川账户 ${qianchuanAccountId.value}`)
+const batchSettingsSummary = computed(() => {
+  const parameters = batchSettingsDialog.value?.parameters
+  if (!parameters) return []
+  const isCustom = parameters.strategyKey.endsWith('_custom')
+  const sourceLabels: Record<string, string> = { uploaded: '计划页上传的视频', my_video: '我的视频（已发布作品）', both: '计划页上传视频并选我的视频' }
+  const visibilityLabels: Record<string, string> = { '': '平台默认', first: '仅首次展示可见', always: '主页始终可见' }
+  return [
+    { name: '执行组合', value: strategyName(parameters.strategyKey) },
+    { name: '日预算', value: `${parameters.dailyBudgetYuan} 元／账户` },
+    { name: '投放时间', value: parameters.longRunning ? '从执行日起长期投放' : `${parameters.deliveryStartDate || '未设置'} 至 ${parameters.deliveryEndDate || '未设置'}` },
+    { name: '净成交 ROI 目标', value: parameters.strategyKey.startsWith('cost_') ? String(parameters.roiOverride || '按商品佣金率计算保本 ROI') : '放量投放，不设置' },
+    { name: '智能优惠券', value: parameters.smartCoupon ? '开启' : '关闭' },
+    { name: 'AIGC 动态创意', value: parameters.aigcEnabled ? '开启' : '关闭' },
+    { name: '素材执行模式', value: isCustom ? parameters.reviewBeforePublish ? '审核后投放' : '现有流程' : '仅智能优选' },
+    { name: '自选素材来源', value: isCustom ? sourceLabels[parameters.videoSource] : '没有自选素材' },
+    { name: '抖音主页可见性', value: visibilityLabels[parameters.homeVisibility] }
+  ]
+})
 const productStatusLabels = {
   needs_review: '待核查', blocked: '发布前停止', submitting: '发布中', confirm_required: '定时待确认',
   scheduled: '已定时', ready: '待发布', candidate_ready: '可建计划', material: '待素材',
@@ -521,6 +554,81 @@ async function saveSettings(activate: boolean): Promise<void> {
   finally { busy.value = false }
 }
 
+async function openBatchSettings(): Promise<void> {
+  if (busy.value || loading.value) return
+  const accounts = new Map<number, BatchSettingsAccount>()
+  for (const row of targets.value) {
+    const qcId = row.qianchuan_account_id
+    const principalId = row.principal_account_id
+    const advertiserId = row.qc_id?.trim()
+    if (!row.target_ready || row.account_status !== 'active' || !qcId || !principalId || !advertiserId) continue
+    const account = accounts.get(qcId) ?? {
+      id: qcId, name: row.qc_name || `千川账户 ${qcId}`, advertiserId, accountNames: [], targets: []
+    }
+    account.accountNames.push(`${row.account_name}（${row.account_id}）`)
+    account.targets.push({ accountId: row.account_id, qianchuanAccountId: qcId, principalAccountId: principalId, advertiserId })
+    accounts.set(qcId, account)
+  }
+  if (!accounts.size) {
+    message.value = '没有可批量应用的已绑定千川账户。'
+    return
+  }
+  const reviewBeforePublish = usesCustom.value && settings.reviewBeforePublish
+  batchSettingsSelected.value = []
+  batchSettingsError.value = ''
+  batchSettingsDialog.value = {
+    accounts: [...accounts.values()],
+    parameters: {
+      strategyKey: editingStrategy.value,
+      dailyBudgetYuan: Number(settings.dailyBudgetYuan),
+      longRunning: settings.longRunning,
+      deliveryStartDate: settings.longRunning ? '' : settings.deliveryStartDate,
+      deliveryEndDate: settings.longRunning ? '' : settings.deliveryEndDate,
+      smartCoupon: isCost.value && settings.smartCoupon,
+      aigcEnabled: settings.aigcEnabled,
+      roiOverride: isCost.value ? settings.roiOverride : '',
+      reviewBeforePublish,
+      videoSource: !usesCustom.value || reviewBeforePublish ? 'uploaded' : settings.videoSource,
+      homeVisibility: usesCustom.value ? settings.homeVisibility : ''
+    }
+  }
+  await nextTick()
+  batchSettingsPanel.value?.focus()
+}
+
+async function applyBatchSettings(): Promise<void> {
+  const dialog = batchSettingsDialog.value
+  if (!dialog || busy.value || !batchSettingsSelected.value.length) return
+  const selectedAccounts = dialog.accounts.filter(account => batchSettingsSelected.value.includes(account.id))
+  busy.value = true
+  batchSettingsError.value = ''
+  try {
+    const result = checked(await window.api.qianchuan.applyBatchPlanSettings({
+      ...dialog.parameters,
+      targets: selectedAccounts.flatMap(account => account.targets)
+    }))
+    batchSettingsDialog.value = null
+    const saved = (Array.isArray(result.settings) ? result.settings as Record<string, unknown>[] : [])
+      .find(row => Number(row.qianchuan_account_id) === qianchuanAccountId.value)
+    const paused = Number(result.pausedSchedules)
+    const applied = `已将计划设置应用到 ${result.appliedCount} 个千川账户。${paused ? `${paused} 条定时计划待重新确认。` : ''}`
+    try {
+      if (saved) {
+        activeStrategy.value = keyOf(saved)
+        savedEnabled.value = Number(saved.enabled ?? 0) === 1
+        profiles.value = { ...JSON.parse(String(saved.strategy_profiles_json ?? '{}')), [activeStrategy.value]: saved }
+        applyProfile(activeStrategy.value)
+      }
+      await refreshPlanData(false)
+      message.value = applied
+    } catch {
+      message.value = `${applied}列表刷新失败，请刷新后核对。`
+    }
+  } catch (error) {
+    batchSettingsError.value = error instanceof Error ? error.message : String(error)
+  } finally { busy.value = false }
+}
+
 async function publishPlan(plan: PlanJob): Promise<void> {
   if (busy.value || plan.status !== 'ready') return
   if (['scheduled', 'confirm_required'].includes(plan.schedule_state)) {
@@ -583,6 +691,10 @@ async function openScreenshot(path: string): Promise<void> {
 
 watch(() => busy.value || scheduleDialog.value !== null,
   (active) => emit('action-busy', active), { flush: 'sync' })
+watch(() => props.settingsDialogOpen && props.settingsTab === 'plan', (open) => {
+  if (!open) batchSettingsDialog.value = null
+})
+
 watch(() => props.showHistory, (open) => {
   if (open && !loading.value) void refresh()
 })
@@ -751,6 +863,34 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
       </section>
     </template>
     <Teleport to="body">
+      <div v-if="batchSettingsDialog" class="schedule-mask batch-settings-mask" @click.self="!busy && (batchSettingsDialog = null)"
+        @keydown.esc.stop="!busy && (batchSettingsDialog = null)">
+        <section ref="batchSettingsPanel" class="schedule-dialog batch-settings-dialog" role="dialog" aria-modal="true"
+          aria-labelledby="batch-settings-title" tabindex="-1">
+          <h2 id="batch-settings-title">批量应用计划设置</h2>
+          <fieldset :disabled="busy">
+            <legend>选择已绑定的千川账户（已选 {{ batchSettingsSelected.length }} 个）</legend>
+            <label v-for="account in batchSettingsDialog.accounts" :key="account.id" class="batch-settings-account">
+              <input v-model="batchSettingsSelected" type="checkbox" :value="account.id" />
+              <span><strong>{{ account.name }} · {{ account.advertiserId }}</strong><small>抖音账号 {{ account.accountNames.join('、') }}</small></span>
+            </label>
+          </fieldset>
+          <strong>将覆盖以下设置</strong>
+          <dl>
+            <template v-for="item in batchSettingsSummary" :key="item.name">
+              <dt>{{ item.name }}</dt><dd>{{ item.value }}</dd>
+            </template>
+          </dl>
+          <p class="hint">保留各账户的自动发布开关。参数变化的定时计划需重新确认。</p>
+          <p v-if="batchSettingsError" class="reason" role="alert">{{ batchSettingsError }}</p>
+          <div class="row-actions">
+            <button class="btn" :disabled="busy" @click="batchSettingsDialog = null">取消</button>
+            <button class="btn primary" :disabled="busy || !batchSettingsSelected.length" @click="applyBatchSettings">
+              {{ busy ? '应用中…' : '确认批量应用' }}
+            </button>
+          </div>
+        </section>
+      </div>
       <div v-if="scheduleDialog" class="schedule-mask" @click.self="!busy && (scheduleDialog = null)" @keydown.esc.stop="!busy && (scheduleDialog = null)">
         <section ref="schedulePanel" class="schedule-dialog" role="dialog" aria-modal="true" aria-labelledby="schedule-title" tabindex="-1">
           <h2 id="schedule-title">确认千川到点自动创建计划</h2>
@@ -780,6 +920,7 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
           <div><h2>计划设置 · {{ selectedQcName }}</h2><p>当前执行组合 {{ strategyName(activeStrategy) }}</p></div>
           <div class="row-actions">
             <button v-if="editingStrategy !== activeStrategy" class="btn" :disabled="busy || loading" @click="saveSettings(false)">保存组合</button>
+            <button class="btn" :disabled="busy || loading" @click="openBatchSettings">批量应用</button>
             <button class="btn primary" :disabled="busy || loading || !qianchuanAccountId" @click="saveSettings(true)">保存并应用</button>
           </div>
         </div>
@@ -844,6 +985,13 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
 .supplement-summary progress{width:68px;height:8px;margin:0 6px;vertical-align:middle;accent-color:var(--brand)}
 .supplement-setting{border-top:1px solid var(--border);padding-top:10px;margin-top:12px}
 .schedule-tag{color:var(--brand)!important;font-size:12px}.schedule-mask{position:fixed;inset:0;z-index:1300;display:flex;align-items:center;justify-content:center;padding:18px;background:rgba(15,23,42,.3)}
+.batch-settings-mask{z-index:1400}
+.batch-settings-dialog{width:min(620px,100%)}
+.batch-settings-dialog fieldset{min-width:0;margin:0;padding:6px 12px 8px;border:1px solid var(--border);border-radius:var(--radius-control)}
+.batch-settings-dialog legend{padding:0 5px;font-size:13px}
+.batch-settings-account{display:flex;gap:9px;align-items:flex-start;padding:6px 0;font-size:13px;cursor:pointer}
+.batch-settings-account span{display:grid;gap:3px;min-width:0;overflow-wrap:anywhere}
+.batch-settings-account small{color:var(--text-muted)}
 .schedule-dialog{display:flex;flex-direction:column;gap:12px;width:min(520px,100%);max-height:90vh;overflow:auto;padding:22px;background:var(--surface,#fff);color:var(--text);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow-card)}
 .schedule-dialog h2{margin:0;font-size:18px}.schedule-dialog>strong{overflow-wrap:anywhere}.schedule-dialog dl{display:grid;grid-template-columns:125px minmax(0,1fr);gap:8px;margin:0;font-size:12px}.schedule-dialog dt{color:var(--text-muted)}.schedule-dialog dd{margin:0;overflow-wrap:anywhere}.schedule-time{display:flex;flex-direction:column;gap:7px;font-size:12px}.schedule-time input{min-height:34px;padding:6px 9px;border:1px solid var(--border);border-radius:var(--radius-control);background:#fff;color:var(--text);font:inherit}
 .plans-page{display:flex;flex:1 1 auto;flex-direction:column;gap:7px;width:100%;min-width:0;min-height:0;overflow:hidden;color:var(--text)}

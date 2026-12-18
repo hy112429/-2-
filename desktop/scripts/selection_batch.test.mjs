@@ -77,7 +77,7 @@ test('有效候选缓存直接返回，修改筛选、游标或账号待复核�
   assert.equal(liveReads, 4)
 })
 
-test('慢速采集失败后仍间隔90秒，暂停等待不会发出下一次列表请求', async () => {
+test('慢速采集失败后仍间隔10秒，暂停等待不会发出下一次列表请求', async () => {
   const start = settingsViewSource.indexOf('async function readBatchCandidateList(')
   const end = settingsViewSource.indexOf('async function collectBatchCandidatePoolByQuota(', start)
   const emitted = ts.transpileModule(settingsViewSource.slice(start, end), {
@@ -97,14 +97,14 @@ test('慢速采集失败后仍间隔90秒，暂停等待不会发出下一次列
   const read = new Function('stableJson', 'runRecovery', 'window', 'reportSelectionProgress',
     'candidatePoolNextReadAt', 'candidatePoolLastReadFinishedAt', 'CANDIDATE_POOL_READ_INTERVAL_MS',
     'manualPausePending', 'selectionViewUnmounted', 'Date', emitted + '\nreturn readBatchCandidateList')(
-    JSON.stringify, async () => null, window, () => {}, deadlines, 0, 90_000,
+    JSON.stringify, async () => null, window, () => {}, deadlines, 0, Number(settingsViewSource.match(/const CANDIDATE_POOL_READ_INTERVAL_MS = ([\d_]+)/)[1].replaceAll("_", "")),
     () => paused, false, { now: () => now }
   )
   const params = { accountId: 11, settings: { _candidateListVerificationLimit: 90 } }
   const run = () => read('batch', 'hotSpot', 0, params, false, () => {})
   await assert.rejects(run, /普通列表超时/)
   await run()
-  assert.equal(calls[1].at - calls[0].at, 90_000)
+  assert.equal(calls[1].at - calls[0].at, 10_000)
   assert.equal(calls[1].params.settings._candidateListVerificationLimit, 30)
   assert.equal(calls[1].params.settings._candidatePoolScrollSteps, 1)
   assert.equal(calls[1].params.settings._candidatePoolSlowCollection, true)
@@ -276,25 +276,46 @@ test('配额池和总量池同步剔除采集中才被标为已占用的商品',
   }
 })
 
-test('候选池总量按采集账号均分，核验上限按尚缺份额的 150% 计算', () => {
+test('候选池总量：旧批次均分保留，新批次按账号配额顺序准备；核验上限按尚缺份额的 150% 计算', () => {
   const start = settingsViewSource.indexOf('const CANDIDATE_LIST_VERIFICATION_PERCENT')
   const end = settingsViewSource.indexOf('const COLLECTOR_MANUAL_REVIEW_PATTERN', start)
   assert.ok(start >= 0 && end > start)
   const code = ts.transpileModule(settingsViewSource.slice(start, end), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
   }).outputText
-  const { collectorPoolShare, collectorPoolRemaining, validateCollectorPoolCapacity, collectorSourceShare,
-    candidateListVerificationLimit, requireListVerification } =
-    new Function('CANDIDATE_POOL_SOURCE_ORDER', code + '\nreturn { collectorPoolShare, collectorPoolRemaining, validateCollectorPoolCapacity, collectorSourceShare, candidateListVerificationLimit, requireListVerification }')(
+  const { collectorPoolShare, collectorPoolRemaining, collectorSequentialRoundRemaining, validateCollectorPoolCapacity, collectorSourceShare,
+    candidateListVerificationLimit, requireListVerification, candidateCollectorDonors } =
+    new Function('CANDIDATE_POOL_SOURCE_ORDER', code + '\nreturn { collectorPoolShare, collectorPoolRemaining, collectorSequentialRoundRemaining, validateCollectorPoolCapacity, collectorSourceShare, candidateListVerificationLimit, requireListVerification, candidateCollectorDonors }')(
       ['selectionSquare', 'hotSpot', 'allianceRank']
     )
   const accountIds = [4, 5]
   assert.deepEqual(accountIds.map((id) => collectorPoolShare(171, accountIds, id)), [86, 85])
   assert.deepEqual(accountIds.map((id) => collectorPoolShare(300, accountIds, id)), [150, 150])
   assert.deepEqual(accountIds.map((id) => collectorPoolShare(300, accountIds, id, 100)), [100, 100])
+  // 旧批次均分容量校验保留
   assert.doesNotThrow(() => validateCollectorPoolCapacity(120, accountIds))
   assert.throws(() => validateCollectorPoolCapacity(121, accountIds), /合计上限 120 件/)
   assert.doesNotThrow(() => validateCollectorPoolCapacity(180, [4, 5, 6]))
+  // 新批次：按账号配额顺序准备；总目标更大时按顺序继续采
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(100, accountIds, id, 60, true)), [60, 40])
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(120, accountIds, id, 60, true)), [60, 60])
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(200, accountIds, id, 60, true)), [120, 80])
+  assert.deepEqual(accountIds.map((id) => collectorPoolShare(171, accountIds, id, 60, true)), [111, 60])
+  assert.doesNotThrow(() => validateCollectorPoolCapacity(200, accountIds, 60, true))
+  assert.equal(collectorPoolRemaining(100, accountIds, 4, new Map(), 60, true), 60)
+  assert.equal(collectorPoolRemaining(100, accountIds, 5, new Map(), 60, true), 40)
+  // 继续采也按账号顺序：第一个账号本轮只采满一个配额，不能先把后续轮次一次采完
+  assert.equal(collectorSequentialRoundRemaining(200, accountIds, 4, new Map(), 60), 60)
+  assert.equal(collectorSequentialRoundRemaining(200, accountIds, 5, new Map(), 60), 60)
+  const firstRoundFirst = new Map(Array.from({ length: 60 }, (_, id) => [String(id), { collectedByAccountId: 4 }]))
+  assert.equal(collectorSequentialRoundRemaining(200, accountIds, 4, firstRoundFirst, 60), 0)
+  assert.equal(collectorSequentialRoundRemaining(200, accountIds, 5, firstRoundFirst, 60), 60)
+  const firstRoundBoth = new Map([
+    ...Array.from({ length: 60 }, (_, id) => [String(id), { collectedByAccountId: 4 }]),
+    ...Array.from({ length: 60 }, (_, id) => [String(60 + id), { collectedByAccountId: 5 }])
+  ])
+  assert.equal(collectorSequentialRoundRemaining(200, accountIds, 4, firstRoundBoth, 60), 60)
+  assert.equal(collectorSequentialRoundRemaining(200, accountIds, 5, firstRoundBoth, 60), 20)
   const rules = [
     { sourceKey: 'hotSpot', target: 20 },
     { sourceKey: 'allianceRank', target: 50 },
@@ -310,6 +331,13 @@ test('候选池总量按采集账号均分，核验上限按尚缺份额的 150%
   const fullShare = new Map(Array.from({ length: 100 }, (_, id) => [String(id), { collectedByAccountId: 4 }]))
   assert.equal(collectorPoolRemaining(200, accountIds, 4, fullShare, 100), 0)
   assert.equal(collectorPoolRemaining(200, accountIds, 5, fullShare, 100), 100)
+  fullShare.set('supplement', { collectedByAccountId: 4, fillsCollectorAccountId: 5 })
+  assert.equal(collectorPoolRemaining(200, accountIds, 4, fullShare, 100), 0)
+  assert.equal(collectorPoolRemaining(200, accountIds, 5, fullShare, 100), 99)
+  const blocked = new Set([5, 6])
+  const access = { isBlocked: (id) => blocked.has(id), skip: (id) => id === 5 }
+  assert.deepEqual(candidateCollectorDonors([4, 5, 6], 4, true, access), [5])
+  assert.deepEqual(candidateCollectorDonors([4, 5, 6], 6, true, access), [])
   assert.deepEqual(accountIds.map((id) => candidateListVerificationLimit(collectorPoolShare(80, accountIds, id))), [60, 60])
   const stored = new Map(Array.from({ length: 35 }, (_, id) => [String(id), { collectedByAccountId: 4 }]))
   assert.equal(candidateListVerificationLimit(collectorPoolRemaining(80, accountIds, 4, stored)), 8)
@@ -322,6 +350,162 @@ test('候选池总量按采集账号均分，核验上限按尚缺份额的 150%
   assert.throws(() => requireListVerification({ listVerification: { checkedIds: ['101', '102', '103'], hasMore: false } }, 2),
     /核验未返回有效的数量回执/)
   assert.equal([...settingsViewSource.matchAll(/_candidateListVerificationLimit: verificationLimit/g)].length, 2)
+})
+
+function candidateLoginFixture() {
+  function section(from, to) {
+    const start = settingsViewSource.indexOf(from)
+    const end = settingsViewSource.indexOf(to, start)
+    assert.ok(start >= 0 && end > start)
+    return settingsViewSource.slice(start, end)
+  }
+  const code = ts.transpileModule([
+    section('function scheduleCandidatePoolResume(', 'function cooldownAutoResumeDecision('),
+    section('function collectorPoolShare(', 'function candidateCollectorDonors('),
+    section('async function loadCandidatePoolCollectorAccess(', 'async function readBatchCandidateList(')
+  ].join('\n'), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  return new Function('toUserSelectionError', `
+    const ref = (value) => ({ value });
+    const pool = { status: 'collecting', target: 4, collectorAccountIds: [4, 5], rows: [],
+      sourceState: { autoResumeAllowed: true, collectors: {} } };
+    const batch = { batchId: 'batch', state: 'needs_retry', accounts: [4, 5].map(accountId => ({
+      accountId, accountName: String(accountId), state: 'queued'
+    })), payload: { candidatePool: pool, settingsSnapshot: {
+      candidateCollectorSequentialQuota: true, candidateCollectorShareLimit: 2
+    }, accountContexts: Object.fromEntries([4, 5].map(id => [id, {
+      profileKey: 'account-' + id, resolvedProfilePath: 'profile-' + id
+    }])) }};
+    const recoveryBatch = ref(batch), selectionWorkflowMode = ref('pool'), manualPauseRequested = ref(false);
+    const selectionCooldownRemaining = ref(0), loginPreflight = ref(null), busy = ref(false), error = ref('');
+    const recoverySelectionBatchId = ref(null), recoverySelectedAccountIds = ref([]);
+    const loginLostCollectorBatchId = ref(null), loginLostCollectorIds = new Set();
+    const props = { dialogOnly: false }, sessionSelectionBatchId = batch.batchId, selectionViewUnmounted = false;
+    const CANDIDATE_POOL_READ_INTERVAL_MS = 10_000, CANDIDATE_LIST_VERIFICATION_PERCENT = 100;
+    const CANDIDATE_COLLECTOR_SHARE_LIMIT = 60, DB_PATH = 'fixture';
+    const COLLECTOR_PAGE_BLOCKED_LOG = 'WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED';
+    const COLLECTOR_PAGE_RECOVERED_LOG = 'INFO_CANDIDATE_COLLECTOR_PAGE_RECOVERED';
+    const COLLECTOR_WAIT_NOTICE = '等待采集账号恢复';
+    const hasStaleReadyPoolAccount = () => false, requiresManualAccountRecovery = () => false;
+    const freshPublishRecoveryBlock = () => false, canResumePendingCandidatePool = async () => true;
+    const batchIsManuallyPaused = (item) => item?.payload.manualPause?.active === true;
+    const candidatePoolRateLimitDeadline = () => pool.sourceState.rateLimitDeadline ?? 0;
+    const safeCandidateCollectorErrorDetail = String, normalizedResourcePath = (path) => path.toLowerCase();
+    const showSavedPoolCheckpoint = () => {};
+    let candidatePoolResumeTimer = null, candidatePoolLoginWaitBatchId = null, nextCollectorLoginProbe = 0;
+    let automaticPoolResumeBatchId = null, timer = null;
+    const logs = [], starts = [], probes = [], profiles = { 4: 'profile-4', 5: 'profile-5' };
+    const checks = { 4: async () => ({ state: 'unknown' }), 5: async () => ({ state: 'unknown' }) };
+    const window = {
+      setTimeout(callback, delay) { timer = { callback, delay }; return 1; },
+      api: { browser: { validateProfilePath: async ({profilePath}) => ({ ok: true, path: profilePath }) },
+        account: { checkWebLogin: async (platform, id) => { probes.push([platform, id]); return checks[id](); } } }
+    };
+    const clearCandidatePoolResumeTimer = () => { candidatePoolResumeTimer = null; timer = null; };
+    const runEngine = async (_, args) => ({ settings: { account: { browserProfilePath: profiles[args.at(-1)] } } });
+    const runRecovery = async (args, entry) => {
+      if (args[1] === 'logs') return { runLogs: [...logs] };
+      if (args[1] === 'latest') return { batch: recoveryBatch.value };
+      if (args[1] === 'append') { logs.push(entry); return {}; }
+      throw new Error(args.join(' '));
+    };
+    const startSelection = async () => { starts.push({ id: automaticPoolResumeBatchId, ids: recoverySelectedAccountIds.value }); return true; };
+    ${code}
+    return { batch, pool, recoveryBatch, manualPauseRequested, selectionCooldownRemaining,
+      error, logs, probes, starts, profiles, checks, isCollectorLoginLost, isConfirmedLoginLostReason,
+      loadCandidatePoolCollectorAccess, candidateCollectorsAwaitingLogin, recheckCandidateCollectorLogin,
+      schedule(waitOnly = true) { candidatePoolLoginWaitBatchId = waitOnly ? batch.batchId : null; scheduleCandidatePoolResume(batch, pool); },
+      get timer() { return timer; },
+      async tick() { const current = timer; timer = null; current.callback(); await new Promise(setImmediate); }
+    };
+  `)(errorUxModule.exports.toUserSelectionError)
+}
+
+test('采集登录恢复：只有明确掉线在两处标灰并跳过，断连和未知沿用原处理', async () => {
+  const f = candidateLoginFixture()
+  for (const reason of ['ACCOUNT_SWITCH_LOGIN：需要登录', '百应当前显示登录页面', 'login_required']) {
+    assert.equal(f.isConfirmedLoginLostReason(reason), true)
+  }
+  for (const reason of ['ACCOUNT_SWITCH_DISCONNECT：连接中断', 'ACCOUNT_SWITCH_LOGIN：登录态无法确认',
+    'LOGIN_OR_PAGE_STATE_UNCONFIRMED', '登录状态未确认', 'ACCOUNT_SWITCH_CAPTCHA：请完成安全验证']) {
+    assert.equal(f.isConfirmedLoginLostReason(reason), false)
+  }
+  let access = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], false)
+  await access.markBlocked(4, '百应当前显示登录页面')
+  assert.equal(access.skip(4), true)
+  assert.equal(access.skip(5), false)
+  await access.markBlocked(5, 'ACCOUNT_SWITCH_DISCONNECT：连接中断')
+  access = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], true)
+  assert.equal(access.skip(4), true)
+  assert.equal(access.skip(5), false)
+  await access.markReady(4)
+  assert.equal(f.isCollectorLoginLost(4), true)
+  assert.equal(f.isCollectorLoginLost(5), false)
+  assert.match(settingsViewSource, /v-for="task in batchStageProgress\.tasks"[^>]+isCollectorLoginLost\(task\.id\)/)
+  assert.match(settingsViewSource, /v-for="account in selectionScopeAccounts"[^>]+isCollectorLoginLost\(account\.id\)/)
+})
+
+test('采集登录恢复：全停时只复查，确认恢复后从原批次自动续采', async () => {
+  const f = candidateLoginFixture()
+  const access = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], false)
+  await access.markBlocked(4, 'ACCOUNT_SWITCH_LOGIN')
+  await access.markBlocked(5, 'ACCOUNT_SWITCH_LOGIN')
+  const saved = [{ productId: '100000001', collectedByAccountId: 5, fillsCollectorAccountId: 4 }]
+  f.pool.rows = structuredClone(saved)
+  f.checks[4] = async () => { throw new Error('登录复查超时') }
+  f.checks[5] = async () => ({ state: 'logged_in' })
+  f.schedule()
+  assert.equal(f.timer.delay, 30_000)
+  await f.tick()
+  assert.deepEqual(f.probes, [['baiying', 4]])
+  assert.equal(f.starts.length, 0)
+  assert.equal(f.isCollectorLoginLost(4), true)
+  await f.tick()
+  assert.deepEqual(f.probes, [['baiying', 4], ['baiying', 5]])
+  assert.deepEqual(f.starts, [{ id: 'batch', ids: [4, 5] }])
+  assert.equal(f.isCollectorLoginLost(5), false)
+  assert.equal(f.isCollectorLoginLost(4), true)
+  const next = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], false)
+  assert.deepEqual([4, 5].filter(id => !next.skip(id)), [5])
+  assert.deepEqual(f.pool.rows, saved)
+  f.pool.rows.push({ productId: '100000002', collectedByAccountId: 4 })
+  assert.deepEqual(f.candidateCollectorsAwaitingLogin(f.batch, f.pool, next.loginLostIds()), [])
+})
+
+test('采集登录恢复：仍有可用账号时照常续采，复查未确认的掉线账号继续跳过', async () => {
+  const f = candidateLoginFixture()
+  const access = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], false)
+  await access.markBlocked(4, 'ACCOUNT_SWITCH_LOGIN')
+  f.checks[4] = async () => ({ state: 'verification_required' })
+  f.schedule(false)
+  await f.tick()
+  assert.deepEqual(f.probes, [['baiying', 4]])
+  assert.equal(f.starts.length, 1)
+  const next = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], false)
+  assert.deepEqual([4, 5].filter(id => !next.skip(id)), [5])
+  assert.equal(f.isCollectorLoginLost(4), true)
+})
+
+test('采集登录恢复：资料变化、暂停、限流和切换批次不会误续采', async () => {
+  for (const reason of ['资料不符', '手动暂停', '限流', '探测期间切换批次', '探测期间改变资料']) {
+    const f = candidateLoginFixture()
+    const access = await f.loadCandidatePoolCollectorAccess(f.batch, [4, 5], false)
+    await access.markBlocked(4, 'ACCOUNT_SWITCH_LOGIN')
+    f.checks[4] = async () => {
+      if (reason === '探测期间切换批次') f.recoveryBatch.value = { ...f.batch, batchId: 'other' }
+      if (reason === '探测期间改变资料') f.profiles[4] = 'changed-profile'
+      return { state: 'logged_in' }
+    }
+    if (reason === '资料不符') f.profiles[4] = 'other-profile'
+    if (reason === '手动暂停') f.manualPauseRequested.value = true
+    if (reason === '限流') f.pool.sourceState.rateLimitDeadline = Date.now() + 90_000
+    f.schedule()
+    if (f.timer) await f.tick()
+    assert.deepEqual(f.probes, reason.startsWith('探测期间') ? [['baiying', 4]] : [], reason)
+    assert.equal(f.starts.length, 0, reason)
+    assert.equal(f.logs.length, 1, reason)
+    if (reason !== '探测期间切换批次') assert.equal(f.isCollectorLoginLost(4), true, reason)
+    assert.equal(f.error.value, '', reason)
+  }
 })
 
 test('热点直到类目扫描完成且没有未确认项才允许转移缺额', () => {

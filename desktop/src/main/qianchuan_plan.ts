@@ -26,6 +26,28 @@ function validId(value: unknown): number {
   return id
 }
 function value(value: unknown): string { return typeof value === 'string' ? value : String(value ?? '') }
+function planSettingArgs(params: Json, activateStrategy: boolean): string[] {
+  const budget = Number(params['dailyBudgetYuan'])
+  if (!Number.isSafeInteger(budget)) throw new Error('日预算须为整数元')
+  const source = value(params['videoSource'])
+  if (!['uploaded', 'my_video', 'both'].includes(source)) throw new Error('视频来源无效')
+  return [
+    '--daily-budget-yuan', String(budget), '--video-source', source,
+    '--long-running', params['longRunning'] === false ? '0' : '1',
+    '--smart-coupon', params['smartCoupon'] === false ? '0' : '1',
+    '--aigc-enabled', params['aigcEnabled'] === true ? '1' : '0',
+    '--strategy-json', JSON.stringify({
+      strategyKey: value(params['strategyKey']),
+      activateStrategy,
+      reviewBeforePublish: params['reviewBeforePublish'] === true,
+      roiOverride: value(params['roiOverride']),
+      deliveryStartDate: value(params['deliveryStartDate']),
+      deliveryEndDate: value(params['deliveryEndDate']),
+      homeVisibility: value(params['homeVisibility'])
+    })
+  ]
+}
+
 function usesUploadedMaterials(source: unknown): boolean { return source === 'uploaded' || source === 'both' }
 async function command(action: string, args: string[] = []): Promise<Json> {
   const outcome = await runEngineCommand('qianchuan_plan.py', ['--db', getClientPaths().databasePath, action, ...args])
@@ -454,26 +476,28 @@ export function registerQianchuanPlanIpc(): void {
   }))
   ipcMain.handle('qianchuan:plan:saveSettings', (_event, raw: unknown) => reply(() => {
     const params = object(raw)
-    const budget = Number(params['dailyBudgetYuan'])
-    if (!Number.isSafeInteger(budget)) throw new Error('日预算须为整数元')
-    const source = value(params['videoSource'])
-    if (!['uploaded', 'my_video', 'both'].includes(source)) throw new Error('视频来源无效')
     return command('set-settings', [
       '--qianchuan-account-id', String(validId(params['qianchuanAccountId'])),
-      '--daily-budget-yuan', String(budget), '--video-source', source,
       '--enabled', params['enabled'] === true ? '1' : '0',
-      '--long-running', params['longRunning'] === false ? '0' : '1',
-      '--smart-coupon', params['smartCoupon'] === false ? '0' : '1',
-      '--aigc-enabled', params['aigcEnabled'] === true ? '1' : '0',
-      '--strategy-json', JSON.stringify({
-        strategyKey: value(params['strategyKey']),
-        activateStrategy: params['activateStrategy'] !== false,
-        reviewBeforePublish: params['reviewBeforePublish'] === true,
-        roiOverride: value(params['roiOverride']),
-        deliveryStartDate: value(params['deliveryStartDate']),
-        deliveryEndDate: value(params['deliveryEndDate']),
-        homeVisibility: value(params['homeVisibility'])
-      })
+      ...planSettingArgs(params, params['activateStrategy'] !== false)
+    ])
+  }))
+  ipcMain.handle('qianchuan:plan:applyBatchSettings', (_event, raw: unknown) => reply(async () => {
+    const params = object(raw)
+    const bindings = params['targets']
+    if (!Array.isArray(bindings) || bindings.length === 0) throw new Error('请选择已绑定的千川账户')
+    const targets = bindings.map((binding: unknown) => {
+      const target = object(binding)
+      return {
+        accountId: validId(target['accountId']),
+        qianchuanAccountId: validId(target['qianchuanAccountId']),
+        principalAccountId: validId(target['principalAccountId']),
+        advertiserId: value(target['advertiserId'])
+      }
+    })
+    return command('apply-batch-settings', [
+      '--binding-targets-json', JSON.stringify(targets),
+      ...planSettingArgs(params, true)
     ])
   }))
   ipcMain.handle('qianchuan:plan:jobs', (_event, raw?: unknown) => reply(() => {

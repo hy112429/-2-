@@ -30,6 +30,8 @@ interface QueueRow {
   status: 'awaiting_confirmation' | 'scheduled' | 'cancelled'
   platform_status: 'not_uploaded' | 'uploading' | 'uploaded_waiting_publish' | 'submitting' | 'submitted_review' | 'needs_review' | 'submission_uncertain' | 'published' | 'isolated'
   platform_error: string
+  speech_model_wait_started_at: string
+  can_reset_upload: boolean
   screenshot_path: string
   execution_started_at: string | null
   platform_updated_at: string | null
@@ -106,6 +108,8 @@ const createFormOpen = ref(false)
 const formCardRef = ref<HTMLElement | null>(null)
 const schedulerSettingsOpen = ref(false)
 const publishProgress = ref<PublishProgressPayload | null>(null)
+const speechModelRequired = ref(false)
+const preparingSpeechModel = ref(false)
 const manualRetryNoDraftIds = ref<Record<number, boolean>>({})
 const selectedRetryIds = ref<number[]>([])
 const batchDeleteMode = ref(false)
@@ -126,8 +130,11 @@ watch(notice, (message) => {
 })
 
 function receivePublishProgress(progress: PublishProgressPayload): void {
+  const repeatedModelWait = progress.classification === 'CREATOR_SPEECH_MODEL_REQUIRED' && speechModelRequired.value
+  if (progress.classification === 'CREATOR_SPEECH_MODEL_REQUIRED') speechModelRequired.value = true
   progressEventsReceived += 1
   publishProgress.value = progress
+  if (repeatedModelWait) return
   if (progress.state === 'warning' && progress.message) notifyGlobal(progress.message, 'warning')
   if (progress.state === 'succeeded' || progress.state === 'warning' || progress.state === 'failed') void refresh()
 }
@@ -358,7 +365,7 @@ function syncDescriptionWithProduct(): void {
   form.value.description = selectedProduct.value?.product_name ?? ''
 }
 
-function runCli(args: string[], timeoutMs = 30_000, script = 'publish_queue.py'): Promise<Record<string, unknown>> {
+function runCli(args: string[], timeoutMs = 30_000, script = 'publish_queue.py', useQueueDb = true): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let taskId: string | null = null
     let settled = false
@@ -385,7 +392,7 @@ function runCli(args: string[], timeoutMs = 30_000, script = 'publish_queue.py')
       else handleEvent(event)
     })
     timer = window.setTimeout(() => finish(() => reject(new Error('发布队列命令超时'))), timeoutMs)
-    void window.api.engine.run({ script, args: ['--db', DB_PATH, ...args] })
+    void window.api.engine.run({ script, args: useQueueDb ? ['--db', DB_PATH, ...args] : args })
       .then((reply) => {
         if (!reply.taskId) finish(() => reject(new Error(reply.error ?? '发布队列命令启动失败')))
         else {
@@ -395,6 +402,56 @@ function runCli(args: string[], timeoutMs = 30_000, script = 'publish_queue.py')
       })
       .catch((error: unknown) => finish(() => reject(error instanceof Error ? error : new Error(String(error)))))
   })
+}
+
+async function checkSpeechModelBeforePublish(row: QueueRow): Promise<'ready' | 'unchecked' | 'waiting'> {
+  let required: unknown
+  try {
+    const directory = await window.api.dir.getDownloadDir()
+    const result = await runCli(['--check-publish-model', '--input', row.video_path, '--output-dir', directory],
+      75_000, 'auto_video_editor.py', false)
+    if (result.ok === true) required = result.speechModelRequired
+  } catch {
+    // 未登记等待的任务仍交给原发布检查处理其他媒体故障。
+  }
+  if (required === false) return 'ready'
+  if (required !== true && !row.speech_model_wait_started_at) return 'unchecked'
+  speechModelRequired.value = true
+  if (required === true && !row.speech_model_wait_started_at) {
+    const result = await runCli(['mark-speech-model-wait', '--id', String(row.id), '--account-id', String(row.account_id),
+      '--video-path', row.video_path, '--expected-status', row.platform_status])
+    if (result.ok !== true) throw new Error(String(result.error ?? '等待口播模型的检查点未能保存'))
+  }
+  const message = required === true ? '请先准备口播模型。任务保留原投稿和排期检查点。'
+    : '暂时无法确认口播模型已就绪，仍在原检查点等待。'
+  publishProgress.value = {
+    state: 'warning', queueId: row.id, accountId: row.account_id, productName: row.product_name,
+    stage: '等待准备口播模型', message, classification: 'CREATOR_SPEECH_MODEL_REQUIRED',
+    indeterminate: false, updatedAt: new Date().toISOString()
+  }
+  noticeError.value = false
+  notice.value = message
+  return 'waiting'
+}
+
+async function preparePublishSpeechModel(): Promise<void> {
+  if (preparingSpeechModel.value || !window.confirm('准备本地口播模型？如本机没有完整缓存，会下载约 500 MB 模型文件。')) return
+  preparingSpeechModel.value = true
+  try {
+    const directory = await window.api.dir.getDownloadDir()
+    const result = await runCli(['--prepare-publish-model', '--output-dir', directory],
+      30 * 60_000, 'auto_video_editor.py', false)
+    if (result.ok !== true) throw new Error(String(result.error ?? '口播模型准备失败'))
+    speechModelRequired.value = false
+    if (publishProgress.value?.classification === 'CREATOR_SPEECH_MODEL_REQUIRED') publishProgress.value = null
+    noticeError.value = false
+    notice.value = '口播模型已准备好，可以继续原发布任务。'
+  } catch (error) {
+    noticeError.value = true
+    notice.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    preparingSpeechModel.value = false
+  }
 }
 
 async function refreshSelectionBatch(): Promise<void> {
@@ -619,6 +676,7 @@ async function publishImmediately(row: QueueRow): Promise<void> {
     updatedAt: new Date().toISOString()
   }
   try {
+    if (await checkSpeechModelBeforePublish(row) === 'waiting') return
     const result = await window.api.publish.runImmediately(row.id)
     if (result.state === 'failed') {
       throw new Error(result.error ?? result.message ?? '马上发布未完成')
@@ -670,6 +728,7 @@ async function retryManually(row: QueueRow, clearFailure = false): Promise<void>
 
   busyId.value = row.id
   try {
+    if (clearFailure && await checkSpeechModelBeforePublish(row) === 'waiting') return
     // 先读取本条的最新检查点，确认后仍由主进程重新校验，防止页面上的旧状态触发重复投稿。
     const plan = await runCli(['manual-retry-plan', '--id', String(row.id)])
     if (plan.ok !== true) throw new Error(String(plan.error ?? '无法读取本条重发检查点'))
@@ -839,6 +898,8 @@ async function prepareCreatorUpload(row: QueueRow): Promise<void> {
   let copiedProductUrl = ''
   let screenshotPath = ''
   try {
+    const speechModel = await checkSpeechModelBeforePublish(row)
+    if (speechModel === 'waiting') return
     const profilePath = await getAccountProfilePath(row.account_id)
     publishProgress.value = { ...publishProgress.value, stage: '校验账号专属浏览器', message: '确认使用本账号的登录 profile', updatedAt: new Date().toISOString() }
     const validation = await window.api.browser.validateProfilePath({
@@ -847,7 +908,8 @@ async function prepareCreatorUpload(row: QueueRow): Promise<void> {
     })
     if (!validation.ok) throw new Error(validation.error ?? '账号浏览器目录校验失败')
 
-    const task = await runCli(['upload-start', '--id', String(row.id)])
+    const task = await runCli(['upload-start', '--id', String(row.id),
+      ...(speechModel === 'ready' ? ['--speech-model-ready'] : [])])
     if (task.ok !== true) throw new Error(String(task.error ?? '无法开始上传准备'))
     uploadStarted = true
     publishProgress.value = { ...publishProgress.value, stage: '连接创作者中心', message: '任务已锁定，开始准备视频上传', updatedAt: new Date().toISOString() }
@@ -949,6 +1011,7 @@ async function markPublished(row: QueueRow): Promise<void> {
 }
 
 async function resetUncertainUpload(row: QueueRow): Promise<void> {
+  if (!row.can_reset_upload) return
   if (!window.confirm(`请先查看${row.account_name}的创作者中心，确认“${row.product_name}”没有上传成功或生成草稿。确认后才会允许重试上传。`)) return
   await updateTask(row.id, 'reset-upload', '上传状态已重置；可以在确认无草稿后再次准备上传。')
 }
@@ -985,6 +1048,8 @@ async function submitPublish(row: QueueRow): Promise<void> {
   let submissionMayHaveBeenAttempted = false
   let screenshotPath = ''
   try {
+    const speechModel = await checkSpeechModelBeforePublish(row)
+    if (speechModel === 'waiting') return
     const profilePath = await getAccountProfilePath(row.account_id)
     const validation = await window.api.browser.validateProfilePath({
       profileKey: `account-${row.account_id}`,
@@ -992,7 +1057,8 @@ async function submitPublish(row: QueueRow): Promise<void> {
     })
     if (!validation.ok) throw new Error(validation.error ?? '账号浏览器目录校验失败')
 
-    const task = await runCli(['submit-start', '--id', String(row.id)])
+    const task = await runCli(['submit-start', '--id', String(row.id),
+      ...(speechModel === 'ready' ? ['--speech-model-ready'] : [])])
     if (task.ok !== true) throw new Error(String(task.error ?? '无法锁定发布任务'))
     submitLockAcquired = true
     publishProgress.value = {
@@ -1043,8 +1109,12 @@ async function submitPublish(row: QueueRow): Promise<void> {
       return
     }
     if (submitted.ok !== true) {
-      submissionMayHaveBeenAttempted = submitted.submissionAttempted !== false
-      const failedStatus = submissionMayHaveBeenAttempted ? 'submission_uncertain' : 'uploaded_waiting_publish'
+      const spokenReview = submitted.classification === 'CREATOR_SPOKEN_EFFICACY_REVIEW'
+      const spokenReviewMatches = spokenReview && submitted.submissionAttempted === false &&
+        submitted.queueId === row.id && submitted.accountId === row.account_id && submitted.productId === row.product_id
+      submissionMayHaveBeenAttempted = submitted.submissionAttempted !== false || (spokenReview && !spokenReviewMatches)
+      const failedStatus = spokenReviewMatches ? 'needs_review'
+        : submissionMayHaveBeenAttempted ? 'submission_uncertain' : 'uploaded_waiting_publish'
       const message = String(submitted.error ?? '抖音未返回发布确认')
       const saved = await runCli([
         'submit-finish', '--id', String(row.id), '--status', failedStatus, '--error', message,
@@ -1055,14 +1125,14 @@ async function submitPublish(row: QueueRow): Promise<void> {
       publishProgress.value = {
         ...publishProgress.value,
         state: 'failed',
-        stage: submissionMayHaveBeenAttempted ? '发布结果待核对' : '尚未提交发布',
+        stage: spokenReviewMatches ? '口播待人工核查' : submissionMayHaveBeenAttempted ? '发布结果待核对' : '尚未提交发布',
         message,
         error: message,
         indeterminate: false,
         updatedAt: new Date().toISOString()
       }
       noticeError.value = true
-      notice.value = submissionMayHaveBeenAttempted
+      notice.value = spokenReviewMatches ? message : submissionMayHaveBeenAttempted
         ? `发布结果不确定：${message} 请先检查创作者中心，确认结果前不要再次提交。`
         : `尚未提交发布：${message} 检查投稿后可以再次点击“发布”。`
       return
@@ -1327,7 +1397,10 @@ onMounted(() => {
   stopBrowserProgress = window.api.browser.onPublishProgress(receivePublishProgress)
   const receivedBeforeSnapshot = progressEventsReceived
   void window.api.publish.getProgress().then((progress) => {
-    if (progressEventsReceived === receivedBeforeSnapshot) publishProgress.value = progress
+    if (progressEventsReceived === receivedBeforeSnapshot) {
+      publishProgress.value = progress
+      if (progress.classification === 'CREATOR_SPEECH_MODEL_REQUIRED') speechModelRequired.value = true
+    }
   }).catch(() => undefined)
   void refresh()
   refreshTimer = window.setInterval(() => {
@@ -1390,6 +1463,9 @@ onUnmounted(() => {
         {{ quarantinedAutoTasks.length }} 条待核查任务已隔离；{{ autoPublishEnabled ? '其他可执行任务继续排队' : '可恢复全自动继续处理其他任务' }}
       </span>
       <span v-if="manualReviewActive">自动任务停在最终发布前</span>
+      <button v-if="speechModelRequired" class="button" type="button" :disabled="preparingSpeechModel" @click="preparePublishSpeechModel">
+        {{ preparingSpeechModel ? '正在准备口播模型…' : '准备口播模型' }}
+      </button>
       <button class="button auto-publish-toggle" :disabled="autoPublishToggleSaving || loading"
         @click="toggleAutoPublish">
         {{ autoPublishToggleSaving ? '保存中…' : autoPublishEnabled ? '暂停全自动' : '恢复全自动' }}
@@ -1620,7 +1696,7 @@ onUnmounted(() => {
                         <small v-else-if="queuePresentations.get(row.id)?.reason">{{ queuePresentations.get(row.id)?.reason }}</small>
                         <button v-if="row.status === 'scheduled'" class="text-button" :disabled="busyId === -row.account_id" @click="openCreatorCenter(row.account_id)">打开创作者中心</button>
                         <button v-if="row.platform_status === 'uploaded_waiting_publish'" class="text-button" :disabled="busyId === row.id" @click="markPublished(row)">我已在抖音发布（仅记录）</button>
-                        <button v-if="row.platform_status === 'needs_review' || row.platform_status === 'uploading'" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainUpload(row)">核实未上传后重置</button>
+                        <button v-if="row.can_reset_upload" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainUpload(row)">核实未上传后重置</button>
                         <button v-if="row.platform_status === 'submission_uncertain' || row.platform_status === 'submitting'" class="text-button" :disabled="busyId === row.id" @click="markPublished(row)">我已确认发布（仅记录）</button>
                         <button v-if="row.platform_status === 'submission_uncertain' || row.platform_status === 'submitting'" class="text-button danger" :disabled="busyId === row.id" @click="resetUncertainSubmission(row)">核实未发布后重置</button>
                         <button v-if="row.platform_status === 'uploaded_waiting_publish' && canRetryManually(row)" class="text-button" :disabled="busyId !== null" @click="retryManually(row)">恢复原投稿</button>

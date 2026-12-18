@@ -295,11 +295,55 @@ def append_run_logs(
 append_failure_log = append_run_log
 
 
+def _legacy_preflight_unconfirmed(connection: sqlite3.Connection, account: sqlite3.Row) -> bool:
+    if account["state"] != "failed" or not account["error"].startswith("ACCOUNT_SWITCH_LOGIN："):
+        return False
+    events = connection.execute(
+        "SELECT stage, code, message, detail, created_at FROM selection_run_logs "
+        "WHERE batch_id=? AND account_id=? AND (stage IN ('账号登录预检', '账号登录状态检查', '账号安全验证检查', "
+        "'账号浏览器连接检查') OR code IN ('ACCOUNT_SWITCH_LOGIN', 'ACCOUNT_SWITCH_CAPTCHA', "
+        "'WARNING_SELECTION_ACCOUNT_MANUAL_ACTION')) ORDER BY log_id DESC LIMIT 2",
+        (account["batch_id"], account["account_id"]),
+    ).fetchall()
+    if len(events) != 2:
+        return False
+    stop, check = events
+    if (stop["stage"] != "账号登录状态检查" or stop["code"] != "ACCOUNT_SWITCH_LOGIN"
+            or stop["message"] != account["error"] or check["stage"] != "账号登录预检"
+            or check["code"] != "WARNING_ACCOUNT_LOGIN_CHECK_UNCONFIRMED"
+            or not check["created_at"] <= stop["created_at"] <= account["updated_at"]):
+        return False
+    # 只匹配原预检写入的两段平台状态，不以诊断中的任意文本推断登录态。
+    states = re.fullmatch(
+        r"百应 \[(unknown|logged_in)\] (.*?)；创作者中心 \[(unknown|logged_in)\] (.*)",
+        check["detail"], flags=re.DOTALL,
+    )
+    if not states or "unknown" not in (states[1], states[3]):
+        return False
+    detail = check["detail"] + "\n" + stop["detail"]
+    return not re.search(
+        r"\[(?:login_required|verification_required)\]|验证码|安全验证|人机验证|滑块验证|扫码|"
+        r"请先登录|需要登录|登录失效|未登录|verify.?center|captcha|login required|not logged in",
+        detail, flags=re.IGNORECASE,
+    )
+
+
 def batch_dict(connection: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, Any]:
     accounts = connection.execute(
         "SELECT * FROM selection_run_accounts WHERE batch_id = ? ORDER BY sequence_no, account_id",
         (row["batch_id"],),
     ).fetchall()
+    recovery_accounts = []
+    for account in accounts:
+        saved = account_dict(account)
+        if row["state"] in ("in_progress", "needs_retry") and _legacy_preflight_unconfirmed(connection, account):
+            # 恢复时使用校正后的判断；原账号检查点和日志继续保留。
+            saved.update(
+                state="needs_retry",
+                error="ACCOUNT_LOGIN_STATE_UNCONFIRMED：原预检未确认登录状态，继续时重新预检。",
+                legacyLoginUnconfirmed=True,
+            )
+        recovery_accounts.append(saved)
     # 启动恢复只需近期日志；完整过程记录由 batch logs 单独查询。
     run_logs = list_run_logs(connection, row["batch_id"], limit=200)
     payload = decode_json(row["payload_json"], {})
@@ -319,7 +363,7 @@ def batch_dict(connection: sqlite3.Connection, row: sqlite3.Row) -> Dict[str, An
         "batchId": row["batch_id"],
         "state": row["state"],
         "payload": payload,
-        "accounts": [account_dict(item) for item in accounts],
+        "accounts": recovery_accounts,
         "runLogs": run_logs,
         "failureLogs": run_logs,
         "createdAt": row["created_at"],
@@ -331,10 +375,16 @@ CANDIDATE_COLLECTOR_SHARE_LIMIT = 60
 
 
 def _capped_collector_shares(settings: Any) -> Optional[dict[int, int]]:
-    if not isinstance(settings, dict) or "candidateCollectorShareLimit" not in settings:
+    if not isinstance(settings, dict):
         return None
-    limit = settings["candidateCollectorShareLimit"]
-    if type(limit) is not int or limit not in {60, 100}:
+    sequential = settings.get("candidateCollectorSequentialQuota") is True
+    if not sequential and "candidateCollectorShareLimit" not in settings:
+        return None
+    limit = settings.get("candidateCollectorShareLimit")
+    if sequential:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("每账号候选配额须为正整数")
+    elif type(limit) is not int or limit not in {60, 100}:
         raise ValueError("候选池份额上限须沿用本批的 60 或 100 件快照")
     collectors = settings.get("candidateCollectorAccountIds")
     target = settings.get("candidatePoolTarget")
@@ -343,6 +393,13 @@ def _capped_collector_shares(settings: Any) -> Optional[dict[int, int]]:
             len(set(collectors)) != len(collectors) or type(target) is not int or not 1 <= target <= 2000):
         raise ValueError("批次缺少有效的采集账号或候选池目标")
     capacity = len(collectors) * limit
+    if sequential:
+        # 每个完整轮次分给所有账号一段，最后一轮按快照账号顺序分完剩余目标。
+        rounds, remainder = divmod(target, capacity)
+        return {
+            account_id: rounds * limit + min(limit, max(0, remainder - index * limit))
+            for index, account_id in enumerate(collectors)
+        }
     if target > capacity:
         raise ValueError(f"候选池目标 {target} 件超过 {len(collectors)} 个采集账号的合计上限 {capacity} 件")
     share, remainder = divmod(target, len(collectors))
@@ -352,7 +409,8 @@ def _capped_collector_shares(settings: Any) -> Optional[dict[int, int]]:
 def _collector_source_shares(settings: Any) -> Optional[dict[tuple[int, str], int]]:
     if not isinstance(settings, dict) or settings.get("candidateCollectorSourceShares") is not True:
         return None
-    if settings.get("candidateCollectorShareLimit") != CANDIDATE_COLLECTOR_SHARE_LIMIT:
+    sequential = settings.get("candidateCollectorSequentialQuota") is True
+    if not sequential and settings.get("candidateCollectorShareLimit") != CANDIDATE_COLLECTOR_SHARE_LIMIT:
         raise ValueError("分配来源份额的新批次须使用每账号 60 件上限")
     shares = _capped_collector_shares(settings)
     if settings.get("candidatePoolMode") != "quota":
@@ -363,6 +421,9 @@ def _collector_source_shares(settings: Any) -> Optional[dict[tuple[int, str], in
     keys = ("selectionSquare", "hotSpot", "allianceRank")
     if set(targets) - set(keys) or sum(targets.values()) != settings["candidatePoolTarget"]:
         raise ValueError("来源配额合计须等于候选池目标")
+    # 顺序配额批次仍校验全池品类目标，不再为每个采集账号均分来源。
+    if sequential:
+        return None
     result = {}
     collectors = list(shares)
     offset = 0
@@ -421,7 +482,7 @@ POOL_CANDIDATE_FIELDS = frozenset({
     "categoryIds", "leafCategoryId", "categoryStatus", "categorySource", "sourceCategoryIds",
     "sourceCategoryId", "sourceCategoryName", "sources", "sourceRecords",
     "quotaRuleId", "sourceCategorySelection",
-    "analysisScore", "unifiedScore", "reusedFromBatchId",
+    "analysisScore", "unifiedScore", "reusedFromBatchId", "fillsCollectorAccountId",
     "verifiedPlatformFilters", "selectionTags",
 })
 
@@ -953,6 +1014,7 @@ def save_candidate_pool(
     by_product: dict[str, dict[str, Any]] = {}
     origin_rows_by_batch: dict[str, dict[str, dict[str, Any]]] = {}
     excluded_branches: Optional[tuple[set[str], set[tuple[str, str]]]] = None
+    blocked_collectors: Optional[set[int]] = None
     for candidate, is_existing in ([(row, True) for row in existing_rows] +
                                    [(row, False) for row in incoming_rows]):
         if not isinstance(candidate, dict):
@@ -1040,6 +1102,32 @@ def save_candidate_pool(
         elif safe["collectedByAccountId"] not in collector_ids:
             raise ValueError("候选商品来源账号不属于本批采集账号")
         previous_candidate = by_product.get(product_id)
+        if "fillsCollectorAccountId" in safe:
+            donor_id = safe["fillsCollectorAccountId"]
+            collector_id = safe["collectedByAccountId"]
+            if (collector_shares is None or type(donor_id) is not int or donor_id not in collector_shares
+                    or collector_id not in collector_shares or donor_id == collector_id or origin_batch_id):
+                raise ValueError("候选补采份额归属无效")
+            if not is_existing and not (previous_candidate and
+                    all(previous_candidate.get(key) == safe.get(key) for key in
+                        ("collectedByAccountId", "fillsCollectorAccountId", "sourceKey", "quotaRuleId"))):
+                if blocked_collectors is None:
+                    blocked_collectors = set()
+                    logs = connection.execute(
+                        "SELECT code, detail FROM selection_run_logs WHERE batch_id=? AND account_id=0 "
+                        "AND code IN ('WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED', "
+                        "'INFO_CANDIDATE_COLLECTOR_PAGE_RECOVERED') ORDER BY log_id", (batch_id,)
+                    )
+                    for entry in logs:
+                        match = re.match(r"^collectorId=(\d+)\b", entry["detail"])
+                        if match:
+                            account_id = int(match[1])
+                            if entry["code"] == "WARNING_CANDIDATE_COLLECTOR_PAGE_BLOCKED":
+                                blocked_collectors.add(account_id)
+                            else:
+                                blocked_collectors.discard(account_id)
+                if donor_id not in blocked_collectors or collector_id in blocked_collectors:
+                    raise ValueError("候选补采须由可用账号接手本批受阻账号的缺额")
         if not is_existing:
             pending_by_id.pop(product_id, None)
         if previous_candidate is None:
@@ -1080,13 +1168,14 @@ def save_candidate_pool(
     if len(by_product) > 2000:
         raise ValueError("候选池超过 2000 件上限")
     if collector_shares is not None:
-        counts = Counter(item["collectedByAccountId"] for item in by_product.values())
+        counts = Counter(item.get("fillsCollectorAccountId", item["collectedByAccountId"]) for item in by_product.values())
         for account_id, count in counts.items():
             share = collector_shares.get(account_id, 0)
             if count > share:
                 raise ValueError(f"采集账号 {account_id} 的候选商品 {count} 件超过本批份额 {share} 件")
     if source_shares is not None:
-        counts = Counter((item["collectedByAccountId"], item.get("sourceKey")) for item in by_product.values())
+        counts = Counter((item.get("fillsCollectorAccountId", item["collectedByAccountId"]), item.get("sourceKey"))
+                         for item in by_product.values())
         if any(count > source_shares.get(key, 0) for key, count in counts.items()):
             raise ValueError("候选商品超过该采集账号的来源分配份额")
     quota_transfers = value.get("quotaTransfers", previous.get("quotaTransfers", [])) if mode == "quota" else []
@@ -1426,8 +1515,9 @@ def _reuse_manual_candidate_pool(
 
     current_time = datetime.now(timezone.utc)
     incoming: list[Dict[str, Any]] = []
-    collected_counts = Counter(row.get("collectedByAccountId") for row in retained)
-    source_counts = Counter((row.get("collectedByAccountId"), row.get("sourceKey")) for row in retained)
+    collected_counts = Counter(row.get("fillsCollectorAccountId", row.get("collectedByAccountId")) for row in retained)
+    source_counts = Counter((row.get("fillsCollectorAccountId", row.get("collectedByAccountId")), row.get("sourceKey"))
+                            for row in retained)
     hints: list[str] = []
     selected_rows = [(row, False) for row in selected_pool["rows"]]
     selected_rows.extend((row, True) for row in selected_pool.get("revalidationRows") or [])
@@ -1470,7 +1560,9 @@ def _reuse_manual_candidate_pool(
             if remaining_by_rule.get(rule_id, 0) <= 0:
                 continue
             remaining_by_rule[rule_id] -= 1
-        incoming.append({**candidate, "reusedFromBatchId": source_batch_id})
+        reused_candidate = {**candidate, "reusedFromBatchId": source_batch_id}
+        reused_candidate.pop("fillsCollectorAccountId", None)
+        incoming.append(reused_candidate)
         if collector_shares is not None:
             collected_counts[collector_id] += 1
         if source_shares is not None:
@@ -2598,6 +2690,11 @@ def refresh_candidate_fetch_batch(
         new_settings.get("candidateCollectorShareLimit") if isinstance(new_settings, dict) else None
     ):
         raise ValueError("恢复批次不能更换采集账号候选份额上限，请保留原批次设置。")
+    if isinstance(old_settings, dict) and isinstance(new_settings, dict) and (
+        (old_settings.get("candidateCollectorSequentialQuota") is True) !=
+        (new_settings.get("candidateCollectorSequentialQuota") is True)
+    ):
+        raise ValueError("恢复批次不能更换采集账号候选份额分配方式，请保留原批次设置。")
     _capped_collector_shares(new_settings)
     if isinstance(old_settings, dict) and old_settings.get("candidateCollectorSourceShares") != (
         new_settings.get("candidateCollectorSourceShares") if isinstance(new_settings, dict) else None

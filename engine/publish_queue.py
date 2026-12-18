@@ -37,6 +37,14 @@ CART_ROW_RETRY_SQL = (
     "AND (SELECT outcome FROM publish_queue_events WHERE task_id = {queue}.id ORDER BY id DESC LIMIT 1) "
     f"= '{CART_ROW_RETRY_PENDING}'"
 )
+UPLOADED_REVIEW_CHECKPOINT_SQL = (
+    "COALESCE((SELECT stage = '抖音发布' AND outcome = 'needs_review' FROM publish_queue_events "
+    "WHERE task_id = {task_id} AND stage IN ('抖音上传', '抖音发布') ORDER BY id DESC LIMIT 1), 0)"
+)
+CAN_RESET_UPLOAD_SQL = (
+    "CASE WHEN q.platform_status IN ('needs_review', 'uploading') THEN NOT "
+    + UPLOADED_REVIEW_CHECKPOINT_SQL.format(task_id="q.id") + " ELSE 0 END"
+)
 
 PRODUCT_PUBLISH_LOCK_SQL = "(status <> 'cancelled' OR platform_status NOT IN ('not_uploaded', 'isolated'))"
 PERMANENT_PRODUCT_FAILURE_SQL = (
@@ -63,6 +71,7 @@ CREATE TABLE IF NOT EXISTS publish_queue (
     batch_generated INTEGER NOT NULL DEFAULT 0,
     platform_status TEXT NOT NULL DEFAULT 'not_uploaded',
     platform_error TEXT NOT NULL DEFAULT '',
+    speech_model_wait_started_at TEXT NOT NULL DEFAULT '',
     screenshot_path TEXT NOT NULL DEFAULT '',
     execution_started_at TEXT,
     isolated_from_status TEXT NOT NULL DEFAULT '',
@@ -174,6 +183,7 @@ def ensure_schema(connection: sqlite3.Connection, *, initialize_auto_publish_def
         "description": "TEXT NOT NULL DEFAULT ''",
         "platform_status": "TEXT NOT NULL DEFAULT 'not_uploaded'",
         "platform_error": "TEXT NOT NULL DEFAULT ''",
+        "speech_model_wait_started_at": "TEXT NOT NULL DEFAULT ''",
         "screenshot_path": "TEXT NOT NULL DEFAULT ''",
         "execution_started_at": "TEXT",
         "isolated_from_status": "TEXT NOT NULL DEFAULT ''",
@@ -263,6 +273,7 @@ def product_publish_locks(
     require_active_account(connection, account_id)
     fields = (
         "product_id, product_name, id, status, platform_status, updated_at, schedule_at, platform_error, auto_publish, "
+        "speech_model_wait_started_at, "
         f"{PERMANENT_PRODUCT_FAILURE_SQL} AS permanent_failure, "
         f"({CART_ROW_RETRY_SQL.format(queue='publish_queue')}) AS cart_row_retry_pending, "
         "(platform_status = 'needs_review' AND "
@@ -316,6 +327,7 @@ def product_publish_locks(
             "deferredSubmissions": [],
             "cartRowRetryPending": [],
             "cartRowRetryFailed": [],
+            "speechModelWaiting": [],
             "updatedAt": str(row["updated_at"] or ""),
         })
         lock["taskIds"].append(int(row["id"]))
@@ -330,6 +342,7 @@ def product_publish_locks(
         lock["deferredSubmissions"].append(bool(row["deferred_submission"]))
         lock["cartRowRetryPending"].append(bool(row["cart_row_retry_pending"]))
         lock["cartRowRetryFailed"].append(bool(row["cart_row_retry_failed"]))
+        lock["speechModelWaiting"].append(bool(row["speech_model_wait_started_at"]))
     return {"ok": True, "accountId": account_id, "locks": list(locks.values())}
 
 
@@ -596,7 +609,7 @@ def prioritize_batch_publication(connection: sqlite3.Connection, batch_id: str, 
         task = connection.execute(
             "SELECT schedule_at, batch_generated FROM publish_queue WHERE id = ? AND account_id = ? AND product_id = ? "
             "AND mode = 'scheduled' AND auto_publish = 1 AND status = 'scheduled' AND platform_status = 'not_uploaded' "
-            "AND schedule_at > ?",
+            "AND schedule_at > ? AND speech_model_wait_started_at = ''",
             (task_id, account_id, product_id, schedule_at),
         ).fetchone()
         if not task:
@@ -609,7 +622,8 @@ def prioritize_batch_publication(connection: sqlite3.Connection, batch_id: str, 
             continue
         updated = connection.execute(
             "UPDATE publish_queue SET schedule_at = ?, updated_at = ?, batch_generated = 1 "
-            "WHERE id = ? AND schedule_at = ? AND platform_status = 'not_uploaded' AND status = 'scheduled'",
+            "WHERE id = ? AND schedule_at = ? AND platform_status = 'not_uploaded' AND status = 'scheduled' "
+            "AND speech_model_wait_started_at = ''",
             (schedule_at, now_text(), task_id, task["schedule_at"]),
         )
         if updated.rowcount == 1:
@@ -667,16 +681,16 @@ def queue_list(
         "SELECT q.id, q.account_id, a.name AS account_name, q.product_id, q.product_name, q.product_url, "
         "q.video_path, q.title, q.description, q.schedule_at, q.mode, q.status, "
         "q.auto_publish, "
-        "q.platform_status, q.platform_error, q.screenshot_path, q.execution_started_at, "
+        "q.platform_status, q.platform_error, q.speech_model_wait_started_at, q.screenshot_path, q.execution_started_at, "
         "q.isolated_from_status, q.platform_updated_at, q.published_at, "
-        "q.created_at, q.updated_at "
+        f"q.created_at, q.updated_at, {CAN_RESET_UPLOAD_SQL} AS can_reset_upload "
         "FROM publish_queue q JOIN accounts a ON a.id = q.account_id "
         "ORDER BY q.schedule_at, q.id LIMIT ?",
         (-1 if all_rows else max(1, min(1000, limit)),),
     ).fetchall()
     return {
         "ok": True,
-        "rows": [dict(row) for row in rows],
+        "rows": [dict(row, can_reset_upload=bool(row["can_reset_upload"])) for row in rows],
         "count": len(rows),
         "accounts": list_accounts(connection),
         "products": selected_product_options(connection, available_only=available_products_only),
@@ -952,13 +966,37 @@ def set_publish_scheduler_settings(
     return auto_publish_settings(connection)
 
 
+def mark_speech_model_wait(
+    connection: sqlite3.Connection, task_id: int, account_id: int, video_path: str, expected_status: str,
+) -> Dict[str, Any]:
+    updated = connection.execute(
+        "UPDATE publish_queue SET speech_model_wait_started_at = COALESCE(NULLIF(speech_model_wait_started_at, ''), ?) "
+        "WHERE id = ? AND account_id = ? AND video_path = ? AND status = 'scheduled' AND platform_status = ? "
+        "AND platform_status IN ('not_uploaded', 'uploading', 'uploaded_waiting_publish', 'submitting', "
+        "'needs_review', 'submission_uncertain', 'isolated')",
+        (now_text(), task_id, account_id, video_path, expected_status),
+    )
+    if updated.rowcount != 1:
+        raise ValueError("发布任务或原检查点已变化，未记录等待口播模型")
+    return {"ok": True, "id": task_id}
+
+
+def _require_speech_model_ready(row: sqlite3.Row, speech_model_ready: bool) -> None:
+    if row["speech_model_wait_started_at"] and not speech_model_ready:
+        raise ValueError("请先确认口播模型已准备，任务仍保留在原检查点")
+
+
 def next_auto_publish_task(
     connection: sqlite3.Connection, task_id: Optional[int] = None, *, session_started_at: Optional[datetime] = None,
+    speech_model_ready: bool = False, skipped_model_wait_ids: Sequence[int] = (),
 ) -> Dict[str, Any]:
     """只取尚未上传的到期任务；上传中或待核查任务留在队列中隔离，不阻塞后续任务。"""
     if session_started_at is not None and session_started_at.tzinfo is not None:
         raise ValueError("本次启动时间须使用本机本地时间")
     session_filter = " AND q.schedule_at > ?" if session_started_at is not None else ""
+    due_session_filter = (
+        " AND (q.schedule_at > ? OR q.speech_model_wait_started_at <> '')" if session_filter else ""
+    )
     session_parameters = [session_started_at.isoformat(timespec="seconds")] if session_started_at is not None else []
     if not get_auto_publish_enabled(connection):
         return {"ok": True, "task": None, "autoPublishEnabled": False}
@@ -980,6 +1018,7 @@ def next_auto_publish_task(
             "FROM publish_queue q JOIN accounts a ON a.id = q.account_id "
             "WHERE q.auto_publish = 1 AND q.status = 'scheduled' AND a.status = 'active' "
             "AND q.platform_status = 'not_uploaded' AND q.batch_generated = 0 AND q.schedule_at < ? AND q.id > ?"
+            " AND q.speech_model_wait_started_at = ''"
             + session_filter + " ORDER BY q.schedule_at, q.id",
             (cutoff, queue_start_id, *session_parameters),
         ).fetchall()
@@ -991,12 +1030,14 @@ def next_auto_publish_task(
                     f"错过计划时间超过 {catchup_max_late_hours} 小时，按本机调度设置跳过自动补发；"
                     "未执行抖音平台操作，可检查后重新建立计划。"
                 )
-                connection.execute(
+                cancelled = connection.execute(
                     "UPDATE publish_queue SET status = 'cancelled', platform_error = ?, "
                     "cancelled_at = ?, updated_at = ? WHERE id = ? AND status = 'scheduled' "
-                    "AND auto_publish = 1 AND platform_status = 'not_uploaded'",
+                    "AND auto_publish = 1 AND platform_status = 'not_uploaded' AND speech_model_wait_started_at = ''",
                     (reason, timestamp, timestamp, task_id_value),
                 )
+                if cancelled.rowcount != 1:
+                    continue
                 skipped_stale.append({
                     "id": task_id_value,
                     "accountId": int(stale["account_id"]),
@@ -1010,9 +1051,12 @@ def next_auto_publish_task(
     parameters: List[Any] = [due_at, queue_start_id, *session_parameters]
     if task_id is not None:
         parameters.append(task_id)
+    elif skipped_model_wait_ids:
+        task_filter = " AND q.id NOT IN (SELECT value FROM json_each(?))"
+        parameters.append(json.dumps(list(skipped_model_wait_ids)))
     row = connection.execute(
         "SELECT q.id, q.account_id, q.product_id, q.product_name, q.product_url, "
-        "q.video_path, q.description, q.schedule_at, q.platform_status "
+        "q.video_path, q.description, q.schedule_at, q.platform_status, q.speech_model_wait_started_at "
         "FROM publish_queue q JOIN accounts a ON a.id = q.account_id "
         "WHERE q.auto_publish = 1 AND q.status = 'scheduled' "
         "AND a.status = 'active' "
@@ -1021,21 +1065,23 @@ def next_auto_publish_task(
         "AND (SELECT outcome FROM publish_queue_events WHERE task_id = q.id ORDER BY id DESC LIMIT 1) = 'local_quota_deferred')"
         + batch_tail_retry + ") "
         "AND q.schedule_at <= ? "
-        "AND q.id > ?" + session_filter + task_filter + " "
+        "AND q.id > ?" + due_session_filter + task_filter + " "
         "ORDER BY q.schedule_at, q.id LIMIT 1",
         parameters,
     ).fetchone()
     deferred = None
     task = dict(row) if row else None
-    if task:
+    if task and (not task["speech_model_wait_started_at"] or speech_model_ready):
         now = datetime.now().replace(second=0, microsecond=0)
         retry_at = account_platform_publish_retry_at(connection, task["account_id"], now)
         planned = max(now, datetime.fromisoformat(task["schedule_at"]), retry_at or now)
         chosen, _, _ = next_publish_slot(
             connection, task["account_id"], task["product_id"], planned, exclude_task_id=task["id"],
         )
-        if chosen.date().isoformat() != task["schedule_at"][:10] or chosen.isoformat(timespec="minutes") > due_at:
-            schedule_at = chosen.isoformat(timespec="minutes")
+        schedule_at = chosen.isoformat(timespec="minutes")
+        must_defer = schedule_at > due_at
+        # A model-wait task that can run now keeps its original schedule until the queue claim.
+        if must_defer or (not task["speech_model_wait_started_at"] and schedule_at[:10] != task["schedule_at"][:10]):
             cursor = connection.execute(
                 "UPDATE publish_queue SET schedule_at = ?, updated_at = ? WHERE id = ? AND platform_status = ? "
                 "AND status = 'scheduled' AND schedule_at = ?",
@@ -1044,7 +1090,7 @@ def next_auto_publish_task(
             if cursor.rowcount != 1:
                 raise ValueError("发布队列状态已变化，请刷新后重试")
             task["schedule_at"] = schedule_at
-            if schedule_at > due_at:
+            if must_defer:
                 deferred, task = task, None
     return {
         "ok": True,
@@ -1055,7 +1101,9 @@ def next_auto_publish_task(
     }
 
 
-def start_immediate_auto_publish_task(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
+def start_immediate_auto_publish_task(
+    connection: sqlite3.Connection, task_id: int, *, speech_model_ready: bool = False, preview: bool = False,
+) -> Dict[str, Any]:
     """校验并立即安排单条自动发布任务，不受全局定时开关和原计划时间限制。"""
     outer_transaction = connection.in_transaction
     if outer_transaction:
@@ -1066,7 +1114,7 @@ def start_immediate_auto_publish_task(connection: sqlite3.Connection, task_id: i
         row = connection.execute(
             "SELECT q.id, q.account_id, q.product_id, q.product_name, q.product_url, "
             "q.video_path, q.description, q.status, q.auto_publish, q.platform_status, "
-            "q.schedule_at, a.status AS account_status "
+            "q.schedule_at, q.speech_model_wait_started_at, a.status AS account_status "
             "FROM publish_queue q JOIN accounts a ON a.id = q.account_id WHERE q.id = ?",
             (task_id,),
         ).fetchone()
@@ -1116,14 +1164,16 @@ def start_immediate_auto_publish_task(connection: sqlite3.Connection, task_id: i
                 "当前账号今日发布配额已满，不能马上发布；请调整计划时间或账号配额后重试"
             )
 
-        timestamp = now_text()
-        cursor = connection.execute(
-            "UPDATE publish_queue SET schedule_at = ?, updated_at = ? "
-            "WHERE id = ? AND status = 'scheduled' AND auto_publish = 1 AND platform_status = 'not_uploaded'",
-            (current_time.isoformat(timespec="minutes"), timestamp, task_id),
-        )
-        if cursor.rowcount != 1:
-            raise ValueError("任务状态已变化，请刷新队列后再试")
+        schedule_at = str(row["schedule_at"])
+        if not preview and (not row["speech_model_wait_started_at"] or speech_model_ready):
+            schedule_at = current_time.isoformat(timespec="minutes")
+            cursor = connection.execute(
+                "UPDATE publish_queue SET schedule_at = ?, updated_at = ? "
+                "WHERE id = ? AND status = 'scheduled' AND auto_publish = 1 AND platform_status = 'not_uploaded'",
+                (schedule_at, now_text(), task_id),
+            )
+            if cursor.rowcount != 1:
+                raise ValueError("任务状态已变化，请刷新队列后再试")
         task = {
             "id": int(row["id"]),
             "account_id": int(row["account_id"]),
@@ -1132,7 +1182,9 @@ def start_immediate_auto_publish_task(connection: sqlite3.Connection, task_id: i
             "product_url": str(row["product_url"] or ""),
             "video_path": str(row["video_path"] or ""),
             "description": str(row["description"] or ""),
-            "schedule_at": current_time.isoformat(timespec="minutes"),
+            "schedule_at": schedule_at,
+            "platform_status": str(row["platform_status"]),
+            "speech_model_wait_started_at": str(row["speech_model_wait_started_at"]),
         }
         if outer_transaction:
             connection.execute("RELEASE SAVEPOINT publish_queue_immediate")
@@ -1222,7 +1274,10 @@ def add_downloaded_product_video(
     }
 
 
-def start_upload(connection: sqlite3.Connection, task_id: int, *, cart_row_retry: bool = False) -> Dict[str, Any]:
+def start_upload(
+    connection: sqlite3.Connection, task_id: int, *, cart_row_retry: bool = False, speech_model_ready: bool = False,
+    defer_model_wait: bool = False,
+) -> Dict[str, Any]:
     """原子占用一次上传尝试，防止重复点击或重放导致重复创建草稿。"""
     outer_transaction = connection.in_transaction
     if outer_transaction:
@@ -1250,6 +1305,7 @@ def start_upload(connection: sqlite3.Connection, task_id: int, *, cart_row_retry
                 raise ValueError("原任务没有可领取的批次末尾重试")
         elif row["platform_status"] != "not_uploaded":
             raise ValueError("该任务已尝试上传或已进入后续状态；请先检查创作者中心，避免重复上传")
+        _require_speech_model_ready(row, speech_model_ready)
         ensure_task_product_is_unique(connection, task_id)
         selected_product = next(
             (
@@ -1271,11 +1327,33 @@ def start_upload(connection: sqlite3.Connection, task_id: int, *, cart_row_retry
             raise ValueError("选品记录中没有可用商品链接，未开始上传")
         path, _ = normalize_video_path(str(row["video_path"]))
         timestamp = now_text()
+        schedule_at = str(row["schedule_at"])
+        now = datetime.now().replace(second=0, microsecond=0)
+        if (defer_model_wait and row["auto_publish"] and row["speech_model_wait_started_at"] and
+                row["platform_status"] == "not_uploaded" and schedule_at[:10] < now.date().isoformat()):
+            account_id = int(row["account_id"])
+            retry_at = account_platform_publish_retry_at(connection, account_id, now)
+            chosen, _, _ = next_publish_slot(
+                connection, account_id, str(row["product_id"]), max(now, retry_at or now), exclude_task_id=task_id,
+            )
+            schedule_at = chosen.isoformat(timespec="minutes")
+            if chosen > now:
+                connection.execute(
+                    "UPDATE publish_queue SET schedule_at = ?, updated_at = ? WHERE id = ?",
+                    (schedule_at, timestamp, task_id),
+                )
+                if outer_transaction:
+                    connection.execute("RELEASE SAVEPOINT publish_queue_upload")
+                else:
+                    connection.commit()
+                return {"ok": True, "id": task_id, "accountId": account_id, "deferred": True,
+                        "scheduleAt": schedule_at, "platformStatus": "not_uploaded"}
         connection.execute(
-            "UPDATE publish_queue SET product_name = ?, product_url = ?, description = ?, platform_status = 'uploading', "
-            "platform_error = '', execution_started_at = COALESCE(execution_started_at, ?), "
+            "UPDATE publish_queue SET product_name = ?, product_url = ?, description = ?, schedule_at = ?, "
+            "platform_status = 'uploading', "
+            "platform_error = '', speech_model_wait_started_at = '', execution_started_at = COALESCE(execution_started_at, ?), "
             "platform_updated_at = ?, updated_at = ? WHERE id = ?",
-            (product_name, product_url, description, timestamp, timestamp, timestamp, task_id),
+            (product_name, product_url, description, schedule_at, timestamp, timestamp, timestamp, task_id),
         )
         record_publish_event(connection, task_id, "抖音上传",
                              CART_ROW_RETRY_STARTED if cart_row_retry else "started")
@@ -1418,7 +1496,9 @@ def finish_pre_submit_block(
     return {"ok": True, "id": task_id, "platformStatus": platform_status, "scheduleAt": scheduled_at}
 
 
-def start_publish(connection: sqlite3.Connection, task_id: int, *, defer: bool = False) -> Dict[str, Any]:
+def start_publish(
+    connection: sqlite3.Connection, task_id: int, *, defer: bool = False, speech_model_ready: bool = False,
+) -> Dict[str, Any]:
     """原子锁定已上传的投稿，避免重复点击造成重复提交。"""
     # ``main`` 先调用 ensure_schema；该函数可能已经留下迁移写事务。
     # 有外层事务时用保存点，避免 ``BEGIN IMMEDIATE`` 触发嵌套事务错误。
@@ -1440,6 +1520,7 @@ def start_publish(connection: sqlite3.Connection, task_id: int, *, defer: bool =
             raise ValueError("请先确认本地排期，再提交抖音发布")
         if row["platform_status"] != "uploaded_waiting_publish":
             raise ValueError("只有已上传并等待发布的任务可以提交")
+        _require_speech_model_ready(row, speech_model_ready)
         ensure_task_product_is_unique(connection, task_id)
         if not str(row["product_name"] or "").strip() or not str(row["description"] or "").strip():
             raise ValueError("发布任务缺少商品名称或视频简介")
@@ -1469,7 +1550,7 @@ def start_publish(connection: sqlite3.Connection, task_id: int, *, defer: bool =
                     "scheduleAt": schedule_at, "platformStatus": "uploaded_waiting_publish"}
         cursor = connection.execute(
             "UPDATE publish_queue SET platform_status = 'submitting', platform_error = '', schedule_at = ?, "
-            "execution_started_at = COALESCE(execution_started_at, ?), "
+            "speech_model_wait_started_at = '', execution_started_at = COALESCE(execution_started_at, ?), "
             "platform_updated_at = ?, updated_at = ? "
             "WHERE id = ? AND status = 'scheduled' AND platform_status = 'uploaded_waiting_publish'",
             (schedule_at, timestamp, timestamp, timestamp, task_id),
@@ -1508,7 +1589,7 @@ def finish_publish(
     error: str = "",
     screenshot_path: str = "",
 ) -> Dict[str, Any]:
-    if status not in {"uploaded_waiting_publish", "submitted_review", "submission_uncertain", "published"}:
+    if status not in {"uploaded_waiting_publish", "submitted_review", "submission_uncertain", "published", "needs_review"}:
         raise ValueError("抖音发布结果状态无效")
     row = connection.execute(
         "SELECT id, platform_status FROM publish_queue WHERE id = ?",
@@ -1519,12 +1600,15 @@ def finish_publish(
     if row["platform_status"] != "submitting":
         raise ValueError("任务当前没有进行中的发布提交")
     timestamp = now_text()
-    connection.execute(
+    cursor = connection.execute(
         "UPDATE publish_queue SET platform_status = ?, platform_error = ?, "
         "screenshot_path = COALESCE(NULLIF(?, ''), screenshot_path), "
-        "platform_updated_at = ?, published_at = COALESCE(?, published_at), updated_at = ? WHERE id = ?",
+        "platform_updated_at = ?, published_at = COALESCE(?, published_at), updated_at = ? "
+        "WHERE id = ? AND platform_status = 'submitting'",
         (status, error[:1000], screenshot_path, timestamp, timestamp if status == "published" else None, timestamp, task_id),
     )
+    if cursor.rowcount != 1:
+        raise ValueError("发布提交状态已变化，结果未保存")
     record_publish_event(connection, task_id, "抖音发布", status, error, screenshot_path)
     return {"ok": True, "id": task_id, "platformStatus": status}
 
@@ -1612,24 +1696,28 @@ def mark_published(connection: sqlite3.Connection, task_id: int) -> Dict[str, An
 
 def reset_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
     """仅供用户在浏览器确认没有成功上传后，将未知状态恢复为可重试。"""
+    timestamp = now_text()
+    updated = connection.execute(
+        "UPDATE publish_queue AS q SET platform_status = 'not_uploaded', platform_error = '', "
+        f"platform_updated_at = ?, updated_at = ? WHERE q.id = ? AND ({CAN_RESET_UPLOAD_SQL})",
+        (timestamp, timestamp, task_id),
+    )
+    if updated.rowcount == 1:
+        return {"ok": True, "id": task_id, "platformStatus": "not_uploaded"}
     row = connection.execute(
         "SELECT id, platform_status FROM publish_queue WHERE id = ?",
         (task_id,),
     ).fetchone()
     if not row:
         raise ValueError("队列任务不存在")
-    if row["platform_status"] not in {"needs_review", "uploading"}:
-        raise ValueError("只有上传结果不确定的任务可以重置")
-    timestamp = now_text()
-    connection.execute(
-        "UPDATE publish_queue SET platform_status = 'not_uploaded', platform_error = '', "
-        "platform_updated_at = ?, updated_at = ? WHERE id = ?",
-        (timestamp, timestamp, task_id),
-    )
-    return {"ok": True, "id": task_id, "platformStatus": "not_uploaded"}
+    if _review_preserves_uploaded_draft(connection, row):
+        raise ValueError("这条任务已上传并保留原投稿，请从原投稿继续核查")
+    raise ValueError("只有上传结果不确定的任务可以重置")
 
 
-def resume_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
+def resume_upload(
+    connection: sqlite3.Connection, task_id: int, *, speech_model_ready: bool = False,
+) -> Dict[str, Any]:
     """恢复已有投稿页流程；只允许 needs_review -> uploading，不重新传视频。"""
     outer_transaction = connection.in_transaction
     if outer_transaction:
@@ -1638,7 +1726,7 @@ def resume_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
         connection.execute("BEGIN IMMEDIATE")
     try:
         row = connection.execute(
-            "SELECT id, account_id, status, platform_status FROM publish_queue "
+            "SELECT id, account_id, status, platform_status, speech_model_wait_started_at FROM publish_queue "
             "WHERE id = ?",
             (task_id,),
         ).fetchone()
@@ -1647,10 +1735,11 @@ def resume_upload(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any
         require_active_account(connection, int(row["account_id"]))
         if row["status"] != "scheduled" or row["platform_status"] != "needs_review":
             raise ValueError("只有待核对的已排期任务可以继续现有投稿")
+        _require_speech_model_ready(row, speech_model_ready)
         timestamp = now_text()
         connection.execute(
             "UPDATE publish_queue SET platform_status = 'uploading', platform_error = '', "
-            "platform_updated_at = ?, updated_at = ? WHERE id = ?",
+            "speech_model_wait_started_at = '', platform_updated_at = ?, updated_at = ? WHERE id = ?",
             (timestamp, timestamp, task_id),
         )
         if outer_transaction:
@@ -1731,10 +1820,21 @@ def _manual_retry_task(connection: sqlite3.Connection, row: sqlite3.Row, *, vali
     }
 
 
+def _review_preserves_uploaded_draft(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    if row["platform_status"] not in {"needs_review", "uploading"}:
+        return False
+    result = connection.execute(
+        "SELECT " + UPLOADED_REVIEW_CHECKPOINT_SQL.format(task_id="?"),
+        (row["id"],),
+    ).fetchone()
+    return bool(result[0])
+
+
 def manual_retry_plan(connection: sqlite3.Connection, task_id: int) -> Dict[str, Any]:
     """只读说明单条重发检查点；历史隔离来源不明时要求先确认未提交。"""
     row = _manual_retry_row(connection, task_id)
     previous = str(row["platform_status"])
+    preserve_uploaded_draft = _review_preserves_uploaded_draft(connection, row)
     isolation_from = str(row["isolated_from_status"] or "") if previous == "isolated" else ""
     needs_confirm_not_submitted = previous in {"submission_uncertain", "submitting"} or (
         previous == "isolated" and isolation_from != "uploading"
@@ -1743,9 +1843,10 @@ def manual_retry_plan(connection: sqlite3.Connection, task_id: int) -> Dict[str,
         "ok": True,
         "task": _manual_retry_task(connection, row, validate_video=False),
         "previousStatus": previous,
+        "speechModelWaiting": bool(row["speech_model_wait_started_at"]),
         "isolationFromStatus": isolation_from,
         "needsConfirmNotSubmitted": needs_confirm_not_submitted,
-        "needsConfirmNoDraftForNewUpload": previous in {"needs_review", "uploading", "isolated"},
+        "needsConfirmNoDraftForNewUpload": not preserve_uploaded_draft and previous in {"needs_review", "uploading", "isolated"},
     }
 
 
@@ -1756,6 +1857,7 @@ def start_manual_retry(
     *,
     confirmed_not_submitted: bool = False,
     confirmed_no_draft: bool = False,
+    speech_model_ready: bool = False,
 ) -> Dict[str, Any]:
     """原子复位单条检查点；先续原投稿，双重人工确认后才允许整段重传。"""
     outer_transaction = connection.in_transaction
@@ -1768,6 +1870,10 @@ def start_manual_retry(
         previous = str(row["platform_status"])
         if previous != expected_status:
             raise ValueError("任务状态已变化，请刷新队列后再重试")
+        _require_speech_model_ready(row, speech_model_ready)
+        preserve_uploaded_draft = _review_preserves_uploaded_draft(connection, row)
+        if preserve_uploaded_draft and confirmed_no_draft:
+            raise ValueError("本条口播待核查保留了原投稿，请从原投稿继续核对")
         isolation_from = str(row["isolated_from_status"] or "") if previous == "isolated" else ""
         if previous == "isolated" and isolation_from not in {"", "uploading", "submitting"}:
             raise ValueError("隔离前状态无法识别，请先核对创作者中心")
@@ -1786,7 +1892,7 @@ def start_manual_retry(
         if confirmed_no_draft:
             route = "upload_new"
             new_status = "uploading"
-        elif previous == "uploaded_waiting_publish" or submission_stage:
+        elif previous == "uploaded_waiting_publish" or submission_stage or preserve_uploaded_draft:
             review_mode = auto_publish_settings(connection)["manualReviewEnabled"]
             route = "submit" if task["autoPublish"] and not review_mode else "ready_manual"
             new_status = "submitting" if route == "submit" else "uploaded_waiting_publish"
@@ -1807,12 +1913,13 @@ def start_manual_retry(
         cursor = connection.execute(
             "UPDATE publish_queue SET product_name = ?, product_url = ?, description = ?, "
             "platform_status = ?, platform_error = '', isolated_from_status = '', schedule_at = ?, "
+            "speech_model_wait_started_at = CASE WHEN ? THEN speech_model_wait_started_at ELSE '' END, "
             "execution_started_at = COALESCE(execution_started_at, ?), "
             "platform_updated_at = ?, updated_at = ? "
             "WHERE id = ? AND status = 'scheduled' AND platform_status = ?",
             (
                 task["productName"], task["productUrl"], task["description"],
-                new_status, schedule_at, timestamp, timestamp, timestamp, task_id, previous,
+                new_status, schedule_at, route == "ready_manual", timestamp, timestamp, timestamp, task_id, previous,
             ),
         )
         if cursor.rowcount != 1:
@@ -1829,6 +1936,7 @@ def start_manual_retry(
             "previousStatus": previous,
             "platformStatus": new_status,
             "isolationFromStatus": isolation_from,
+            "preserveUploadedDraft": preserve_uploaded_draft,
         }
     except Exception:
         if outer_transaction:
@@ -1971,6 +2079,7 @@ def build_parser() -> argparse.ArgumentParser:
     upload_start = commands.add_parser("upload-start", help="开始单次创作者中心上传准备")
     upload_start.add_argument("--id", type=int, required=True)
     upload_start.add_argument("--cart-row-retry", action="store_true")
+    upload_start.add_argument("--defer-model-wait", action="store_true")
     upload_finish = commands.add_parser("upload-finish", help="保存上传结果检查点")
     upload_finish.add_argument("--id", type=int, required=True)
     upload_finish.add_argument("--status", choices=("uploaded_waiting_publish", "submitted_review", "published", "needs_review", "submission_uncertain"), required=True)
@@ -1983,7 +2092,7 @@ def build_parser() -> argparse.ArgumentParser:
     publish_start.add_argument("--defer", action="store_true")
     publish_finish = commands.add_parser("submit-finish", help="保存抖音最终发布提交结果")
     publish_finish.add_argument("--id", type=int, required=True)
-    publish_finish.add_argument("--status", choices=("uploaded_waiting_publish", "submitted_review", "submission_uncertain", "published"), required=True)
+    publish_finish.add_argument("--status", choices=("uploaded_waiting_publish", "submitted_review", "submission_uncertain", "published", "needs_review"), required=True)
     publish_finish.add_argument("--error", default="")
     publish_finish.add_argument("--screenshot-path", default="")
     publish_isolate = commands.add_parser("submit-isolate", help="隔离被平台明确拦截的单项提交任务")
@@ -2021,8 +2130,18 @@ def build_parser() -> argparse.ArgumentParser:
     auto_next = commands.add_parser("auto-next", help="读取一条到期且可自动发布的任务")
     auto_next.add_argument("--id", type=int, help="立即执行指定的新队列任务")
     auto_next.add_argument("--session-started-at", type=datetime.fromisoformat, help="后台调度仅处理本机启动时间之后到点的任务")
+    auto_next.add_argument("--skip-model-wait-id", type=int, action="append", default=[],
+                           help="本轮定时调度已检查且仍在等待口播模型的任务 ID")
     publish_now = commands.add_parser("publish-now", help="校验并立即启动一条全自动发布计划")
     publish_now.add_argument("--id", type=int, required=True)
+    publish_now.add_argument("--preview", action="store_true", help="只校验并读取任务，暂不改动原排期")
+    model_wait = commands.add_parser("mark-speech-model-wait", help="保留已确认缺少口播模型的任务检查点")
+    model_wait.add_argument("--id", type=int, required=True)
+    model_wait.add_argument("--account-id", type=int, required=True)
+    model_wait.add_argument("--video-path", required=True)
+    model_wait.add_argument("--expected-status", required=True)
+    for command in (upload_start, publish_start, resume, manual_start, auto_next, publish_now):
+        command.add_argument("--speech-model-ready", action="store_true")
     auto_hold = commands.add_parser("auto-hold", help="将自动发布预检失败的任务停在待核查")
     auto_hold.add_argument("--id", type=int, required=True)
     auto_hold.add_argument("--error", required=True)
@@ -2081,7 +2200,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "confirm":
                 result = confirm_task(connection, args.id)
             elif args.command == "upload-start":
-                result = start_upload(connection, args.id, cart_row_retry=args.cart_row_retry)
+                result = start_upload(connection, args.id, cart_row_retry=args.cart_row_retry,
+                                      speech_model_ready=args.speech_model_ready, defer_model_wait=args.defer_model_wait)
             elif args.command == "upload-isolate":
                 result = isolate_upload_task(connection, args.id, args.error, args.screenshot_path)
             elif args.command == "upload-finish":
@@ -2090,7 +2210,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     defer_cart_row_retry=args.defer_cart_row_retry,
                 )
             elif args.command == "submit-start":
-                result = start_publish(connection, args.id, defer=args.defer)
+                result = start_publish(connection, args.id, defer=args.defer, speech_model_ready=args.speech_model_ready)
             elif args.command == "submit-finish":
                 result = finish_publish(connection, args.id, args.status, args.error, args.screenshot_path)
             elif args.command == "submit-isolate":
@@ -2102,7 +2222,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             elif args.command == "reset-upload":
                 result = reset_upload(connection, args.id)
             elif args.command == "resume-upload":
-                result = resume_upload(connection, args.id)
+                result = resume_upload(connection, args.id, speech_model_ready=args.speech_model_ready)
             elif args.command == "manual-retry-plan":
                 result = manual_retry_plan(connection, args.id)
             elif args.command == "manual-retry-start":
@@ -2110,6 +2230,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     connection, args.id, args.expected_status,
                     confirmed_not_submitted=args.confirmed_not_submitted,
                     confirmed_no_draft=args.confirmed_no_draft,
+                    speech_model_ready=args.speech_model_ready,
                 )
             elif args.command == "receipt-export":
                 result = export_receipts(connection, args.output)
@@ -2135,9 +2256,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                         manual_review_enabled=None if args.manual_review_enabled is None else args.manual_review_enabled == "true",
                     )
             elif args.command == "auto-next":
-                result = next_auto_publish_task(connection, args.id, session_started_at=args.session_started_at)
+                result = next_auto_publish_task(connection, args.id, session_started_at=args.session_started_at,
+                                                speech_model_ready=args.speech_model_ready,
+                                                skipped_model_wait_ids=args.skip_model_wait_id)
             elif args.command == "publish-now":
-                result = start_immediate_auto_publish_task(connection, args.id)
+                result = start_immediate_auto_publish_task(connection, args.id, speech_model_ready=args.speech_model_ready,
+                                                           preview=args.preview)
+            elif args.command == "mark-speech-model-wait":
+                result = mark_speech_model_wait(connection, args.id, args.account_id, args.video_path, args.expected_status)
             elif args.command == "auto-hold":
                 result = hold_auto_publish_task(connection, args.id, args.error)
             elif args.command == "pre-submit-block":
