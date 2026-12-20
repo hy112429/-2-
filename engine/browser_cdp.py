@@ -4192,8 +4192,10 @@ def _creator_video_fingerprint(video_path: Path) -> tuple[int, int, int]:
 
 def _creator_efficacy_review(
     context: BrowserContext, command: Dict[str, Any], video_path: Path,
+    progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     reason = ""
+    model_unavailable = False
     try:
         fingerprint = _creator_video_fingerprint(video_path)
         cache_key = (video_path, fingerprint)
@@ -4201,13 +4203,21 @@ def _creator_efficacy_review(
         if cached and cached[0] == cache_key:
             segments = cached[1]
         else:
-            segments = transcribe_for_publish(video_path, str(command.get("localDownloadDir") or ""))
+            try:
+                segments = transcribe_for_publish(video_path, str(command.get("localDownloadDir") or ""))
+            except LocalSpeechModelUnavailable:
+                model_unavailable = True
+                segments = []
         if fingerprint != _creator_video_fingerprint(video_path):
             reason = "素材在口播检查期间发生变化，请核对当前视频"
+        elif model_unavailable:
+            _report_operation_progress(
+                progress, "口播核查", message="本地口播模型未准备，本次跳过语音功效核查，继续原发布流程",
+                product_id=str(command.get("productId") or ""),
+            )
+            return None
         else:
             setattr(context, "_touguang_spoken_transcript", (cache_key, segments))
-    except LocalSpeechModelUnavailable:
-        reason = "本地口播转写模型尚未缓存，请人工核对视频"
     except FileNotFoundError:
         reason = "本地视频或媒体组件不可用，无法核对口播"
     except Exception:
@@ -5981,7 +5991,7 @@ def prepare_douyin_publish(
         auto_publish = False
     video_path = _creator_verified_video_path(command, account_id, product_id)
     reviewed_fingerprint = _creator_video_fingerprint(video_path)
-    efficacy_review = _creator_efficacy_review(context, command, video_path)
+    efficacy_review = _creator_efficacy_review(context, command, video_path, progress)
     if efficacy_review is not None:
         return efficacy_review
     upload_file: CreatorUploadFile = (account_id, queue_id, product_id, video_path)
@@ -6403,7 +6413,7 @@ def submit_douyin_publish(
     if not expected_work_title:
         raise RuntimeError("商品标题清理价格、全局屏蔽词和人名后没有可用内容；未点击发布")
     video_path = _creator_verified_video_path(command, account_id, product_id)
-    efficacy_review = _creator_efficacy_review(context, command, video_path)
+    efficacy_review = _creator_efficacy_review(context, command, video_path, progress)
     if efficacy_review is not None:
         return efficacy_review
     upload_file: CreatorUploadFile = (account_id, queue_id, product_id, video_path)

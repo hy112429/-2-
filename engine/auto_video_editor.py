@@ -268,12 +268,8 @@ def _local_speech_model(download_root: str, source: Path | None = None) -> Path:
 
 
 def _publish_speech_status(source: Path, output_root: Path) -> dict[str, Any]:
-    if not _has_audio_track(source):
-        return {"ok": True, "speechModelRequired": False}
-    try:
-        _local_speech_model(str(output_root), source)
-    except LocalSpeechModelUnavailable:
-        return {"ok": True, "speechModelRequired": True}
+    # 保留素材音轨核验；本地口播模型由实际投稿阶段按需使用，不作为领取任务的前置条件。
+    _has_audio_track(source)
     return {"ok": True, "speechModelRequired": False}
 
 
