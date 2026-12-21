@@ -357,6 +357,7 @@ declare global {
       }
       /** 当前运行版本的本地数据目录 */
       appPaths: {
+        initialize(): Promise<void>
         get(): Promise<{
           rootDir: string
           dataDir: string

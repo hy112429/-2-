@@ -40,10 +40,12 @@ from threading import Lock
 from typing import Any, Dict, List, Optional
 
 try:
+    from .media_work_slot import media_work_slot
     from .client_paths import DEFAULT_DB_PATH
     from .image_to_video import resolve_ffmpeg
     from .asset_library import ensure_schema as ensure_asset_schema, register_asset
 except ImportError:
+    from media_work_slot import media_work_slot
     from client_paths import DEFAULT_DB_PATH
     from image_to_video import resolve_ffmpeg
     from asset_library import ensure_schema as ensure_asset_schema, register_asset
@@ -224,6 +226,7 @@ def _h264_command(source: Path, output: Path, ffmpeg: str, *, strict: bool = Fal
     ]
 
 
+@media_work_slot()
 def ensure_h264(dest: Path) -> str:
     """
     规格要求 MP4 + H.264 + AAC 128k。小红书等平台源是 HEVC(H.265)，
@@ -299,6 +302,7 @@ def _probe_product_video(path: Path) -> tuple[bool, str, str]:
     return mp4, video, audio
 
 
+@media_work_slot()
 def _prepare_product_video(path: Path, *, allow_transcode: bool = True) -> str:
     source_format = _probe_product_video(path)
     compatible = (True, "h264", "aac")

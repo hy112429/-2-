@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -108,8 +109,6 @@ const createFormOpen = ref(false)
 const formCardRef = ref<HTMLElement | null>(null)
 const schedulerSettingsOpen = ref(false)
 const publishProgress = ref<PublishProgressPayload | null>(null)
-const speechModelRequired = ref(false)
-const preparingSpeechModel = ref(false)
 const manualRetryNoDraftIds = ref<Record<number, boolean>>({})
 const selectedRetryIds = ref<number[]>([])
 const batchDeleteMode = ref(false)
@@ -130,11 +129,8 @@ watch(notice, (message) => {
 })
 
 function receivePublishProgress(progress: PublishProgressPayload): void {
-  const repeatedModelWait = progress.classification === 'CREATOR_SPEECH_MODEL_REQUIRED' && speechModelRequired.value
-  if (progress.classification === 'CREATOR_SPEECH_MODEL_REQUIRED') speechModelRequired.value = true
   progressEventsReceived += 1
   publishProgress.value = progress
-  if (repeatedModelWait) return
   if (progress.state === 'warning' && progress.message) notifyGlobal(progress.message, 'warning')
   if (progress.state === 'succeeded' || progress.state === 'warning' || progress.state === 'failed') void refresh()
 }
@@ -404,56 +400,6 @@ function runCli(args: string[], timeoutMs = 30_000, script = 'publish_queue.py',
   })
 }
 
-async function checkSpeechModelBeforePublish(row: QueueRow): Promise<'ready' | 'unchecked' | 'waiting'> {
-  let required: unknown
-  try {
-    const directory = await window.api.dir.getDownloadDir()
-    const result = await runCli(['--check-publish-model', '--input', row.video_path, '--output-dir', directory],
-      75_000, 'auto_video_editor.py', false)
-    if (result.ok === true) required = result.speechModelRequired
-  } catch {
-    // 未登记等待的任务仍交给原发布检查处理其他媒体故障。
-  }
-  if (required === false) return 'ready'
-  if (required !== true && !row.speech_model_wait_started_at) return 'unchecked'
-  speechModelRequired.value = true
-  if (required === true && !row.speech_model_wait_started_at) {
-    const result = await runCli(['mark-speech-model-wait', '--id', String(row.id), '--account-id', String(row.account_id),
-      '--video-path', row.video_path, '--expected-status', row.platform_status])
-    if (result.ok !== true) throw new Error(String(result.error ?? '等待口播模型的检查点未能保存'))
-  }
-  const message = required === true ? '请先准备口播模型。任务保留原投稿和排期检查点。'
-    : '暂时无法确认口播模型已就绪，仍在原检查点等待。'
-  publishProgress.value = {
-    state: 'warning', queueId: row.id, accountId: row.account_id, productName: row.product_name,
-    stage: '等待准备口播模型', message, classification: 'CREATOR_SPEECH_MODEL_REQUIRED',
-    indeterminate: false, updatedAt: new Date().toISOString()
-  }
-  noticeError.value = false
-  notice.value = message
-  return 'waiting'
-}
-
-async function preparePublishSpeechModel(): Promise<void> {
-  if (preparingSpeechModel.value || !window.confirm('准备本地口播模型？如本机没有完整缓存，会下载约 500 MB 模型文件。')) return
-  preparingSpeechModel.value = true
-  try {
-    const directory = await window.api.dir.getDownloadDir()
-    const result = await runCli(['--prepare-publish-model', '--output-dir', directory],
-      30 * 60_000, 'auto_video_editor.py', false)
-    if (result.ok !== true) throw new Error(String(result.error ?? '口播模型准备失败'))
-    speechModelRequired.value = false
-    if (publishProgress.value?.classification === 'CREATOR_SPEECH_MODEL_REQUIRED') publishProgress.value = null
-    noticeError.value = false
-    notice.value = '口播模型已准备好，可以继续原发布任务。'
-  } catch (error) {
-    noticeError.value = true
-    notice.value = error instanceof Error ? error.message : String(error)
-  } finally {
-    preparingSpeechModel.value = false
-  }
-}
-
 async function refreshSelectionBatch(): Promise<void> {
   if (readingSelectionBatch) return
   readingSelectionBatch = true
@@ -676,7 +622,6 @@ async function publishImmediately(row: QueueRow): Promise<void> {
     updatedAt: new Date().toISOString()
   }
   try {
-    if (await checkSpeechModelBeforePublish(row) === 'waiting') return
     const result = await window.api.publish.runImmediately(row.id)
     if (result.state === 'failed') {
       throw new Error(result.error ?? result.message ?? '马上发布未完成')
@@ -728,7 +673,6 @@ async function retryManually(row: QueueRow, clearFailure = false): Promise<void>
 
   busyId.value = row.id
   try {
-    if (clearFailure && await checkSpeechModelBeforePublish(row) === 'waiting') return
     // 先读取本条的最新检查点，确认后仍由主进程重新校验，防止页面上的旧状态触发重复投稿。
     const plan = await runCli(['manual-retry-plan', '--id', String(row.id)])
     if (plan.ok !== true) throw new Error(String(plan.error ?? '无法读取本条重发检查点'))
@@ -898,8 +842,6 @@ async function prepareCreatorUpload(row: QueueRow): Promise<void> {
   let copiedProductUrl = ''
   let screenshotPath = ''
   try {
-    const speechModel = await checkSpeechModelBeforePublish(row)
-    if (speechModel === 'waiting') return
     const profilePath = await getAccountProfilePath(row.account_id)
     publishProgress.value = { ...publishProgress.value, stage: '校验账号专属浏览器', message: '确认使用本账号的登录 profile', updatedAt: new Date().toISOString() }
     const validation = await window.api.browser.validateProfilePath({
@@ -909,7 +851,7 @@ async function prepareCreatorUpload(row: QueueRow): Promise<void> {
     if (!validation.ok) throw new Error(validation.error ?? '账号浏览器目录校验失败')
 
     const task = await runCli(['upload-start', '--id', String(row.id),
-      ...(speechModel === 'ready' ? ['--speech-model-ready'] : [])])
+      '--speech-model-ready'])
     if (task.ok !== true) throw new Error(String(task.error ?? '无法开始上传准备'))
     uploadStarted = true
     publishProgress.value = { ...publishProgress.value, stage: '连接创作者中心', message: '任务已锁定，开始准备视频上传', updatedAt: new Date().toISOString() }
@@ -1048,8 +990,6 @@ async function submitPublish(row: QueueRow): Promise<void> {
   let submissionMayHaveBeenAttempted = false
   let screenshotPath = ''
   try {
-    const speechModel = await checkSpeechModelBeforePublish(row)
-    if (speechModel === 'waiting') return
     const profilePath = await getAccountProfilePath(row.account_id)
     const validation = await window.api.browser.validateProfilePath({
       profileKey: `account-${row.account_id}`,
@@ -1058,7 +998,7 @@ async function submitPublish(row: QueueRow): Promise<void> {
     if (!validation.ok) throw new Error(validation.error ?? '账号浏览器目录校验失败')
 
     const task = await runCli(['submit-start', '--id', String(row.id),
-      ...(speechModel === 'ready' ? ['--speech-model-ready'] : [])])
+      '--speech-model-ready'])
     if (task.ok !== true) throw new Error(String(task.error ?? '无法锁定发布任务'))
     submitLockAcquired = true
     publishProgress.value = {
@@ -1399,8 +1339,7 @@ onMounted(() => {
   void window.api.publish.getProgress().then((progress) => {
     if (progressEventsReceived === receivedBeforeSnapshot) {
       publishProgress.value = progress
-      if (progress.classification === 'CREATOR_SPEECH_MODEL_REQUIRED') speechModelRequired.value = true
-    }
+        }
   }).catch(() => undefined)
   void refresh()
   refreshTimer = window.setInterval(() => {
@@ -1463,9 +1402,7 @@ onUnmounted(() => {
         {{ quarantinedAutoTasks.length }} 条待核查任务已隔离；{{ autoPublishEnabled ? '其他可执行任务继续排队' : '可恢复全自动继续处理其他任务' }}
       </span>
       <span v-if="manualReviewActive">自动任务停在最终发布前</span>
-      <button v-if="speechModelRequired" class="button" type="button" :disabled="preparingSpeechModel" @click="preparePublishSpeechModel">
-        {{ preparingSpeechModel ? '正在准备口播模型…' : '准备口播模型' }}
-      </button>
+
       <button class="button auto-publish-toggle" :disabled="autoPublishToggleSaving || loading"
         @click="toggleAutoPublish">
         {{ autoPublishToggleSaving ? '保存中…' : autoPublishEnabled ? '暂停全自动' : '恢复全自动' }}
@@ -1621,8 +1558,7 @@ onUnmounted(() => {
               <tr v-for="item in visiblePreparedTasks" :key="item.key" class="product-list-lazy-row">
                 <td></td>
                 <td class="id-cell">
-                  <b :title="item.title">{{ item.title }}</b>
-                  <small class="queue-product-id">商品 ID {{ item.productId }}</small>
+                  <ProductSummary :product-id="item.productId" :title="item.title" :account-name="activeAccount?.name" />
                 </td>
                 <td class="date-cell">未排期</td>
                 <td class="platform-cell">
@@ -1647,8 +1583,9 @@ onUnmounted(() => {
                   <input v-if="!batchDeleteMode && canRetryManually(row)" v-model="selectedRetryIds" type="checkbox" :value="row.id" :aria-label="`选择重试任务 #${row.id}`">
                 </td>
                 <td class="id-cell">
-                  <b :title="row.product_name">{{ row.product_name || '商品名称未保存' }}</b>
-                  <small class="queue-product-id">商品 ID {{ row.product_id }} · #{{ row.id }}</small>
+                  <ProductSummary :product-id="row.product_id" :title="row.product_name" :account-name="row.account_name">
+                    <small class="queue-product-id">发布任务 #{{ row.id }}</small>
+                  </ProductSummary>
                 </td>
                 <td class="date-cell">{{ formatSchedule(row.schedule_at) }}</td>
                 <td class="platform-cell">
@@ -1821,8 +1758,8 @@ th, td { padding: 9px 8px; border-top: 1px solid var(--border); text-align: left
 th { color: var(--text-muted); font-weight: 500; white-space: nowrap; }
 .date-cell { white-space: nowrap; }
 .id-cell { min-width: 190px; max-width: 340px; }
-.id-cell b, .id-cell small, .platform-cell small { display: block; }
-.id-cell b, .id-cell small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.id-cell small, .platform-cell small { display: block; }
+.id-cell small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .id-cell small, .platform-cell small { margin-top: 3px; color: var(--text-muted); }
 .platform-cell { min-width: 170px; max-width: 280px; }
 .platform-cell small { max-width: 260px; overflow-wrap: anywhere; }
@@ -1895,7 +1832,6 @@ tr.cancelled { color: var(--text-muted); }
 .publish-records .schedule-col { width: 140px; }
 .publish-records .platform-col, .publish-records .action-col { width: 175px; }
 .publish-records input[type="checkbox"] { width: 15px; height: 15px; margin: 0; padding: 0; }
-.publish-records .id-cell b { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
 .queue-product-id, .publish-records .date-cell { font-variant-numeric: tabular-nums; }
 @media (max-width: 900px) { .account-metrics { flex-basis: auto; width: 100%; } }
 .notice { padding: 10px 12px; }

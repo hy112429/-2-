@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from selection_registry_local import historical_cart_has_local_lock, settle_historical_cart
+from selection_settings import find_banned_word
 
 try:
     from .client_paths import DEFAULT_DB_PATH
@@ -972,7 +973,11 @@ def save_candidate_pool(
     if not isinstance(fingerprint, str) or not fingerprint or len(fingerprint) > 100_000:
         raise ValueError("候选池缺少有效的筛选指纹")
     previous = payload.get("candidatePool") if isinstance(payload.get("candidatePool"), dict) else {}
-    if previous.get("filterFingerprint") != fingerprint:
+    if previous and previous.get("filterFingerprint") != fingerprint:
+        # 只有显式历史池入口可以把旧版同一筛选指纹升级为 v2。
+        if not (history_scope is not None and fingerprint.startswith(POOL_FILTER_VERSION) and
+                previous.get("filterFingerprint") == fingerprint[len(POOL_FILTER_VERSION):]):
+            raise ValueError("候选池筛选指纹不一致，请沿用原批次快照恢复；已有候选和游标已保留")
         previous = {}
     existing_rows = previous.get("rows") if isinstance(previous.get("rows"), list) else []
     pending_rows = previous.get("revalidationRows") if isinstance(previous.get("revalidationRows"), list) else []
@@ -1015,6 +1020,7 @@ def save_candidate_pool(
     origin_rows_by_batch: dict[str, dict[str, dict[str, Any]]] = {}
     excluded_branches: Optional[tuple[set[str], set[tuple[str, str]]]] = None
     blocked_collectors: Optional[set[int]] = None
+    banned_words = settings.get("bannedWords") if isinstance(settings.get("bannedWords"), list) else []
     for candidate, is_existing in ([(row, True) for row in existing_rows] +
                                    [(row, False) for row in incoming_rows]):
         if not isinstance(candidate, dict):
@@ -1028,6 +1034,8 @@ def save_candidate_pool(
         safe = {key: candidate[key] for key in POOL_CANDIDATE_FIELDS if key in candidate}
         safe["productId"] = product_id
         safe["title"] = title[:512]
+        if not is_existing and find_banned_word(title, banned_words):
+            raise ValueError(f"候选 {product_id} 的标题命中本批屏蔽词，未保存本次增量")
         if is_existing and known_candidate_pool_filter_failures(safe, settings):
             # 老池明确不合格的行不再占用份额，原库记录在读取时仍能查看原因。
             excluded.add(product_id)
@@ -1038,11 +1046,11 @@ def save_candidate_pool(
                 raise ValueError(f"候选 {product_id} 未通过入池筛选：{'；'.join([*failed, *missing])}")
         if mode == "quota" and safe.get("quotaRuleId") not in rule_targets:
             raise ValueError("候选商品没有有效的品类配额归属")
+        category_ids = safe.get("categoryIds") if isinstance(safe.get("categoryIds"), list) else []
+        source_ids = safe.get("sourceCategoryIds") if isinstance(safe.get("sourceCategoryIds"), list) else []
         if mode == "quota":
             rule = rules_by_id[safe["quotaRuleId"]]
             path = rule["categoryPath"]
-            category_ids = safe.get("categoryIds") if isinstance(safe.get("categoryIds"), list) else []
-            source_ids = safe.get("sourceCategoryIds") if isinstance(safe.get("sourceCategoryIds"), list) else []
             matches_exact = len(category_ids) >= len(path) and all(
                 str(category_ids[index]).rsplit("__RC_CASCADER_SPLIT__", 1)[-1] ==
                 str(expected).rsplit("__RC_CASCADER_SPLIT__", 1)[-1]
@@ -1057,7 +1065,11 @@ def save_candidate_pool(
             quota_path_confirmed = (matches_exact or matches_source_path) if is_existing else matches_source_path
             if safe.get("sourceKey") != rule["sourceKey"] or not quota_path_confirmed:
                 raise ValueError("候选商品来源或类目与所归属配额不一致")
-            if not is_existing:
+        if not is_existing:
+            if excluded_branches is None:
+                excluded_branches = _pool_excluded_branches(settings)
+            blocked_roots, blocked_seconds = excluded_branches
+            if mode == "quota" or blocked_roots or blocked_seconds:
                 if not 1 <= len(source_ids) <= 3 or any(not _pool_category_id(item) for item in source_ids):
                     raise ValueError("候选商品缺少已确认的页面类目路径")
                 if len(category_ids) == 3 and any(
@@ -1065,9 +1077,6 @@ def save_candidate_pool(
                     for index in range(min(len(source_ids), 3))
                 ):
                     raise ValueError("候选商品详情类目与来源页面类目路径冲突")
-                if excluded_branches is None:
-                    excluded_branches = _pool_excluded_branches(settings)
-                blocked_roots, blocked_seconds = excluded_branches
                 root_id = _pool_category_id(source_ids[0])
                 blocked_under_root = {second for root, second in blocked_seconds if root == root_id}
                 if root_id in blocked_roots or (blocked_under_root and (
@@ -1314,14 +1323,12 @@ def save_candidate_pool(
     }
     payload["candidatePool"] = pool
     update_sql = ("UPDATE selection_run_batches SET payload_json=?,updated_at=? WHERE batch_id=? "
-                  "AND state IN ('in_progress','needs_retry')")
-    update_values = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now_text(), batch_id)
-    if history_scope is not None:
-        update_sql += " AND payload_json=?"
-        update_values += (history_scope[1],)
+                  "AND state IN ('in_progress','needs_retry') AND payload_json=?")
+    update_values = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                     now_text(), batch_id, row["payload_json"])
     with connection:
         updated = connection.execute(update_sql, update_values)
-        if history_scope is not None and updated.rowcount != 1:
+        if updated.rowcount != 1:
             raise ValueError("候选池检查点已变化，请重新恢复原批次")
     return {"status": pool["status"], "count": len(by_product), "target": target}
 

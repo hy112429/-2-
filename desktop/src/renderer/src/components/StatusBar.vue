@@ -2,6 +2,8 @@
 import { ref } from 'vue'
 
 defineProps<{
+  startupReady: boolean
+  startupError: string
   assetCount: number
   recordCount: number
   downloadDir: string
@@ -74,7 +76,9 @@ async function openFolder(target: 'downloads' | 'backups'): Promise<void> {
         <span v-if="cleanupError" class="cleanup-error" role="alert">{{ cleanupError }}</span>
       </div>
     </details>
-    <span class="state">本机就绪</span>
+    <span class="state" :class="{ 'state-error': startupError, 'state-pending': !startupReady && !startupError }" role="status">
+      {{ startupError ? '启动失败' : startupReady ? '本机就绪' : '正在启动…' }}
+    </span>
   </footer>
 </template>
 
@@ -119,5 +123,7 @@ async function openFolder(target: 'downloads' | 'backups'): Promise<void> {
   color: var(--success);
   white-space: nowrap;
 }
-.state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--success); }
+.state-error { color: var(--danger); }
+.state-pending { color: var(--text-muted); }
+.state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 </style>

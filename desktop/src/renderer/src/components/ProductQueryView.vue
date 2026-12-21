@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -213,7 +214,6 @@ const editProgress = ref(0)
 const editStatus = ref('')
 const editError = ref('')
 const editOutputPath = ref('')
-const editSubtitlePath = ref('')
 const editEngineId = ref('')
 let offVideoEdit: (() => void) | null = null
 
@@ -369,8 +369,7 @@ async function chooseVideoToEdit(): Promise<void> {
     editSourcePath.value = picked
     editError.value = ''
     editOutputPath.value = ''
-    editSubtitlePath.value = ''
-    editStatus.value = '已选择视频，可设置首尾裁剪时间并生成成片。'
+      editStatus.value = '已选择视频，可设置首尾裁剪时间并生成成片。'
   }
 }
 
@@ -382,7 +381,7 @@ function fillEditProductFromSearch(): void {
   editStatus.value = '已从当前查询的百应商品填入 ID 和名称；价格、卖点请按实际商品补充。'
 }
 
-function handleVideoEditEvent(event: { taskId?: string; type?: string; stage?: string; percent?: number; message?: string; data?: unknown; output?: string; subtitle?: string; warning?: string }): void {
+function handleVideoEditEvent(event: { taskId?: string; type?: string; stage?: string; percent?: number; message?: string; data?: unknown; output?: string; warning?: string }): void {
   if (event.type === 'stage') {
     editStatus.value = event.stage ?? '正在处理…'
     editProgress.value = event.percent ?? editProgress.value
@@ -404,16 +403,11 @@ function handleVideoEditEvent(event: { taskId?: string; type?: string; stage?: s
   if (event.type === 'result') {
     const data = (event.data && typeof event.data === 'object' ? event.data : event) as {
       output?: string
-      subtitle?: string
       warning?: string
-      subtitleCount?: number
     }
     editOutputPath.value = data.output ?? ''
-    editSubtitlePath.value = data.subtitle ?? ''
     editProgress.value = 100
-    editStatus.value = data.warning || (data.subtitleCount === 0)
-      ? (data.warning ?? '没有识别到语音字幕，已生成商品信息版视频。')
-      : `完成：生成 ${data.subtitleCount ?? 0} 段同步字幕。`
+    editStatus.value = data.warning || '已生成商品信息视频，保留视频原声。'
     editBusy.value = false
     editEngineId.value = ''
     if (editOutputPath.value) notifyGlobal('视频自动剪辑完成，可打开成片位置。', 'success')
@@ -435,9 +429,8 @@ async function startVideoEdit(): Promise<void> {
   if (!downloadDir.value) downloadDir.value = await window.api.dir.getDownloadDir()
   editError.value = ''
   editOutputPath.value = ''
-  editSubtitlePath.value = ''
   editProgress.value = 0
-  editStatus.value = '正在启动本地语音识别与剪辑…首次使用会下载约 500 MB 的中文语音模型。'
+  editStatus.value = '正在启动本地剪辑，保留原声并叠加商品信息。'
   editBusy.value = true
 
   let taskId: string | null = null
@@ -1625,12 +1618,11 @@ onBeforeUnmount(() => {
 
     <!-- ---------- 商品信息 ---------- -->
     <div v-if="foundProduct" class="product-card">
-      <div class="p-col p-name">
-        <span class="p-label">商品名称</span><b>{{ foundProduct.title ?? '（未抓取详情）' }}</b>
-      </div>
-      <div class="p-col"><span class="p-label">商品 ID</span><span class="mono">{{ foundProduct.product_id }}</span></div>
-      <div class="p-col p-rate"><span class="p-label">佣金率</span><b>{{ foundProduct.cos_ratio ?? '-' }}%</b></div>
-      <div class="p-col"><span class="p-label">抓取时间</span>{{ foundProduct.captured_at.slice(0, 16) }}</div>
+      <ProductSummary :product-id="foundProduct.product_id" :title="foundProduct.title" :cover-url="foundProduct.cover_url"
+        :source="foundProduct.account_id ? `采集账号 ID ${foundProduct.account_id}` : '采集账号未记录'"
+        :metrics="[{ label: '佣金', value: foundProduct.cos_ratio, format: 'percent' }]">
+        <small class="product-captured-at">采集时间：{{ foundProduct.captured_at.replace('T', ' ').slice(0, 16) || '未记录' }}</small>
+      </ProductSummary>
     </div>
 
     <button v-if="queueRunning" class="btn danger" @click="cancelAll">取消当前下载</button>
@@ -1648,12 +1640,12 @@ onBeforeUnmount(() => {
 
     <!-- ---------- 本地视频自动剪辑 ---------- -->
     <details class="advanced-panel" :open="editBusy || undefined">
-      <summary>视频剪辑与字幕（可选）</summary>
+      <summary>视频剪辑与商品信息（可选）</summary>
     <section class="edit-panel">
       <div class="edit-heading">
         <div>
           <b>视频自动剪辑</b>
-          <span>保留原片，可裁首尾；自动识别语音生成同步字幕并叠加商品信息</span>
+          <span>保留原片和原声，可裁首尾并叠加商品信息；不进行语音识别</span>
         </div>
         <button class="btn" :disabled="!foundProduct" @click="fillEditProductFromSearch">从已查询商品填入</button>
       </div>
@@ -1690,7 +1682,7 @@ onBeforeUnmount(() => {
 
       <div class="edit-actions">
         <button class="btn primary" :disabled="editBusy || !editSourcePath || !editProductTitle.trim()" @click="startVideoEdit">
-          {{ editBusy ? '正在识别并剪辑…' : '生成字幕商品视频' }}
+          {{ editBusy ? '正在剪辑…' : '生成商品信息视频' }}
         </button>
         <button class="btn danger" :disabled="!editBusy || !editEngineId" @click="cancelVideoEdit">取消处理</button>
         <button v-if="editOutputPath" class="btn" @click="openQueueFolder(editOutputPath)">打开成片位置</button>
@@ -1698,8 +1690,7 @@ onBeforeUnmount(() => {
       </div>
       <div v-if="editBusy" class="edit-progress"><span :style="{ width: `${editProgress}%` }"></span></div>
       <p v-if="editError" class="error edit-error">{{ editError }}</p>
-      <p v-if="editSubtitlePath" class="edit-subtitle-path">字幕文件：<span class="mono">{{ editSubtitlePath }}</span></p>
-      <p class="edit-model-note">首次运行需联网下载约 500 MB 的中文语音模型，模型缓存在当前下载目录；后续识别可离线使用。</p>
+      <p class="edit-model-note">保留原声及画面中已有的字幕；不识别语音，不生成新的语音字幕。</p>
     </section>
     </details>
 
@@ -1820,14 +1811,14 @@ onBeforeUnmount(() => {
               @change="toggleCached(p.product_id)"
             />
           </span>
-          <span class="q-id mono" :title="p.title ?? ''">{{ p.product_id }}</span>
-          <span class="q-title" :title="p.title ?? ''">{{ p.title ?? '（未抓取详情）' }}</span>
-          <span class="q-source" :title="p.account_id ? `百应本地账号 ID ${p.account_id}` : '旧缓存或通用登录视图，无法确认账号来源'">{{ p.account_id ? `账号-${p.account_id}` : '账号-未知' }}</span>
-          <span v-if="p.cos_ratio != null" class="q-rate">佣金 {{ p.cos_ratio }}%</span>
+          <ProductSummary :product-id="p.product_id" :title="p.title" :cover-url="p.cover_url"
+            :source="p.account_id ? `采集账号 ID ${p.account_id}` : '采集账号未记录'"
+            :metrics="[{ label: '佣金', value: p.cos_ratio, format: 'percent' }]">
+            <small class="product-captured-at">采集时间：{{ p.captured_at.replace('T', ' ').slice(0, 16) || '未记录' }}</small>
+          </ProductSummary>
           <span class="q-video" :class="cachedHasVideo(p) ? 'ok' : 'bad'">
-            {{ cachedHasVideo(p) ? `${videoUrlsOf(p).length} 条视频直链` : '无视频' }}
+            {{ cachedHasVideo(p) ? `已缓存 ${videoUrlsOf(p).length} 条视频` : '未缓存视频' }}
           </span>
-          <span class="q-time">{{ p.captured_at.slice(0, 16) }}</span>
         </li>
       </ul>
       <p v-else class="q-empty">缓存为空：在百应打开商品详情或先用上方「批量抓取」收集商品</p>
@@ -2130,20 +2121,7 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
-.p-col {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.p-col.p-name {
-  min-width: 240px;
-}
-
-.p-col.p-rate b {
-  color: #d97706;
-  font-size: 15px;
-}
+.product-captured-at { color: var(--text-muted); font-size: 11px; }
 
 .p-label {
   color: var(--text-muted);
@@ -2612,27 +2590,6 @@ onBeforeUnmount(() => {
   text-align: center;
 }
 
-.q-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-}
-
-.q-rate {
-  flex-shrink: 0;
-  color: #d97706;
-}
-
-.q-source {
-  flex-shrink: 0;
-  width: 76px;
-  color: var(--text-muted);
-  font-size: 11px;
-  text-align: center;
-}
 
 .q-video {
   flex-shrink: 0;
@@ -2649,15 +2606,8 @@ onBeforeUnmount(() => {
 }
 
 .q-video.bad {
-  background: #fdecea;
-  color: #b73b2f;
-}
-
-.q-time {
-  flex-shrink: 0;
-  width: 100px;
+  background: var(--bg-app);
   color: var(--text-muted);
-  font-variant-numeric: tabular-nums;
 }
 
 .q-history {
@@ -2751,8 +2701,7 @@ onBeforeUnmount(() => {
 .edit-heading span,
 .edit-model-note,
 .edit-output-hint,
-.edit-status,
-.edit-subtitle-path {
+.edit-status {
   color: var(--text-muted);
   font-size: 11px;
 }
@@ -2834,7 +2783,6 @@ onBeforeUnmount(() => {
   margin: 0;
 }
 
-.edit-subtitle-path,
 .edit-model-note {
   margin: 0;
   overflow-wrap: anywhere;

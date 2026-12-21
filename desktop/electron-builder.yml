@@ -1,9 +1,14 @@
 # electron-builder 打包配置
 # 产物：NSIS 安装包（甲方交付）+ zip 便携版
 
-appId: com.touguang.client
-productName: 投广管理客户端
+appId: com.touguang.client.customer.trial20261218
+productName: 投广管理客户端-甲方测试版-20261218
 copyright: Copyright © 2026
+
+# 与已交付独立版保持同一身份；更新版本号不改变自身的数据目录。
+extraMetadata:
+  name: touguang-client-customer
+  touguangDataNamespace: touguang-client-customer-test-20261218-data-v1
 
 directories:
   output: release
@@ -54,17 +59,17 @@ win:
     - target: zip
       arch: [x64]
   icon: build/icon.png
-  executableName: touguang-client
+  executableName: touguang-client-customer
 
 nsis:
-  include: build/legacy-cleanup.nsh
+  deleteAppDataOnUninstall: false
   oneClick: false          # 使用向导安装，提供安装目录选择页
   perMachine: false        # 当前 Windows 用户安装，不要求管理员权限
   allowToChangeInstallationDirectory: true
   runAfterFinish: false    # 安装完成不自动启动客户端调度器
   createDesktopShortcut: true
   createStartMenuShortcut: true
-  shortcutName: 投广管理客户端
+  shortcutName: 投广管理客户端-甲方测试版-20261218
 
 electronDownload:
   mirror: https://npmmirror.com/mirrors/electron/

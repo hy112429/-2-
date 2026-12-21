@@ -30,6 +30,12 @@ except ImportError:
     from client_paths import DEFAULT_DB_PATH
 
 
+try:
+    from .browser_page_budget import page_admission
+except ImportError:
+    from browser_page_budget import page_admission
+
+
 DETAIL_ROUTE = "https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting"
 FIXED_PARAMS = (
     "commodity_location=1&decision_enter_from=pc.selection_square.recommend_main"
@@ -372,6 +378,11 @@ def parse_page(response, product_id: str) -> tuple[list[dict], int | None, int]:
 
 
 def background_page(browser, context):
+    with page_admission(context):
+        return _background_page_unchecked(browser, context)
+
+
+def _background_page_unchecked(browser, context):
     """沿用账号 Chrome/CDP，在后台新建专用页，不切换用户当前标签。"""
     cdp = browser.new_browser_cdp_session()
     target_id = ""
@@ -493,7 +504,8 @@ def _open_selection_square_by_platform_navigation(page: Page) -> Page:
         if len(selection_items) != 1:
             raise RuntimeError("百应工作台导航项「选品」不唯一，未继续商品搜索")
         try:
-            selection_items[0].click(timeout=10_000, no_wait_after=True)
+            with page_admission(getattr(page, "context", None)):
+                selection_items[0].click(timeout=10_000, no_wait_after=True)
         except PlaywrightError:
             selected_page, _ = wait_for_navigation(1_500)
             if selected_page is not None:
@@ -529,7 +541,8 @@ def _open_selection_square_by_platform_navigation(page: Page) -> Page:
                         return selected_page
                     break
                 try:
-                    item.click(timeout=10_000, no_wait_after=True)
+                    with page_admission(getattr(page, "context", None)):
+                        item.click(timeout=10_000, no_wait_after=True)
                 except PlaywrightError:
                     selected_page, _ = wait_for_navigation(1_500)
                 else:

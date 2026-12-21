@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -535,11 +536,11 @@ onBeforeUnmount(() => {
         <p v-else-if="!downloadRows.length && !downloadError" class="empty">本次会话暂无自动下载任务。</p>
         <article v-for="row in visibleDownloads" :key="row.id" class="download-row product-list-lazy-row">
           <header class="download-row-head">
-            <div>
+            <div class="download-row-product">
               <input v-if="canRetryDownload(row)" v-model="selectedDownloadIds" type="checkbox" :value="row.id"
                 :disabled="retryingDownloads" :aria-label="`选择账号 ${row.accountName || row.accountId} 的商品 ${row.productId}`" />
-              <strong>{{ row.accountName || `账号 ${row.accountId}` }}</strong>
-              <span class="muted">商品 {{ row.productId }} · {{ row.source === 'cart' ? '百应加车后' : '抖音发布后' }}</span>
+              <ProductSummary :product-id="row.productId" :account-name="row.accountName || `账号 ${row.accountId}`"
+                :source="row.source === 'cart' ? '百应加车后素材' : '抖音发布后素材'" />
             </div>
             <div class="download-row-actions">
               <span class="download-status" :data-status="row.status" :class="{ 'wait-retry': waitingToRetry(row) }">
@@ -758,8 +759,10 @@ onBeforeUnmount(() => {
 .download-summary b { color: var(--text); margin-left: 3px; }
 .download-list { padding-right: 4px; }
 .download-row { padding: 12px; margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; }
-.download-row-head { justify-content: space-between; align-items: flex-start; }
+.download-row-head { justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
 .download-row-head > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px 10px; min-width: 0; }
+.download-row-head > .download-row-product { flex: 1 1 260px; flex-wrap: nowrap; align-items: flex-start; }
+.download-row-product > input { flex: 0 0 auto; }
 .download-row-head > .download-row-actions { align-items: center; justify-content: flex-end; }
 .download-retry-controls, .download-retry-controls label { display: flex; align-items: center; gap: 8px; }
 .download-retry-controls { flex: 0 0 auto; flex-wrap: wrap; font-size: 13px; }

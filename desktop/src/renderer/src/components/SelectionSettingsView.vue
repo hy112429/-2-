@@ -4,6 +4,8 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { useAppRefresh } from '../utils/app_refresh'
 import BrowserPane from './BrowserPane.vue'
 import SelectionFilterEditor from './SelectionFilterEditor.vue'
+import BatchFilterSummary from './BatchFilterSummary.vue'
+import ProductSummary from './ProductSummary.vue'
 import { createSelectionFilterSettings } from '../utils/selection_filters'
 import type { CandidatePoolQuotaRule, SelectionFilterSettings } from '../utils/selection_filters'
 import {
@@ -402,6 +404,7 @@ interface SelectionCandidate {
   commodityId: string
   title: string
   price: number | null
+  coverUrl?: string
   monthSales: number | null
   saleAmount: number | null
   conversionRate: number | null
@@ -1636,7 +1639,7 @@ const activePoolPageSizeKey = 'touguang.activeCandidatePoolPageSize'
 const activePoolPageSize = ref(readActivePoolPageSize() ?? 20)
 const activePoolList = ref<HTMLUListElement | null>(null)
 const activePoolFirstVisibleRow = ref(0)
-const activePoolRowHeight = 52
+const activePoolRowHeight = 136
 const activePoolViewportRows = ref(1)
 const activePoolOverscanRows = 5
 const activePoolFilteredItems = computed(() => {
@@ -1731,6 +1734,15 @@ function candidateDetailValue(value: unknown, suffix = ''): string {
   if (typeof value === 'boolean') return value ? '是' : '否'
   if (Array.isArray(value)) return value.length ? value.map(String).join('、') : '未采集'
   return `${String(value)}${suffix}`
+}
+
+function candidateSummaryMetrics(item: CandidateDetail) {
+  return [
+    { label: '价格', value: item.price, format: 'price' as const },
+    { label: '佣金', value: item.commissionRate, format: 'percent' as const },
+    { label: '月销', value: item.monthSales },
+    { label: '体验分', value: item.dataMetrics?.experienceScore ?? item.shopScore }
+  ]
 }
 
 function candidateDetailDate(value: string | undefined): string {
@@ -2169,31 +2181,6 @@ function scheduleSelectionRefill(batch: SelectionRecoveryBatch | null): void {
       if (Date.now() < retryAt) {
         scheduleSelectionRefill(latest)
         return
-      }
-      if (current.sourcePoolState?.refillWaitingForSpeechModel === true) {
-        const items = current.completed ?? []
-        const waiting = items.filter((item) => item.publishSpeechModelWaiting === true)
-        const unstartedAccounts = latest.accounts.some((account) => account.state === 'queued' &&
-          !account.sourcePoolState?.firstSelectionPassFinished &&
-          accounts.value.some((row) => row.id === account.accountId && row.status === 'active'))
-        // 仅查询原队列及本地模型。模型仍不可用时，保留计时但不启动选品批次。
-        if (!unstartedAccounts && waiting.length && await originalSpeechTasksStillWaiting(current.accountId, waiting)) {
-          if (manualPausePending() || busy.value || selectionViewUnmounted) {
-            scheduleSelectionRefill(latest)
-            return
-          }
-          const saved = await runRecovery(['account', 'update', '--batch-id', latest.batchId, '--account-id', String(current.accountId)], {
-            sourcePoolState: { ...current.sourcePoolState, refillRetryAt: new Date(Date.now() + 60_000).toISOString() }
-          })
-          const account = saved.account as SelectionRecoveryAccount | undefined
-          if (!account || account.batchId !== latest.batchId || account.accountId !== current.accountId) {
-            throw new Error('等待口播模型的补齐计时未确认保存')
-          }
-          Object.assign(current, account)
-          recoveryBatch.value = latest
-          scheduleSelectionRefill(latest)
-          return
-        }
       }
       recoveryBatch.value = latest
       recoverySelectionBatchId.value = latest.batchId
@@ -2835,35 +2822,6 @@ async function loadProductPublishLocks(accountId: number, productIds: readonly s
     .map((lock) => [lock.productId, lock]))
 }
 
-async function localSpeechModelStillRequired(item: Record<string, unknown>): Promise<boolean> {
-  if (typeof item.video9x16 !== 'string' || !item.video9x16.trim()) return true
-  try {
-    const directory = await window.api.dir.getDownloadDir()
-    const result = await runEngine('auto_video_editor.py',
-      ['--check-publish-model', '--input', item.video9x16, '--output-dir', directory])
-    return result.ok !== true || result.speechModelRequired !== false
-  } catch {
-    return true
-  }
-}
-
-async function originalSpeechTasksStillWaiting(accountId: number, items: Record<string, unknown>[]): Promise<boolean> {
-  try {
-    const locks = await loadProductPublishLocks(accountId, items.map((item) => String(item.productId ?? '')))
-    for (const item of items) {
-      const lock = locks.get(String(item.productId ?? ''))
-      const index = lock?.taskIds.indexOf(Number(item.publishQueueTaskId)) ?? -1
-      if (index < 0) return false
-      if (lock?.queueStatuses[index] !== 'scheduled') return false
-      if (typeof lock?.speechModelWaiting?.[index] !== 'boolean') continue
-      if (lock.speechModelWaiting[index] === false || !await localSpeechModelStillRequired(item)) return false
-    }
-    return items.length > 0
-  } catch {
-    return true
-  }
-}
-
 async function refreshBatchPublishCheckpoints(account: SelectionRecoveryAccount): Promise<boolean> {
   const items = (account.completed ?? []).filter((item) => item.cartAdded === true &&
     Number.isInteger(item.publishQueueTaskId) && ![38, 39, 42].includes(Number(item.publishQueueTaskId)))
@@ -2891,9 +2849,7 @@ async function refreshBatchPublishCheckpoints(account: SelectionRecoveryAccount)
         scheduleAt = restored.scheduleAt
       }
     }
-    const modelWaiting = queueStatus === 'scheduled' && lock.speechModelWaiting?.[index] === true &&
-      await localSpeechModelStillRequired(item)
-    const ready = !modelWaiting && queueStatus === 'scheduled' &&
+    const ready = queueStatus === 'scheduled' &&
       (platformStatus === 'not_uploaded' || lock.deferredSubmissions?.[index] === true) && lock.autoPublish?.[index] === true &&
       Number.isFinite(Date.parse(scheduleAt)) && Date.parse(scheduleAt) <= Date.now() &&
       typeof item.video9x16 === 'string' && Boolean(item.video9x16.trim())
@@ -2904,11 +2860,11 @@ async function refreshBatchPublishCheckpoints(account: SelectionRecoveryAccount)
         item.publishPermanentFailure !== permanentFailure || item.batchVideoReady !== ready ||
         (item.publishCartRowRetryPending === true) !== cartRowRetryPending ||
         (item.publishCartRowRetryFailed === true) !== cartRowRetryFailed ||
-        (item.publishSpeechModelWaiting === true) !== modelWaiting) {
+        item.publishSpeechModelWaiting === true) {
       Object.assign(item, { publishQueueStatus: status, publishScheduleAt: scheduleAt,
         publishPermanentFailure: permanentFailure, batchVideoReady: ready,
         publishCartRowRetryPending: cartRowRetryPending, publishCartRowRetryFailed: cartRowRetryFailed,
-        publishSpeechModelWaiting: modelWaiting })
+        publishSpeechModelWaiting: false })
       changed = true
     }
     if ((platformStatus === 'published' || platformStatus === 'not_uploaded') && (item.publishQueueError || item.publishQueueUnknown)) {
@@ -3880,7 +3836,7 @@ async function saveGlobal(): Promise<boolean> {
     selectedLocalPoolBatchId.value = null
     selectedLocalPoolCategoryTree.value = null
     commissionRuleMigrationRequired.value = false
-    notice.value = '通用选品设置已保存；账号未单独配置的条件会继承此设置。'
+    notice.value = '默认选品设置已保存，用于新批次；账号未单独配置的条件会继承此设置。已有批次继续使用本批保存的条件，候选商品不会重新核验。'
     return true
   } catch (cause) {
     error.value = String(cause instanceof Error ? cause.message : cause)
@@ -7851,12 +7807,7 @@ async function executeAccountSelection(
               const submissionUncertain = code === 'CREATOR_FRESH_SUBMISSION_UNCERTAIN'
               const manual = sameTask && !submissionUncertain && publishProgress.state === 'failed'
                 ? accountManualAction([code, reason].filter(Boolean).join('：')) : undefined
-              if (sameTask && code === 'CREATOR_SPEECH_MODEL_REQUIRED') {
-                queueMessage = reason
-                queueError = ''
-                item.publishSpeechModelWaiting = true
-                publishStop = { code, reason, productId, continueBatch: true }
-              } else if (sameTask && (code === 'CREATOR_PLATFORM_PUBLISH_QUOTA' || code === 'PUBLISH_QUOTA_DEFERRED')) {
+              if (sameTask && (code === 'CREATOR_PLATFORM_PUBLISH_QUOTA' || code === 'PUBLISH_QUOTA_DEFERRED')) {
                 publishQueueStatus = 'scheduled'
                 queueMessage = String(publishProgress.message ?? '发布额度已满，原任务已顺延。')
                 queueError = ''
@@ -7884,6 +7835,12 @@ async function executeAccountSelection(
                   stage: '自动发布', code, message: queueMessage, detail: reason,
                   productId, productTitle: String(item.title ?? '')
                 })
+              } else if (sameTask && code === 'BROWSER_PAGE_LIMIT') {
+                publishQueueStatus = 'needs_review'
+                queueMessage = '当前账号标签已满，保护页和原任务保留；释放空闲页面后重试原任务。'
+                queueError = ''
+                await recovery?.logEvent?.({ stage: '等待浏览器页面资源', code, message: queueMessage, productId })
+                publishStop = { code, reason: queueMessage, productId, continueBatch: true }
               } else if (manual === 'login' || manual === 'verification') {
                 queueMessage = '当前账号需要重新登录或完成安全验证，已保留原发布任务。'
                 queueError = reason
@@ -7975,7 +7932,6 @@ async function executeAccountSelection(
       if (pausedBetweenProducts) return pausedBetweenProducts
       const productId = String(item.productId ?? '')
       const retrySavedVideo = !publishPreparedOnly && hasRetryableDetailVideoTimeout(item)
-       if (item.publishSpeechModelWaiting === true) continue
       if (publishPreparedOnly && !hasPreparedBatchVideo(item)) continue
       if (publishExistingFirst && [38, 39, 42].includes(Number(item.publishQueueTaskId))) continue
       if (publishExistingFirst && !hasPreparedBatchVideo(item) && !hasBatchVideoToPrepare(item)) continue
@@ -8231,7 +8187,7 @@ async function executeAccountSelection(
           stage: '自动发布', code: publishStop.code,
           message: conciseFailureMessage(message), detail: message, productId: publishStop.productId
         }
-        if (modelRequired) await recovery.logEvent?.(entry)
+        if (modelRequired || publishStop.code === 'BROWSER_PAGE_LIMIT') await recovery.logEvent?.(entry)
         else await recovery.logFailure(entry)
       }
       return {
@@ -9298,8 +9254,12 @@ async function runSelectionBatch(): Promise<void> {
     }
     if (requestedPoolResumeBatchId) {
       const pool = batch?.payload.candidatePool as BatchCandidatePool | undefined
+      const preparedPoolHandoff = selectionWorkflowMode.value === 'selection' && pool?.status === 'ready' &&
+        pool.target > 0 && pool.sourceState.autoResumeAllowed !== false &&
+        candidatePoolRateLimitDeadline(pool) <= Date.now() && eligibleBatchPoolRows(pool).length >= pool.target
       if (!batch || batch.batchId !== requestedPoolResumeBatchId || batch.state !== 'needs_retry' ||
-          !pool || (pool.status !== 'collecting' && !hasStaleReadyPoolAccount(batch, pool))) {
+          batchIsManuallyPaused(batch) || !pool ||
+          (pool.status !== 'collecting' && !hasStaleReadyPoolAccount(batch, pool) && !preparedPoolHandoff)) {
         notice.value = '候选池自动续采检查点已变化，未启动其他批次。'
         return
       }
@@ -10038,7 +9998,7 @@ async function runSelectionBatch(): Promise<void> {
           }
           if (batchPhase === 'select' && requestedRefillBatchId === batchId && requestedRefillAccountId === account.id &&
               task.sourcePoolState?.refillWaitingForSpeechModel === true) {
-            const reason = `本批确认发布 ${progress.published}/${publishTarget}；仅恢复已保存的口播等待任务。`
+            const reason = `本批确认发布 ${progress.published}/${publishTarget}；继续处理本批已保存的发布任务。`
             await persist({ state: 'needs_retry', stage: 'video_pending', error: reason })
             return { status: '部分完成', message: reason, continueBatch: true }
           }
@@ -10129,6 +10089,15 @@ async function runSelectionBatch(): Promise<void> {
           )
           const blocked = loginPreflight.value?.batchId === batchId
             ? loginPreflight.value.accounts.find((item) => item.accountId === account.id) : undefined
+          const capacityMessage = [blocked?.baiying.message, blocked?.creatorCenter.message].find(
+            (message) => message?.includes('BROWSER_PAGE_LIMIT')
+          )
+          if (capacityMessage) {
+            await appendAccountLog({ stage: '等待浏览器页面资源', code: 'BROWSER_PAGE_LIMIT', message: capacityMessage })
+            await persist({ state: 'needs_retry', stage: task.stage || 'account_preflight', error: capacityMessage })
+            keepBrowserOpenForLogin = true
+            return { status: '部分完成', message: capacityMessage, continueBatch: true }
+          }
           let waitingForLogin = Boolean(blocked)
           let switchFailure = loginFailures.get(account.id) ??
             (blocked ? getAccountSwitchFailure([blocked]) : null) ?? accountSwitchFailures.get(account.id)
@@ -10218,7 +10187,6 @@ async function runSelectionBatch(): Promise<void> {
             if (batchPhase === 'retry_cart_rows') {
               const pendingIds = (task.completed ?? []).filter((item) => item.publishCartRowRetryPending === true)
                 .map((item) => Number(item.publishQueueTaskId))
-              let speechModelWait = ''
               for (const queueId of new Set(pendingIds)) {
                 if (manualPausePending()) break
                 if (!Number.isSafeInteger(queueId) || queueId < 1 || [38, 39, 42].includes(queueId)) continue
@@ -10235,13 +10203,6 @@ async function runSelectionBatch(): Promise<void> {
                   const published = result.state === 'succeeded' && result.stage === '发布成功' &&
                     result.queueId === queueId && result.accountId === account.id
                   const message = String(result.error || result.message || result.stage || '重试结果待核查')
-                  if (result.classification === 'CREATOR_SPEECH_MODEL_REQUIRED' && result.queueId === queueId &&
-                      result.accountId === account.id) {
-                    speechModelWait = message
-                    item.publishSpeechModelWaiting = true
-                    await appendAccountLog({ stage: '批次末尾发布重试', code: result.classification, message, productId, productTitle })
-                    break
-                  }
                   if (result.state === 'failed') item.publishQueueError = message
                   item.status = String(item.status ?? '已加车').replace(/；发布队列(?:失败)?[:：].*$/, '') + '；发布队列：' + message
                   await appendAccountLog({ stage: '批次末尾发布重试',
@@ -10258,7 +10219,7 @@ async function runSelectionBatch(): Promise<void> {
               const done = progress.published >= publishTarget && progress.pending === 0
               const held = (task.completed ?? []).find((item) => item.publishCartRowRetryFailed === true)
               const reason = `本批确认发布 ${progress.published}/${publishTarget}。` +
-                (speechModelWait || (held ? `队列 #${String(held.publishQueueTaskId)} 重试后待核查。` : ''))
+                (held ? `队列 #${String(held.publishQueueTaskId)} 重试后待核查。` : '')
               await persist({ state: done ? 'completed' : 'needs_retry', stage: done ? 'completed' : 'video_pending',
                 error: done ? '' : reason })
               accountOutcome = { status: done ? '完成' : '部分完成', message: reason,
@@ -10663,13 +10624,8 @@ async function runSelectionBatch(): Promise<void> {
         const navigationBlocked = toUserSelectionError(task.error).classification === 'BAIYING_NAVIGATION_BLOCKED'
         const items = task.completed ?? []
         const target = Math.max(1, Math.min(10, Number(contexts.get(task.accountId)?.settings.candidateLimit ?? 5) || 5))
-        const waitingOnlyForModel = !navigationBlocked && items.some((item) => item.publishSpeechModelWaiting === true) &&
-          (previousRound >= MAX_SELECTION_REFILL_ROUNDS ||
-            (remainingBatchPublishSlots(items, target) === 0 && !items.some(hasBatchVideoToPrepare) &&
-              !items.some(hasPreparedBatchVideo) &&
-              !items.some((item) => item.publishCartRowRetryPending === true && item.publishSpeechModelWaiting !== true)))
-        const round = waitingOnlyForModel ? previousRound : previousRound + 1
-        if (!waitingOnlyForModel && round > MAX_SELECTION_REFILL_ROUNDS) {
+        const round = previousRound + 1
+        if (round > MAX_SELECTION_REFILL_ROUNDS) {
           await persistAccount(task, {
             sourcePoolState: { ...(task.sourcePoolState ?? { sources: {}, samePoolCount: 0 }),
               refillRetryAt: undefined, refillStartFailures: undefined, refillWaitingForSpeechModel: undefined }
@@ -10688,7 +10644,7 @@ async function runSelectionBatch(): Promise<void> {
           item.publishQueueStatus === 'uploaded_waiting_publish' || item.publishCartRowRetryPending === true)
           .map((item) => Date.parse(String(item.publishScheduleAt ?? '')))
           .filter((time) => Number.isFinite(time) && time > now)
-        if (!waitingOnlyForModel && waitingOnPublication && !futureSchedules.length &&
+        if (waitingOnPublication && !futureSchedules.length &&
             items.some((item) => item.publishCartRowRetryFailed === true) &&
             !items.some((item) => item.publishCartRowRetryPending === true)) {
           await persistAccount(task, {
@@ -10697,21 +10653,19 @@ async function runSelectionBatch(): Promise<void> {
           })
           continue
         }
-        const nextTime = waitingOnlyForModel ? now + 60_000 : waitingOnPublication && futureSchedules.length
+        const nextTime = waitingOnPublication && futureSchedules.length
           ? Math.min(...futureSchedules) : now + (waitingOnPublication ? Math.max(60, minutes) : minutes) * 60_000
         const retryAt = new Date(nextTime).toISOString()
         const saved = await runRecovery(['account', 'update', '--batch-id', batchId,
           '--account-id', String(task.accountId)], {
           sourcePoolState: { ...(task.sourcePoolState ?? { sources: {}, samePoolCount: 0 }),
             refillRound: round, refillStartFailures: undefined, refillRetryAt: retryAt,
-            refillWaitingForSpeechModel: waitingOnlyForModel || undefined }
+            refillWaitingForSpeechModel: false }
         })
         Object.assign(task, saved.account as SelectionRecoveryAccount)
         await runRecovery(['log', 'append', '--batch-id', batchId, '--account-id', String(task.accountId)], {
           stage: '批次末尾补齐', code: 'INFO_ACCOUNT_REFILL_SCHEDULED',
-          message: waitingOnlyForModel ? (round >= MAX_SELECTION_REFILL_ROUNDS ? '已达到自动补齐上限；原发布任务仍等待口播模型。' :
-            '原发布任务等待口播模型；只检查模型和原队列，暂不启动补齐批次。')
-            : `账号发布缺额已保存；第 ${round} 轮续跑安排在 ${retryAt}。`,
+          message: `账号发布缺额已保存；第 ${round} 轮续跑安排在 ${retryAt}。`,
           detail: task.error || '按原筛选条件、原账号和原商品检查点补齐。'
         })
       }
@@ -10992,7 +10946,12 @@ async function startSelection(userInitiated = false, scheduled = false): Promise
       if (recoverySelectedAccountIds.value.length) {
         clearCandidatePoolResumeTimer()
         selectionWorkflowMode.value = 'selection'
-        await startSelection()
+        automaticPoolResumeBatchId = batch.batchId
+        try {
+          await startSelection()
+        } finally {
+          if (automaticPoolResumeBatchId === batch.batchId) automaticPoolResumeBatchId = null
+        }
       }
     }
   }
@@ -11612,6 +11571,7 @@ onUnmounted(() => {
     </div>
     <div class="selection-list-region" data-workspace-section="selection-pools">
         <section v-if="selectionListView === 'current'" class="card selection-list-panel" aria-label="当前批次候选池商品">
+          <BatchFilterSummary v-if="recoveryBatch" :batch="recoveryBatch" />
           <label class="active-pool-search">搜索商品 ID 或名称
             <input v-model="activePoolSearch" type="search" placeholder="输入商品 ID 或名称">
           </label>
@@ -11629,9 +11589,9 @@ onUnmounted(() => {
               v-for="(item, index) in activePoolWindow.items" :key="item.productId" class="active-pool-row"
               :aria-posinset="activePoolWindow.start + index + 1" :aria-setsize="activePoolPageItems.length"
             >
-              <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
-                <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}</small>
-              </button>
+              <ProductSummary compact details :product-id="item.productId" :title="item.title" :cover-url="item.coverUrl"
+                :source="localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集'"
+                :metrics="candidateSummaryMetrics(item)" @details="openCandidateDetails(item, $event)" />
             </li>
             <li
               v-if="activePoolWindow.trailingRows" class="active-pool-spacer" aria-hidden="true"
@@ -11693,9 +11653,9 @@ onUnmounted(() => {
                 <p v-if="!savedPoolItemsLoading && !savedPoolItemsError && !savedPoolItems.length" class="hint">没有找到匹配的商品。</p>
                 <ul v-if="savedPoolItems.length" class="saved-pool-items">
                   <li v-for="item in savedPoolItems" :key="item.productId" class="product-list-lazy-row">
-                    <button type="button" class="candidate-detail-trigger" @click="openCandidateDetails(item, $event)">
-                      <strong :title="item.title">{{ item.title }}</strong><small>商品 ID：{{ item.productId }} · {{ localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集' }}{{ item.revalidationPending ? ' · 待重核' : '' }}</small>
-                    </button>
+                    <ProductSummary compact details :product-id="item.productId" :title="item.title" :cover-url="item.coverUrl"
+                      :source="(localPoolSourceLabels[item.sourceKey ?? ''] ?? item.sourceKey ?? '来源未采集') + (item.revalidationPending ? ' · 待重核' : '')"
+                      :metrics="candidateSummaryMetrics(item)" @details="openCandidateDetails(item, $event)" />
                   </li>
                 </ul>
             </div>
@@ -11719,7 +11679,20 @@ onUnmounted(() => {
           </div>
           <div v-for="candidate in visibleCandidates" :key="candidate.productId" class="candidate-row product-list-lazy-row">
             <input type="checkbox" :checked="candidate.selected" disabled>
-            <span class="candidate-main"><b :title="candidate.title">{{ candidate.title }}</b><small>商品 ID：{{ candidate.productId }} · 月销：{{ candidate.monthSales ?? '平台未提供' }} · 佣金：{{ candidate.commissionRate ?? '平台未提供' }}% · 体验分：{{ candidate.dataMetrics?.experienceScore ?? candidate.shopScore ?? '平台未提供' }} · {{ candidate.trendRising ? '走势上升' : '走势未确认上升' }}</small><small v-if="candidate.detailCapturedAt || candidate.analysisScore !== undefined || candidate.unifiedScore !== undefined">统一分：{{ candidate.unifiedScore ?? candidate.analysisScore ?? '暂无可评分实测数据' }}/100<span v-if="candidate.hotOrRankBoost">（热点/榜单加权 +{{ candidate.hotOrRankBoost }}）</span><span v-if="candidate.businessPriorityBoost">（经营推荐加权 +{{ candidate.businessPriorityBoost }}）</span> · 数据覆盖 {{ candidate.analysisCoverage ?? 0 }}/{{ candidate.analysisMetricCount ?? 0 }} 项 · {{ candidate.analysisStatus ?? '已分析' }}<span v-if="candidate.status"> · {{ candidate.status }}</span></small><details v-if="candidate.analysisReasons?.length" class="candidate-analysis" @click.stop><summary>查看数据分析依据</summary><small>{{ candidate.analysisReasons.join('；') }}</small></details><small v-if="candidate.sources?.length" class="source-badges">来源命中：{{ candidateSourceLabels(candidate) }}</small><small v-if="candidate.categoryStatus === '类目未知'" class="warning">类目未知；通用数据模式可按数据门槛参与，品类推荐不计入</small><small v-if="candidate.publicationLock" class="warning">{{ productPublishLockLabel(candidate.publicationLock) }}</small></span>
+            <div class="candidate-main">
+              <ProductSummary details :product-id="candidate.productId" :title="candidate.title" :cover-url="candidate.coverUrl"
+                :source="candidateSourceLabels(candidate)" :metrics="candidateSummaryMetrics(candidate)"
+                @details="openCandidateDetails(candidate, $event)">
+                <small>{{ candidate.trendRising ? '走势上升' : '走势未确认上升' }}</small>
+                <small v-if="candidate.detailCapturedAt || candidate.analysisScore !== undefined || candidate.unifiedScore !== undefined">
+                  统一分：{{ candidateDetailValue(candidate.unifiedScore ?? candidate.analysisScore, '/100') }}<span v-if="candidate.hotOrRankBoost">（热点/榜单加权 +{{ candidate.hotOrRankBoost }}）</span><span v-if="candidate.businessPriorityBoost">（经营推荐加权 +{{ candidate.businessPriorityBoost }}）</span>
+                  · 数据覆盖 {{ candidate.analysisCoverage ?? 0 }}/{{ candidate.analysisMetricCount ?? 0 }} 项 · {{ candidate.analysisStatus ?? '已分析' }}<span v-if="candidate.status"> · {{ candidate.status }}</span>
+                </small>
+                <details v-if="candidate.analysisReasons?.length" class="candidate-analysis" @click.stop><summary>查看数据分析依据</summary><small>{{ candidate.analysisReasons.join('；') }}</small></details>
+                <small v-if="candidate.categoryStatus === '类目未知'" class="warning">类目未知；通用数据模式可按数据门槛参与，品类推荐不计入</small>
+                <small v-if="candidate.publicationLock" class="warning">{{ productPublishLockLabel(candidate.publicationLock) }}</small>
+              </ProductSummary>
+            </div>
             <button class="btn candidate-detail-action" type="button" @click="openCandidateDetails(candidate, $event)">查看详情</button>
           </div>
           </div>
@@ -12051,6 +12024,10 @@ onUnmounted(() => {
       </label>
     </div>
 
+    <p class="hint">{{ activeTab === '通用设置' ? '默认设置：这里是当前编辑内容，修改后须保存，用于新批次。' : '账号设置：修改后须保存，用于该账号的新批次；未单独配置的条件继承默认设置。' }}
+      已有批次续跑沿用本批保存的条件，不会因这里保存而重筛旧候选。要使用新条件，请先结束旧批次再新建。
+    </p>
+    <BatchFilterSummary v-if="recoveryBatch" :batch="recoveryBatch" />
     <nav class="settings-jumps" aria-label="选品设置分组">
       <button v-for="section in settingsSections" :key="section.key" class="btn" type="button"
         :class="{ active: settingsSection === section.key }" :aria-pressed="settingsSection === section.key" :disabled="busy"
@@ -12455,7 +12432,7 @@ onUnmounted(() => {
       </aside>
     </div>
       <footer class="selection-settings-dialog-footer">
-        <span>设置保存后用于后续选品任务</span>
+        <span>保存用于新批次；已有批次沿用本批保存条件</span>
         <div>
           <button class="btn" type="button" :disabled="busy" @click="closeSelectionSettingsDialog">关闭</button>
           <button class="btn primary" type="button" :disabled="selectionSettingsSaveDisabled" @click="saveSelectionSettingsAndClose">
@@ -12862,7 +12839,6 @@ onUnmounted(() => {
 .candidate-main { flex: 1; min-width: 0; }
 .candidate-detail-action { flex: 0 0 auto; align-self: center; }
 .candidate-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-.candidate-main b { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; color: var(--text); font-size: 13px; }
 .candidate-main small { color: var(--text-muted); font-size: 11px; }
 .candidate-analysis { color: var(--text-muted); font-size: 11px; }
 .candidate-analysis summary { cursor: pointer; }
@@ -12940,13 +12916,9 @@ onUnmounted(() => {
 .active-pool-search input { min-height: 32px; padding: 5px 9px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--bg-panel); color: var(--text); }
 .saved-pool-search { display: flex; gap: 8px; }
 .saved-pool-search input { flex: 1; min-width: 0; min-height: 32px; padding: 5px 9px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--bg-app); color: var(--text); }
-.active-pool-search input:focus-visible, .saved-pool-search input:focus-visible, .candidate-detail-trigger:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
+.active-pool-search input:focus-visible, .saved-pool-search input:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }
 .saved-pool-items { list-style: none; margin: 10px 0 0; padding: 0; max-height: 320px; overflow: auto; }
 .saved-pool-items li + li { border-top: 1px solid var(--border); }
-.candidate-detail-trigger { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 7px 4px; border: 0; border-radius: var(--radius-control); background: transparent; color: var(--text); text-align: left; cursor: pointer; }
-.candidate-detail-trigger:hover { background: var(--brand-soft); }
-.candidate-detail-trigger strong { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
-.candidate-detail-trigger small { color: var(--text-muted); overflow-wrap: anywhere; }
 .active-pool-items { overflow-anchor: none; }
 .active-pool-items > .active-pool-spacer { border: 0; }
 .active-pool-items > .active-pool-row {
@@ -12955,10 +12927,6 @@ onUnmounted(() => {
   border: 0;
   border-bottom: 1px solid var(--border);
 }
-.active-pool-items .candidate-detail-trigger { box-sizing: border-box; height: 100%; gap: 2px; justify-content: center; padding: 3px 4px; }
-.active-pool-items .candidate-detail-trigger:focus-visible { outline-offset: -2px; }
-.active-pool-items .candidate-detail-trigger strong { line-height: 15px; }
-.active-pool-items .candidate-detail-trigger small { font-size: 11px; line-height: 13px; white-space: nowrap; }
 .candidate-detail-mask { position: fixed; inset: 0; z-index: 1400; display: grid; place-items: center; padding: 16px; background: rgb(29 29 31 / 40%); }
 .candidate-detail-dialog { display: flex; flex-direction: column; width: min(860px, 100%); max-height: min(90vh, 900px); overflow: hidden; border: 1px solid var(--border); border-radius: 20px; background: var(--bg-panel); color: var(--text); box-shadow: var(--shadow-float); }
 .candidate-detail-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; padding: 17px 19px 12px; border-bottom: 1px solid var(--border); }

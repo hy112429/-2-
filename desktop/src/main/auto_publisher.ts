@@ -10,7 +10,7 @@ import {
   readPublishJitterSeconds
 } from './publish_scheduler'
 import { runEngineCommand, type ScriptOutcome } from './engine'
-import { commandManagedBrowser, validateManagedProfilePath, type ManagedBrowserProgress } from './external_browser'
+import { commandManagedBrowser, recycleCompletedPublishBrowser, validateManagedProfilePath, type ManagedBrowserProgress } from './external_browser'
 import { queuePostPublishQianchuanMaterial } from './post_publish_qianchuan_material'
 
 export interface AutoPublishProgressPayload extends ManagedBrowserProgress {
@@ -60,6 +60,8 @@ let defaultInitialization: Promise<void> | null = null
 let activeRun: { queueId: number | null; promise: Promise<void> } | null = null
 let manualRetryPending = 0
 let manualRetryWaiters: Array<() => void> = []
+// 只拦截本进程已确认的登录/验证或页面满额；原任务重试成功后解除。
+const creatorLoginBlockedAccounts = new Map<number, { classification: string; message: string }>()
 const sessionStart = new Date()
 // 队列保存在本机时间。转换为同样的本地 ISO 格式，保留秒以识别启动前已到点的同分钟任务。
 const sessionStartedAt = new Date(sessionStart.getTime() - sessionStart.getTimezoneOffset() * 60_000)
@@ -105,6 +107,10 @@ function readCreatorPublishFailure(value: unknown, queueId: number, accountId: n
   const confirmedNotSubmitted = belongsToTask && result.ok === false && result.submissionAttempted === false
   return {
     confirmedNotSubmitted,
+    loginRequired: confirmedNotSubmitted &&
+      ['CREATOR_LOGIN_REQUIRED', 'CREATOR_VERIFICATION_REQUIRED'].includes(String(result.classification))
+      ? String(result.classification) : undefined,
+    resourceWait: confirmedNotSubmitted && result.classification === 'BROWSER_PAGE_LIMIT',
     spokenEfficacyReview: confirmedNotSubmitted && result.classification === 'CREATOR_SPOKEN_EFFICACY_REVIEW',
     layoutBlocked: confirmedNotSubmitted && result.classification === 'CREATOR_LAYOUT_BLOCKED',
     cartRowChanged: confirmedNotSubmitted && result.classification === 'BAIYING_PUBLISH_ROW_CHANGED',
@@ -122,6 +128,8 @@ function publishRecoveryFailureClassification(
 ): string | undefined {
   if (!checkpointSaved) return 'CREATOR_FRESH_CHECKPOINT_FAILED'
   if (failureStatus === 'submission_uncertain') return 'CREATOR_FRESH_SUBMISSION_UNCERTAIN'
+  if (failure?.loginRequired) return failure.loginRequired
+  if (failure?.resourceWait) return 'BROWSER_PAGE_LIMIT'
   if (failure?.spokenEfficacyReview && failureStatus === 'needs_review') return 'CREATOR_SPOKEN_EFFICACY_REVIEW'
   if (failure?.preSubmitBlock === 'product_unavailable' && failureStatus === 'isolated') return 'CREATOR_PRODUCT_UNAVAILABLE'
   if (failure?.preSubmitBlock === 'platform_quota' && failureStatus === 'not_uploaded') return 'CREATOR_PLATFORM_PUBLISH_QUOTA'
@@ -135,35 +143,6 @@ async function runQueueCommand(...args: string[]): Promise<Record<string, unknow
   const result = asRecord(outcome.result)
   if (result.ok === false) throw new Error(String(result.error ?? '自动发布队列命令失败'))
   return result
-}
-
-async function checkSpeechModel(
-  queueId: number, accountId: number, productName: string, videoPath: string, platformStatus: string, wasWaiting: boolean
-): Promise<'ready' | 'unchecked' | 'waiting'> {
-  const outcome = await runEngineCommand('auto_video_editor.py', [
-    '--check-publish-model', '--input', videoPath, '--output-dir', getDownloadDir()
-  ]).catch(() => null)
-  const required = outcome?.ok ? asRecord(outcome.result).speechModelRequired : undefined
-  if (required === false) return 'ready'
-  if (required !== true && !wasWaiting) return 'unchecked'
-  let message = required === true
-    ? '请在发布队列准备口播模型。该任务保留原检查点，本次尚未上传或提交发布。'
-    : '暂时无法确认口播模型已就绪，仍在原检查点等待。'
-  if (required === true && !wasWaiting) {
-    try {
-      await runQueueCommand('mark-speech-model-wait', '--id', String(queueId), '--account-id', String(accountId),
-        '--video-path', videoPath, '--expected-status', platformStatus)
-    } catch (error) {
-      message = `缺少口播模型，等待状态未能保存：${error instanceof Error ? error.message : String(error)}`
-    }
-  }
-  broadcastProgress({
-    state: 'warning', queueId, accountId, productName, stage: '等待准备口播模型',
-    message,
-    classification: 'CREATOR_SPEECH_MODEL_REQUIRED', indeterminate: false, percent: undefined,
-    error: undefined, canConfirmNoDraft: false
-  })
-  return 'waiting'
 }
 
 async function writeSchedulerDiagnostic(stage: string, details: Record<string, unknown> = {}): Promise<void> {
@@ -280,12 +259,21 @@ async function publishOneDueTask(
     if (!Number.isInteger(task.id) || !Number.isInteger(task.account_id)) {
       throw new Error('自动发布队列返回的任务或账号 ID 无效')
     }
-    const speechModel = await checkSpeechModel(task.id, task.account_id, task.product_name, task.video_path,
-      task.platform_status ?? 'not_uploaded', Boolean(task.speech_model_wait_started_at))
-    if (speechModel === 'waiting') return task.id
-    const speechModelArgs = speechModel === 'ready' ? ['--speech-model-ready'] : []
+    const loginBlock = creatorLoginBlockedAccounts.get(task.account_id)
+    if (loginBlock && !immediate) {
+      if (requestedQueueId !== undefined) broadcastProgress({
+        state: loginBlock.classification === 'BROWSER_PAGE_LIMIT' ? 'warning' : 'failed',
+        queueId: task.id, accountId: task.account_id, productName: task.product_name,
+        stage: loginBlock.classification === 'BROWSER_PAGE_LIMIT' ? '等待浏览器页面资源' : '等待当前账号登录或验证', classification: loginBlock.classification,
+        message: loginBlock.message, error: loginBlock.message, indeterminate: false
+      })
+      // 指定任务原样保留；后台扫描沿用现有排除ID参数继续找其他账号。
+      return requestedQueueId === undefined ? task.id : undefined
+    }
+    // 仅兼容旧队列的等待字段，不检查或加载模型。
+    const legacyQueueArgs = ['--speech-model-ready']
     if (immediate || task.speech_model_wait_started_at) {
-      const checked = await runQueueCommand(immediate ? 'publish-now' : 'auto-next', '--id', String(task.id), ...speechModelArgs)
+      const checked = await runQueueCommand(immediate ? 'publish-now' : 'auto-next', '--id', String(task.id), ...legacyQueueArgs)
       const latest = asRecord(checked.task)
       if (latest.id !== task.id || latest.account_id !== task.account_id ||
           latest.video_path !== task.video_path || latest.platform_status !== task.platform_status) {
@@ -330,7 +318,7 @@ async function publishOneDueTask(
       reportStage('锁定自动发布任务')
       const started = await runQueueCommand('upload-start', '--id', String(task.id),
         ...(!immediate && task.speech_model_wait_started_at ? ['--defer-model-wait'] : []),
-        ...(task.platform_status === 'needs_review' ? ['--cart-row-retry'] : []), ...speechModelArgs)
+        ...(task.platform_status === 'needs_review' ? ['--cart-row-retry'] : []), ...legacyQueueArgs)
       if (started.ok !== true) throw new Error(String(started.error ?? '无法锁定自动发布任务'))
       if (started.deferred === true) {
         if (started.id !== task.id || started.accountId !== task.account_id ||
@@ -459,6 +447,9 @@ async function publishOneDueTask(
         '--product-url', String(prepared.productUrl ?? started.productUrl ?? task.product_url)
       )
       if (held.ok !== true) throw new Error(String(held.error ?? '上传准备检查点未能保存'))
+      if (prepared.accountId === task.account_id && prepared.queueId === task.id && prepared.productId === task.product_id) {
+        creatorLoginBlockedAccounts.delete(task.account_id)
+      }
       failureCheckpointSaved = true
     }
     if (manualReviewEnabled) {
@@ -471,7 +462,7 @@ async function publishOneDueTask(
       return
     }
     reportStage('锁定最终发布提交', { message: '准备检查点已保存，正在原子锁定本次唯一提交' })
-    const submitStarted = await runQueueCommand('submit-start', '--id', String(task.id), '--defer', ...speechModelArgs)
+    const submitStarted = await runQueueCommand('submit-start', '--id', String(task.id), '--defer', ...legacyQueueArgs)
     if (submitStarted.ok !== true) throw new Error(String(submitStarted.error ?? '无法锁定最终发布提交'))
     if (submitStarted.deferred === true && submitStarted.id === task.id && submitStarted.accountId === task.account_id &&
         typeof submitStarted.scheduleAt === 'string' &&
@@ -597,6 +588,10 @@ async function publishOneDueTask(
       error: undefined
     })
     console.info(`[自动发布] 任务 #${task.id} 已保存平台状态：${platformStatus}`)
+    creatorLoginBlockedAccounts.delete(task.account_id)
+    if (platformStatus === 'published') await recycleCompletedPublishBrowser(
+      { profileKey: `account-${task.account_id}`, profilePath },
+      { accountId: task.account_id, queueId: task.id, productId: task.product_id })
   } catch (error) {
     const message = `${stage}失败：${error instanceof Error ? error.message : String(error)}`
     if (task?.speech_model_wait_started_at && !uploadStarted && !submissionStarted) {
@@ -606,9 +601,12 @@ async function publishOneDueTask(
       })
       return
     }
-    const submitFailure = task && (submissionStarted || uploadStarted)
+    const submitFailure = task
       ? readCreatorPublishFailure(failedSubmissionResult ?? error, task.id, task.account_id, task.product_id)
       : undefined
+    if (task && (submitFailure?.loginRequired || submitFailure?.resourceWait)) {
+      creatorLoginBlockedAccounts.set(task.account_id, { classification: submitFailure.loginRequired ?? 'BROWSER_PAGE_LIMIT', message })
+    }
     let failureStatus: string | undefined
     let nextSchedule = ''
     let cartRowRetryPending = false
@@ -658,23 +656,26 @@ async function publishOneDueTask(
       }
     }
     if (task || requestedQueueId !== undefined) {
-      const classification = cartRowRetryPending ? 'BAIYING_PUBLISH_ROW_RETRY_PENDING'
+      const classification = submitFailure?.resourceWait && failureCheckpointSaved ? 'BROWSER_PAGE_LIMIT'
+        : submitFailure?.loginRequired && failureCheckpointSaved ? submitFailure.loginRequired
+        : cartRowRetryPending ? 'BAIYING_PUBLISH_ROW_RETRY_PENDING'
         : task && (uploadStarted || submissionStarted)
           ? publishRecoveryFailureClassification(submitFailure, failureCheckpointSaved, failureStatus)
           : undefined
       broadcastProgress({
-        state: nextSchedule || cartRowRetryPending ? 'warning' : 'failed',
+        state: nextSchedule || cartRowRetryPending || classification === 'BROWSER_PAGE_LIMIT' ? 'warning' : 'failed',
         queueId: task?.id ?? requestedQueueId,
         accountId: task?.account_id,
         productName: task?.product_name,
-        stage: cartRowRetryPending ? '等待本批末尾重试'
+        stage: classification === 'BROWSER_PAGE_LIMIT' ? '等待浏览器页面资源'
+          : cartRowRetryPending ? '等待本批末尾重试'
           : classification === 'CREATOR_SPOKEN_EFFICACY_REVIEW' ? '口播待人工核查' : `${stage}失败`,
         message: cartRowRetryPending ? '商品行变化，原任务将在本批其他发布任务处理后重试一次。'
           : nextSchedule ? `平台发布额度已满，原任务顺延至 ${nextSchedule.replace('T', ' ')}。`
             : classification === 'CREATOR_FRESH_CHECKPOINT_FAILED' ? `${message}；队列检查点未确认保存` : message,
         percent: undefined,
         indeterminate: false,
-        error: cartRowRetryPending ? undefined : message,
+        error: cartRowRetryPending || classification === 'BROWSER_PAGE_LIMIT' ? undefined : message,
         classification
       })
     }
@@ -696,6 +697,7 @@ async function publishOneDueTask(
         ? `任务 #${task.id} 已隔离，后续任务继续`
         : '队列级故障，自动发布已暂停'
     console.error(`[自动发布] ${failureLabel}：${message}`)
+    if (!immediate && task && (submitFailure?.loginRequired || submitFailure?.resourceWait) && failureCheckpointSaved) return task.id
   }
 }
 
@@ -864,10 +866,6 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     const plan = await runQueueCommand('manual-retry-plan', '--id', String(queueId))
     task = readManualRetryTask(plan.task)
     if (task.id !== queueId) throw new Error('手动重发检查点与所选队列项不一致')
-    const speechModel = await checkSpeechModel(task.id, task.accountId, task.productName, task.videoPath,
-      String(plan.previousStatus ?? ''), plan.speechModelWaiting === true)
-    if (speechModel === 'waiting') return
-
     reportStage('校验账号专属浏览器', '先确认原账号登录环境，再锁定本条检查点')
     const profilePath = await getProfilePath(task.accountId)
     validateManagedProfilePath(`account-${task.accountId}`, profilePath)
@@ -878,7 +876,7 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     ]
     if (options.confirmedNotSubmitted === true) args.push('--confirmed-not-submitted')
     if (options.confirmedNoDraft === true) args.push('--confirmed-no-draft')
-    if (speechModel === 'ready') args.push('--speech-model-ready')
+    args.push('--speech-model-ready') // 兼容原队列检查点
     const started = await runQueueCommand(...args)
     route = String(started.route ?? '')
     preserveUploadedDraft = started.preserveUploadedDraft === true
@@ -985,6 +983,10 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
         message: '已核验并保存平台回执', percent: 100, indeterminate: false, error: undefined
       })
       console.info(`[手动重发] 任务 #${queueId} 已保存平台状态：${platformStatus}`)
+      creatorLoginBlockedAccounts.delete(task.accountId)
+      if (platformStatus === 'published') await recycleCompletedPublishBrowser(
+        { profileKey: `account-${task.accountId}`, profilePath },
+        { accountId: task.accountId, queueId, productId: task.productId })
       return
     }
 
@@ -1052,11 +1054,20 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
       percent: 100, indeterminate: false, error: undefined
     })
     console.info(`[手动重发] 任务 #${queueId} 已保存平台状态：${platformStatus}`)
+    if (prepared.queueId === queueId) creatorLoginBlockedAccounts.delete(task.accountId)
+    if (platformStatus === 'published') await recycleCompletedPublishBrowser(
+      { profileKey: `account-${task.accountId}`, profilePath },
+      { accountId: task.accountId, queueId, productId: task.productId })
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error)
     const submitFailure = task && (route === 'submit' || route === 'resume_upload' || route === 'upload_new')
       ? readCreatorPublishFailure(failedSubmissionResult ?? error, queueId, task.accountId, task.productId)
       : undefined
+    if (task && (submitFailure?.loginRequired || submitFailure?.resourceWait)) {
+      creatorLoginBlockedAccounts.set(task.accountId, {
+        classification: submitFailure.loginRequired ?? 'BROWSER_PAGE_LIMIT', message: reason
+      })
+    }
     const recoveryFailure = retriedOnFreshPage || submitFailure?.layoutBlocked ? submitFailure : undefined
     let failureStatus: string | undefined
     if (submitFailure?.screenshotPath) screenshotPath = submitFailure.screenshotPath
@@ -1101,11 +1112,11 @@ async function publishOneManualRetryTask(queueId: number, options: ManualRetryOp
     const canConfirmNoDraft = !preserveUploadedDraft && !recoveryFailure && missingPost && checkpointSaved &&
       (!submitFailure || submitFailure.confirmedNotSubmitted)
     broadcastProgress({
-      state: 'failed', queueId, accountId: task?.accountId, productName: task?.productName,
-      stage: checkpointSaved && submitFailure?.spokenEfficacyReview ? '口播待人工核查' : `${stage}失败`,
+      state: checkpointSaved && submitFailure?.resourceWait ? 'warning' : 'failed', queueId, accountId: task?.accountId, productName: task?.productName,
+      stage: checkpointSaved && submitFailure?.resourceWait ? '等待浏览器页面资源' : checkpointSaved && submitFailure?.spokenEfficacyReview ? '口播待人工核查' : `${stage}失败`,
       message: checkpointSaved || !route ? message : `${message}；失败检查点保存失败，请先核对队列状态`,
       error: message, percent: undefined, indeterminate: false,
-      classification: recoveryFailure || submitFailure?.preSubmitBlock || submitFailure?.spokenEfficacyReview || failureStatus === 'submission_uncertain'
+      classification: recoveryFailure || submitFailure?.resourceWait || submitFailure?.loginRequired || submitFailure?.preSubmitBlock || submitFailure?.spokenEfficacyReview || failureStatus === 'submission_uncertain'
         ? publishRecoveryFailureClassification(submitFailure, checkpointSaved, failureStatus)
         : canConfirmNoDraft ? 'MANUAL_RETRY_EXISTING_POST_NOT_FOUND' : undefined,
       canConfirmNoDraft

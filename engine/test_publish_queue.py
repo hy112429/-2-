@@ -92,6 +92,42 @@ class PublishQueueTests(unittest.TestCase):
     def planned_at(self) -> str:
         return (datetime.now() + timedelta(minutes=20)).replace(second=0, microsecond=0).isoformat(timespec="minutes")
 
+    def test_legacy_model_wait_does_not_block_upload_without_ready_flag(self) -> None:
+        added = publish_queue.add_task(self.connection, 1, "product-a", str(self.video_a), "旧等待任务",
+                                       "", self.planned_at(), "scheduled")
+        self.connection.execute("UPDATE publish_queue SET speech_model_wait_started_at = ? WHERE id = ?",
+                                ("2026-12-01T10:00:00", added["id"]))
+        self.connection.commit()
+        started = publish_queue.start_upload(self.connection, added["id"], speech_model_ready=False)
+        self.assertEqual(started["productId"], "product-a")
+        row = self.connection.execute("SELECT platform_status FROM publish_queue WHERE id = ?", (added["id"],)).fetchone()
+        self.assertEqual(row[0], "uploading")
+
+    def test_deprecated_mark_model_wait_only_checks_identity_without_writing(self) -> None:
+        added = publish_queue.add_task(self.connection, 1, "product-a", str(self.video_a), "原任务",
+                                       "", self.planned_at(), "scheduled")
+        before = tuple(self.connection.execute("SELECT * FROM publish_queue WHERE id = ?", (added["id"],)).fetchone())
+        result = publish_queue.mark_speech_model_wait(self.connection, added["id"], 1, str(self.video_a), "not_uploaded")
+        self.assertFalse(result["speechModelRequired"])
+        self.assertEqual(tuple(self.connection.execute("SELECT * FROM publish_queue WHERE id = ?", (added["id"],)).fetchone()), before)
+        with self.assertRaises(ValueError):
+            publish_queue.mark_speech_model_wait(self.connection, added["id"], 2, str(self.video_a), "not_uploaded")
+
+    def test_model_cancellation_does_not_reopen_cancelled_or_uncertain_tasks(self) -> None:
+        for status, platform in [("cancelled", "not_uploaded"), ("scheduled", "submission_uncertain")]:
+            with self.subTest(platform=platform):
+                # 每个场景独立创建，避免商品锁掩盖平台检查点保护。
+                account, product, video = (2, "product-b", self.video_b) if status == "cancelled" else (3, "product-c", self.video_c)
+                task = publish_queue.add_task(self.connection, account, product, str(video), "保留安全停点",
+                                              "", self.planned_at(), "scheduled")
+                self.connection.execute("UPDATE publish_queue SET status = ?, platform_status = ?, speech_model_wait_started_at = ? WHERE id = ?",
+                                        (status, platform, "2026-12-01T10:00:00", task["id"]))
+                self.connection.commit()
+                with self.assertRaises(ValueError):
+                    publish_queue.start_upload(self.connection, task["id"], speech_model_ready=False)
+                row = self.connection.execute("SELECT status, platform_status FROM publish_queue WHERE id = ?", (task["id"],)).fetchone()
+                self.assertEqual(tuple(row), (status, platform))
+
     def test_product_names_are_loaded_for_all_accounts_and_description_defaults_to_name(self) -> None:
         options = publish_queue.selected_product_options(self.connection)
         self.assertEqual({item["account_id"] for item in options}, {1, 2, 3, 4})

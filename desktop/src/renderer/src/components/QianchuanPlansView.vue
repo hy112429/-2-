@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { useProductListPage } from './ProductListPageSize.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -236,8 +237,8 @@ const batchSettingsSummary = computed(() => {
   ]
 })
 const productStatusLabels = {
-  needs_review: '待核查', blocked: '发布前停止', submitting: '发布中', confirm_required: '定时待确认',
-  scheduled: '已定时', ready: '待发布', candidate_ready: '可建计划', material: '待素材',
+  needs_review: '需要核查回执', blocked: '需要处理', submitting: '发布中', confirm_required: '定时待确认',
+  scheduled: '已定时', ready: '待确认预算', candidate_ready: '可投放', material: '需准备素材',
   review: '素材审核中', published: '已发布', skipped: '已有投放计划'
 }
 type ProductStatus = keyof typeof productStatusLabels
@@ -778,8 +779,13 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
           <article v-for="group in visibleProducts" :key="group.key" class="plan-product-group product-list-lazy-row">
             <header class="plan-product-head">
               <div class="plan-info">
-                <div class="plan-title"><strong>{{ group.productName }}</strong><span class="status" :class="group.status">{{ productStatusLabels[group.status] }}</span></div>
-                <small>商品 {{ group.productId }} · 广告主 {{ group.advertiserId || '未记录' }}<template v-if="group.plans.length === 1 && group.plans[0]?.remote_plan_id"> · 计划 ID {{ group.plans[0].remote_plan_id }}</template></small>
+                <ProductSummary :product-id="group.candidate?.productId || group.plans.find(plan => plan.product_id)?.product_id || ''"
+                  :title="group.candidate?.productName || group.plans.find(plan => plan.product_name)?.product_name"
+                  :account-name="activeAccounts.find(account => account.id === accountId)?.name"
+                  :source="`广告主 ${group.advertiserId || '未记录'}`">
+                  <span class="status product-summary-status" :class="group.status">{{ productStatusLabels[group.status] }}</span>
+                  <small v-if="group.plans.length === 1 && group.plans[0]?.remote_plan_id">计划 ID {{ group.plans[0].remote_plan_id }}</small>
+                </ProductSummary>
                 <template v-if="group.candidate && (!group.plans.length || ['candidate_ready', 'material', 'review'].includes(group.status))">
                   <small v-if="group.candidate.materialProgress">{{ group.candidate.materialProgress }}</small>
                   <small v-if="group.candidate.dailyBudgetYuan !== undefined">{{ group.candidate.deliveryMode || '控成本投放' }} · 日预算 {{ group.candidate.dailyBudgetYuan }} 元<template v-if="group.candidate.deliveryMode !== '放量投放' && group.candidate.roiTarget"> · 净成交 ROI {{ group.candidate.roiTarget.toFixed(2) }}</template></small>
@@ -795,7 +801,7 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
                   @click="emit('run-product', group.candidate.publishQueueId, group.candidate.accountId, group.candidate.qianchuanAccountId, group.candidate.productId)">执行此商品</button>
               </div>
             </header>
-            <details v-if="group.plans.length" class="plan-product-history">
+            <details v-if="group.plans.length" class="plan-product-history" :open="['ready', 'blocked', 'needs_review', 'confirm_required'].includes(group.status)">
               <summary>计划记录（{{ group.plans.length }}）</summary>
               <div v-for="plan in group.plans" :key="plan.id" class="plan-row">
                 <div class="plan-info">
@@ -1029,6 +1035,7 @@ select,input[type=number]{min-height:34px;min-width:210px;border:1px solid var(-
 .plan-product-history > summary { width:fit-content; cursor:pointer; color:var(--brand); font-size:12px; }
 .plan-product-history .plan-row { margin-top:4px; padding:5px 7px; gap:5px 8px; }
 .plans-scroll .plan-info { gap:2px; }
+.product-summary-status { align-self: flex-start; }
 .plans-scroll .plan-title { display:flex; align-items:center; flex-wrap:wrap; gap:3px 6px; }
 .plans-scroll .plan-title strong { overflow-wrap:anywhere; }
 .plans-scroll .row-actions { display:flex; gap:4px; flex-wrap:wrap; }

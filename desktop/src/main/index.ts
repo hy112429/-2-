@@ -25,14 +25,21 @@ import { disposePostPublishReconcileScheduler, registerPostPublishQianchuanMater
 import { disposeSelectionScheduleScheduler, registerSelectionScheduleIpc, startSelectionScheduleScheduler } from './selection_scheduler'
 import { registerCenterMachineOnStartup } from './center_client_bootstrap'
 
-// 安装版使用全新的本地数据命名空间；开发态只有显式设置测试根目录时才隔离 userData。
+// 安装版使用构建配置中的独立数据命名空间；开发态只有显式设置测试根目录时才隔离 userData。
 const isolatedTestRoot = getIsolatedTestRoot()
 if (isolatedTestRoot) {
   const isolatedUserData = join(isolatedTestRoot, 'user-data')
   app.setPath('userData', isolatedUserData)
   app.setPath('sessionData', join(isolatedUserData, 'session-data'))
 } else if (app.isPackaged) {
-  const appDataName = `${app.getName()}-client-data-v1`.replace(/[<>:"/\\|?*]/g, '-')
+  const metadata = JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')) as {
+    touguangDataNamespace?: unknown
+  }
+  const appDataName = metadata.touguangDataNamespace
+  if (typeof appDataName !== 'string' || appDataName.length > 128 ||
+      !/^touguang-client-customer-[a-z0-9-]+-data-v[1-9]\d*$/.test(appDataName)) {
+    throw new Error('安装包缺少有效的独立数据目录命名空间，请使用仓库打包入口重新打包。')
+  }
   const isolatedUserData = join(app.getPath('appData'), appDataName)
   app.setPath('userData', isolatedUserData)
   app.setPath('sessionData', join(isolatedUserData, 'session-data'))
@@ -123,6 +130,30 @@ async function ensureDatabaseSchema(): Promise<void> {
   }
 }
 
+let clientInitialized = false
+let clientInitialization: Promise<void> | undefined
+const pendingStartupSchedulers = new Set([
+  startAutoPublisher, startQianchuanUploadScheduler, startQianchuanPlanScheduler,
+  startCartVideoDownloadScheduler, startPostPublishReconcileScheduler, startSelectionScheduleScheduler
+])
+
+async function initializeClient(): Promise<void> {
+  if (clientInitialized) return
+  if (!clientInitialization) {
+    clientInitialization = (async () => {
+      await ensureDatabaseSchema()
+      if (!isolatedTestRoot) {
+        for (const start of pendingStartupSchedulers) {
+          start()
+          pendingStartupSchedulers.delete(start)
+        }
+      }
+      clientInitialized = true
+    })().finally(() => { clientInitialization = undefined })
+  }
+  return clientInitialization
+}
+
 async function runClientMaintenance(args: string[], failureMessage: string): Promise<Record<string, unknown>> {
   const run = await promisify(execFile)(getPythonPath(),
     [join(getEngineDir(), 'client_upgrade.py'), '--user-data', app.getPath('userData'), ...args], {
@@ -139,11 +170,6 @@ async function runClientMaintenance(args: string[], failureMessage: string): Pro
   const result = JSON.parse(run.stdout) as Record<string, unknown>
   if (result.ok !== true) throw new Error(typeof result.error === 'string' ? result.error : failureMessage)
   return result
-}
-
-async function migrateInstalledData(): Promise<void> {
-  if (!app.isPackaged || !existsSync(join(app.getPath('userData'), 'pending-legacy-upgrade.json'))) return
-  await runClientMaintenance([], '旧版资料升级未完成')
 }
 
 async function runLocalTaskCleanup(action: 'preview' | 'schedule' | 'apply'): Promise<Record<string, unknown>> {
@@ -193,14 +219,6 @@ app.whenReady().then(async () => {
   // 让 Windows 任务栏正确识别本应用（通知、任务栏分组都依赖它）
   electronApp.setAppUserModelId('com.touguang.client')
 
-  try {
-    await migrateInstalledData()
-  } catch (error) {
-    dialog.showErrorBox('旧版资料升级未完成', error instanceof Error ? error.message : String(error))
-    app.quit()
-    return
-  }
-
   if (existsSync(join(app.getPath('userData'), 'pending-task-cleanup.json'))) {
     try {
       await runLocalTaskCleanup('apply')
@@ -240,16 +258,6 @@ app.whenReady().then(async () => {
   // 注册素材库辅助 IPC（缩略图读取 / 打开所在文件夹）
   registerAssetsIpc()
 
-  // 数据库文件可能由旧版本或某个后台模块先创建，但只包含部分业务表。
-  // 启动后台调度器前总是执行幂等初始化，补齐核心表并运行增量迁移。
-  let databaseReady = false
-  try {
-    await ensureDatabaseSchema()
-    databaseReady = true
-  } catch (error) {
-    console.error('[数据库] 启动初始化失败：', error)
-  }
-
   // 注册百应批量抓取 IPC（T-15：按商品ID列表驱动登录视图逐页抓取）
   registerBaiyingBatchIpc()
 
@@ -264,13 +272,13 @@ app.whenReady().then(async () => {
   // 注册 frame:// 协议（渲染进程加载去水印帧图）
   registerFrameProtocol()
 
-  // 全自动发布仅处理用户已启用且到达本地计划时间的新任务。
-  if (!isolatedTestRoot && databaseReady) startAutoPublisher()
-  if (!isolatedTestRoot && databaseReady) startQianchuanUploadScheduler()
-  if (!isolatedTestRoot && databaseReady) startQianchuanPlanScheduler()
-  if (!isolatedTestRoot && databaseReady) startCartVideoDownloadScheduler()
-  if (!isolatedTestRoot && databaseReady) startPostPublishReconcileScheduler()
-  if (!isolatedTestRoot && databaseReady) startSelectionScheduleScheduler()
+  // 主进程和界面重试共用初始化结果；就绪前不启动原有业务调度器。
+  ipcMain.handle('app:initialize', initializeClient)
+  try {
+    await initializeClient()
+  } catch (error) {
+    console.error('[启动] 本机初始化失败，等待界面重试：', error)
+  }
 
   // 开发时保留 F12 开发者工具、Ctrl+R 刷新等快捷键；生产环境自动禁用
   app.on('browser-window-created', (_, window) => {

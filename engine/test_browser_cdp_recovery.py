@@ -568,7 +568,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     result = _check_baiying_login(page)
 
                 self.assertEqual(result["state"], "logged_in")
-                navigate.assert_called_once_with(page, wait_until="commit", timeout_ms=45_000, keep_current_page=True)
+                navigate.assert_called_once_with(page, wait_until="commit", timeout_ms=25_000, keep_current_page=True)
                 ready.assert_called_once_with(
                     page, timeout_ms=15_000,
                     progress_context="等待百应选品页筛选控件，确认该账号可以开始选品",
@@ -1085,13 +1085,17 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 context, cart_page = MagicMock(), MagicMock()
                 url = "https://creator.douyin.com/login" if login_required else browser_cdp.DOUYIN_CREATOR_UPLOAD_URL
                 page = MagicMock(url=url)
-                page.locator.return_value.inner_text.return_value = ""
-                page.locator.return_value.count.side_effect = [0, 1]
-                file_input = page.locator.return_value.nth.return_value
+                page.is_closed.return_value = False
+                body = MagicMock()
+                body.inner_text.return_value = ""
+                password = MagicMock()
+                password.count.return_value = 0
+                files = MagicMock()
+                files.count.return_value = 1
+                page.locator.side_effect = lambda selector: files if selector == "input[type='file']" else password if selector == "input[type='password']" else body
+                file_input = files.nth.return_value
                 file_input.get_attribute.return_value = "video/mp4"
                 with (
-                    patch.object(browser_cdp, "transcribe_for_publish",
-                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
                     patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(cart_page, product_url)),
                     patch.object(browser_cdp, "_open_creator_from_baiying", return_value=page) as reopen,
                     patch.object(browser_cdp, "_discard_creator_unpublished_video_draft", return_value=False),
@@ -1101,7 +1105,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     expected = "尚未登录" if login_required else "已到新投稿表单"
                     with self.assertRaisesRegex(RuntimeError, expected):
                         browser_cdp.prepare_douyin_publish(context, command)
-                transcribe.assert_called_once_with(video_path, "")
                 reopen.assert_called_once()
                 if login_required:
                     bind_upload.assert_not_called()
@@ -1123,8 +1126,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             "videoPath": str(video_path),
         }
         with (
-            patch.object(browser_cdp, "transcribe_for_publish",
-                         return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
             patch.object(browser_cdp, "_creator_page_for_uploaded_file", return_value=page),
             patch.object(browser_cdp, "_creator_upload_complete", return_value=(True, "可见视频预览")),
             patch.object(browser_cdp, "_copy_baiying_product_link", return_value=(None, product_url)),
@@ -1135,7 +1136,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "已到原投稿表单"):
                 browser_cdp.prepare_douyin_publish(context, command)
-        transcribe.assert_called_once_with(video_path, "")
         form.assert_called_once_with(page)
         direct.assert_not_called()
         from_baiying.assert_not_called()
@@ -1215,8 +1215,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     "videoPath": str(video_path),
                 }
                 with (
-                    patch.object(browser_cdp, "transcribe_for_publish",
-                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
                     patch.object(browser_cdp, "_login_page_state", return_value={"state": "unknown"}),
                     patch.object(browser_cdp, "_read_login_page_snapshot", return_value=(manage_url, "作品管理", None)),
                     patch.object(browser_cdp, "task_verified_promotion_url",
@@ -1236,7 +1234,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 self.assertEqual(verify_link.call_args.args[1:], (9002, 4, product_id, video_path))
                 self.assertEqual(copy_link.call_count, 0 if cached_link else 1)
                 self.assertEqual(dismiss.call_count, 0 if cached_link else 1)
-                transcribe.assert_called_once_with(video_path, "")
                 self.assertEqual(verify_file.call_count, 2)
                 check_draft.assert_called_once_with(page, preserve_existing=True)
                 bind_upload.assert_called_once_with(page, file_input, (4, 9002, product_id, video_path))
@@ -1262,15 +1259,12 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                     "videoPath": str(video_path), **options,
                 }
                 with (
-                    patch.object(browser_cdp, "transcribe_for_publish",
-                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
                     patch.object(browser_cdp, "task_verified_promotion_url", return_value=product_url),
                     patch.object(browser_cdp, "_reusable_published_creator_page") as reuse,
                     patch.object(browser_cdp, "_open_creator_directly", side_effect=RuntimeError("原入口")) as direct,
                 ):
                     with self.assertRaisesRegex(RuntimeError, "原入口"):
                         browser_cdp.prepare_douyin_publish(context, command)
-                transcribe.assert_called_once_with(video_path, "")
                 reuse.assert_not_called()
                 direct.assert_called_once_with(context)
 
@@ -1301,7 +1295,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                    "videoPath": str(video_path), "productUrl": product_url, "forceFreshPage": True,
                    "selectionSettingsDbPath": str(video_path.parent / "isolated-only.sqlite")}
         with (
-            patch.object(browser_cdp, "transcribe_for_publish", return_value=[(0.5, 2.0, "普通商品。")]),
             patch.object(browser_cdp, "task_verified_promotion_url", return_value=product_url),
             patch.object(browser_cdp, "_login_page_state", side_effect=lambda page, _: {
                 "state": "verification_required" if page is pages["verification"] else "unknown"}),
@@ -1339,7 +1332,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                    "description": "普通商品", "productUrl": product_url, "videoPath": str(video_path),
                    "publishMode": "prepare", "selectionSettingsDbPath": str(video_path.parent / "isolated-only.sqlite")}
         with (
-            patch.object(browser_cdp, "transcribe_for_publish", return_value=[(0.5, 2.0, "普通商品。")]),
             patch.object(browser_cdp, "task_verified_promotion_url", return_value=product_url),
             patch.object(browser_cdp, "_login_page_state", return_value={"state": "unknown"}),
             patch.object(browser_cdp, "_read_login_page_snapshot", return_value=(url, "作品管理", None)),
@@ -1355,39 +1347,19 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
             self.assertEqual(context._touguang_published_creator_page, (page, 4, 9001))
             context.new_page.assert_not_called()
 
-    def test_creator_efficacy_review_stops_before_any_post_page_or_file_selection(self):
-        product_id = "3657286420504173317"
-        video_path = self._creator_preparation_video(product_id)
-        page = MagicMock(url="https://creator.douyin.com/creator-micro/content/manage")
-        page._touguang_publish_owned = True
-        context = MagicMock(pages=[page])
-        browser_cdp._record_creator_publication(context, page, 4, 9001, "published")
-        previous_publication = context._touguang_published_creator_page
-        command = {
-            "accountId": 4, "queueId": 9002, "productId": product_id, "productName": "竹柏",
-            "productUrl": f"https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}",
-            "description": "竹柏盆栽", "publishMode": "prepare", "videoPath": str(video_path),
-        }
-        spoken_line = "还能驱赶房间的蚊虫"
-        with (
-            patch.object(browser_cdp, "transcribe_for_publish", return_value=[(1.25, 3.5, spoken_line)]) as transcribe,
-            patch.object(browser_cdp, "_copy_baiying_product_link") as copy_link,
-            patch.object(browser_cdp, "_reusable_published_creator_page") as reuse,
-            patch.object(browser_cdp, "_open_creator_from_baiying") as from_baiying,
-            patch.object(browser_cdp, "_open_creator_directly") as direct,
-            patch.object(browser_cdp, "_bind_creator_upload_file") as bind_upload,
-        ):
-            result = browser_cdp.prepare_douyin_publish(context, command)
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["classification"], "CREATOR_SPOKEN_EFFICACY_REVIEW")
-        self.assertIs(result["submissionAttempted"], False)
-        self.assertIn(spoken_line, result["error"])
-        self.assertIn("00:00:01.250 至 00:00:03.500", result["error"])
-        self.assertIs(context._touguang_published_creator_page, previous_publication)
-        transcribe.assert_called_once_with(video_path, "")
-        for action in (copy_link, reuse, from_baiying, direct, bind_upload, context.new_page, page.goto):
-            action.assert_not_called()
-        page.locator.assert_not_called()
+    def test_creator_publish_without_speech_model_keeps_original_video_identity_guard(self):
+        context = MagicMock()
+        command = {"accountId": 4, "queueId": 9002, "productId": "3657286420504173317",
+                   "productName": "保温杯", "description": "保温杯",
+                   "productUrl": "https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id=3657286420504173317"}
+        with patch.object(browser_cdp, "_creator_verified_video_path", side_effect=RuntimeError("原视频身份核验")) as verify:
+            with self.assertRaisesRegex(RuntimeError, "原视频身份核验"):
+                browser_cdp.prepare_douyin_publish(context, command)
+        verify.assert_called_once()
+        self.assertFalse(hasattr(browser_cdp, "transcribe_for_publish"))
+        self.assertFalse(hasattr(browser_cdp, "_creator_efficacy_review"))
+        self.assertTrue(callable(browser_cdp._creator_video_fingerprint))
+        context.new_page.assert_not_called()
 
     def test_creator_submit_registers_reuse_only_after_published_receipt(self):
         product_id = "3657286420504173317"
@@ -1405,8 +1377,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 prior_receipt = (MagicMock(), 4, 9000)
                 context._touguang_published_creator_page = prior_receipt
                 with (
-                    patch.object(browser_cdp, "transcribe_for_publish",
-                                 return_value=[(0.5, 2.0, "这是一件普通商品。")]) as transcribe,
                     patch.object(browser_cdp, "_creator_page_for_uploaded_file", return_value=page),
                     patch.object(browser_cdp, "_creator_publication_title", return_value="商品名称"),
                     patch.object(browser_cdp, "_creator_description_field", return_value=MagicMock()),
@@ -1427,7 +1397,6 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                             browser_cdp.submit_douyin_publish(context, command)
                     else:
                         self.assertEqual(browser_cdp.submit_douyin_publish(context, command)["platformStatus"], status)
-                transcribe.assert_called_once_with(video_path, "")
                 expected = (page, 4, 9001) if status == "published" else prior_receipt
                 self.assertEqual(context._touguang_published_creator_page, expected)
                 context.new_page.assert_not_called()
@@ -3472,18 +3441,20 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
     def test_selection_top_menu_closes_once_only_on_safe_blank(self):
         square = browser_cdp.BAIYING_SELECTION_LIBRARY_URL
         point = {"x": 1190, "y": 1150}
-        for mode in ("absent", "hover_closes", "click_closes", "unsafe", "security", "other_overlay"):
+        for mode in ("absent", "hover_closes", "escape_closes", "click_closes", "unsafe", "security", "other_overlay"):
             with self.subTest(mode=mode):
                 page = MagicMock(url=square)
                 page.evaluate.return_value = mode not in {"absent", "other_overlay"}
                 timeout = browser_cdp.PlaywrightTimeoutError("menu still visible")
-                page.wait_for_function.side_effect = [None] if mode == "hover_closes" else [timeout, None]
+                page.wait_for_function.side_effect = ([None] if mode == "hover_closes" else
+                    [timeout, None] if mode == "escape_closes" else [timeout, timeout, None])
                 control = MagicMock()
                 if mode == "other_overlay":
                     control.click.side_effect = browser_cdp.PlaywrightTimeoutError("overlay intercepts pointer events")
                 changed_point = None if mode == "unsafe" else point
                 verification = browser_cdp.BaiyingCollectorPageBlocked("页面要求完成安全验证")
                 with patch.object(browser_cdp, "_baiying_workbench_blank_point", side_effect=[point, changed_point]), \
+                        patch.object(browser_cdp, "_baiying_selection_menu_exit_point", return_value=point), \
                         patch.object(browser_cdp, "_require_baiying_collector_access",
                                      side_effect=verification if mode == "security" else None):
                     if mode in {"unsafe", "security"}:
@@ -3502,6 +3473,8 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                 self.assertEqual(page.mouse.click.call_count, int(mode == "click_closes"))
                 if mode == "click_closes":
                     page.mouse.click.assert_called_once_with(1190, 1150)
+                if mode == "escape_closes":
+                    page.keyboard.press.assert_called_once_with("Escape")
                 if mode in {"absent", "security"}:
                     page.mouse.move.assert_not_called()
 
@@ -3604,6 +3577,7 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
                         page.mouse.move(200, 180)
                         started = browser_cdp.time.monotonic()
                         with patch.object(browser_cdp, "_require_baiying_collector_access"), \
+                                patch.object(browser_cdp, "_baiying_workbench_blank_point", return_value=None), \
                                 patch.object(browser_cdp, "_require_baiying_collector_landing"):
                             self.assertTrue(browser_cdp.wait_for_selection_page_ready(
                                 page, timeout_ms=4000, collector_preflight=preflight,
@@ -6289,3 +6263,220 @@ class ManagedBrowserRecycleDecisionTests(unittest.TestCase):
             self.assertIn(popup, browser_cdp._collection_pages.get())
         finally:
             browser_cdp._collection_pages.reset(token)
+
+
+class LoginPreflightBudgetTests(unittest.TestCase):
+    def test_remaining_budget_is_local_and_never_extends_navigation(self):
+        page = MagicMock()
+        page._touguang_login_deadline = 50.0
+        with patch.object(browser_cdp.time, "monotonic", return_value=48.5):
+            self.assertEqual(browser_cdp._login_timeout_ms(page, 12000), 1500)
+            self.assertEqual(browser_cdp._login_timeout_ms(page, 500), 500)
+            browser_cdp._goto_login_check_page(page, "https://fixture.invalid/", "commit")
+        self.assertEqual(page.goto.call_args.kwargs["timeout"], 1500)
+        del page._touguang_login_deadline
+        self.assertEqual(browser_cdp._login_timeout_ms(page, 12000), 12000)
+
+    def test_expired_budget_does_not_send_navigation(self):
+        page = MagicMock()
+        page._touguang_login_deadline = 50.0
+        with patch.object(browser_cdp.time, "monotonic", return_value=51.0):
+            with self.assertRaises(browser_cdp.PlaywrightTimeoutError):
+                browser_cdp._goto_login_check_page(page, "https://fixture.invalid/", "commit")
+        page.goto.assert_not_called()
+
+    def test_marker_read_has_cdp_timeout_and_always_detaches(self):
+        page = MagicMock()
+        cdp = page.context.new_cdp_session.return_value
+        cdp.send.return_value = {"result": {"value": "owned-marker"}}
+        self.assertEqual(browser_cdp._login_preflight_evaluate(page, "window.name"), "owned-marker")
+        self.assertEqual(cdp.send.call_args.args[1]["timeout"], 500)
+        cdp.detach.assert_called_once()
+        cdp.reset_mock()
+        cdp.send.return_value = {"exceptionDetails": {"text": "fixture-timeout"}}
+        with self.assertRaises(RuntimeError):
+            browser_cdp._login_preflight_evaluate(page, "window.name")
+        cdp.detach.assert_called_once()
+
+    def test_owned_page_reused_without_evaluating_unrelated_download_page(self):
+        owner = MagicMock()
+        owner._touguang_login_preflight_marker = "__touguangLoginPreflight__account_4"
+        owner.is_closed.return_value = False
+        download = MagicMock()
+        download.is_closed.return_value = False
+        context = MagicMock(pages=[owner, download])
+        with patch.object(browser_cdp, "_login_preflight_evaluate") as evaluate, \
+                patch.object(browser_cdp, "_create_background_page") as create:
+            result = browser_cdp._login_preflight_page(context, MagicMock(), 4)
+        self.assertIs(result, owner)
+        self.assertEqual(evaluate.call_count, 1)  # 只标记自己的检查页。
+        self.assertIs(evaluate.call_args.args[0], owner)
+        create.assert_not_called()
+        download.close.assert_not_called()
+        download.set_default_timeout.assert_not_called()
+        owner.set_default_timeout.assert_called_once_with(1000)
+
+    def test_existing_duplicate_owned_page_cleanup_is_preserved(self):
+        pages = [MagicMock(), MagicMock()]
+        for page in pages:
+            page.is_closed.return_value = False
+            page._touguang_login_preflight_marker = "__touguangLoginPreflight__account_4"
+        with patch.object(browser_cdp, "_login_preflight_evaluate"):
+            result = browser_cdp._login_preflight_page(MagicMock(pages=pages), MagicMock(), 4)
+        self.assertIs(result, pages[-1])
+        pages[0].close.assert_called_once()
+        pages[-1].close.assert_not_called()
+
+    def test_partial_result_and_stage_evidence_survive_creator_timeout(self):
+        page = MagicMock()
+        baiying = {"state": "logged_in", "message": "cart-ready"}
+        stages = []
+        with patch.object(browser_cdp, "_login_preflight_page", return_value=page), \
+                patch.object(browser_cdp, "_check_baiying_publish_login", return_value=baiying), \
+                patch.object(browser_cdp, "_check_creator_login", side_effect=browser_cdp.PlaywrightTimeoutError("fixture")):
+            result = browser_cdp.check_account_login_states(MagicMock(), MagicMock(), 4, publish_only=True, progress=stages.append)
+        self.assertEqual(result["baiying"], baiying)
+        self.assertEqual(result["creatorCenter"]["state"], "unknown")
+        self.assertEqual([s["stage"] for s in stages], ["登录预检：准备专用页", "登录预检：百应选品车", "登录预检：创作者中心", "登录预检：检查结束"])
+        page.close.assert_not_called()
+
+    def test_login_and_verification_still_require_manual_handling(self):
+        for state in ["login_required", "verification_required"]:
+            with self.subTest(state=state):
+                page = MagicMock()
+                with patch.object(browser_cdp, "_login_preflight_page", return_value=page), \
+                        patch.object(browser_cdp, "_check_baiying_publish_login", return_value={"state": state, "message": "fixture"}), \
+                        patch.object(browser_cdp, "_check_creator_login", return_value={"state": "logged_in", "message": "fixture"}):
+                    result = browser_cdp.check_account_login_states(MagicMock(), MagicMock(), 4, publish_only=True)
+                self.assertEqual(result["baiying"]["state"], state)
+                page.close.assert_not_called()
+
+    def test_real_isolated_browser_checks_two_sites_and_keeps_unrelated_page(self):
+        from playwright.sync_api import sync_playwright
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(profile, channel="msedge", headless=True)
+            browser = context.browser
+            try:
+                urls = []
+                def serve(route):
+                    urls.append(route.request.url)
+                    body = ('首页 经营 选品 商品橱窗 <div><input placeholder="商品名称/ID"><button>查询</button></div>'
+                            if 'buyin.jinritemai.com' in route.request.url else '作品管理 内容管理 视频管理')
+                    route.fulfill(status=200, content_type='text/html; charset=utf-8', body='<html><body>'+body+'</body></html>')
+                context.route('**/*', serve)
+                untouched = context.new_page()
+                untouched.goto('https://fixture.invalid/download-placeholder')
+                result = browser_cdp.check_account_login_states(context, browser, 4, publish_only=True)
+                self.assertEqual(result['baiying']['state'], 'logged_in', result)
+                self.assertEqual(result['creatorCenter']['state'], 'logged_in', result)
+                self.assertFalse(untouched.is_closed())
+                self.assertEqual(untouched.url, 'https://fixture.invalid/download-placeholder')
+                self.assertIn(untouched, context.pages)
+                self.assertFalse(any(getattr(page, '_touguang_login_preflight_marker', None) == '__touguangLoginPreflight__account_4' for page in context.pages))
+                self.assertTrue(any('buyin.jinritemai.com' in url for url in urls))
+                self.assertTrue(any('creator.douyin.com' in url for url in urls))
+            finally:
+                context.close()
+
+
+class CreatorUploadLoginTests(unittest.TestCase):
+    _creator_preparation_video = BrowserCdpRecoveryTests._creator_preparation_video
+
+    def _prepare_fixture(self, page):
+        from contextlib import ExitStack
+        product_id = '3657286420504173317'
+        video = self._creator_preparation_video(product_id)
+        url = f'https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html?id={product_id}'
+        context = MagicMock()
+        context._touguang_published_creator_page = None
+        command = {'accountId':4,'queueId':9001,'productId':product_id,'productName':'隔离测试商品',
+                   'productUrl':url,'description':'隔离描述','publishMode':'prepare','videoPath':str(video)}
+        stack = ExitStack()
+        stack.enter_context(patch.object(browser_cdp,'_copy_baiying_product_link',return_value=(MagicMock(),url)))
+        stack.enter_context(patch.object(browser_cdp,'_reusable_published_creator_page',return_value=None))
+        stack.enter_context(patch.object(browser_cdp,'_open_creator_from_baiying',return_value=page))
+        stack.enter_context(patch.object(browser_cdp,'_discard_creator_unpublished_video_draft',return_value=False))
+        bind = stack.enter_context(patch.object(browser_cdp,'_bind_creator_upload_file'))
+        self.addCleanup(stack.close)
+        return context,command,bind
+
+    def test_scan_login_appearing_after_initial_check_stops_before_any_file_selection(self):
+        page = MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+        context,command,bind = self._prepare_fixture(page)
+        with patch.object(browser_cdp,'_login_page_state',side_effect=[{'state':'unknown'},{'state':'login_required'}]):
+            with self.assertRaises(browser_cdp.CreatorUploadLoginRequired) as raised:
+                browser_cdp.prepare_douyin_publish(context,command)
+        self.assertEqual(raised.exception.classification,'CREATOR_LOGIN_REQUIRED')
+        self.assertFalse(raised.exception.submission_attempted)
+        self.assertIn('需要重新登录',str(raised.exception))
+        bind.assert_not_called()
+        page.locator.return_value.nth.return_value.set_input_files.assert_not_called()
+        page.close.assert_not_called()
+
+    def test_login_or_verification_after_input_appears_still_cannot_select_file(self):
+        for state,classification in [('login_required','CREATOR_LOGIN_REQUIRED'),('verification_required','CREATOR_VERIFICATION_REQUIRED')]:
+            with self.subTest(state=state):
+                page = MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+                page.locator.return_value.count.return_value = 1
+                page.locator.return_value.nth.return_value.get_attribute.return_value = 'video/mp4'
+                context,command,bind = self._prepare_fixture(page)
+                with patch.object(browser_cdp,'_login_page_state',side_effect=[{'state':'unknown'},{'state':'unknown'},{'state':state}]):
+                    with self.assertRaises(browser_cdp.CreatorUploadLoginRequired) as raised:
+                        browser_cdp.prepare_douyin_publish(context,command)
+                self.assertEqual(raised.exception.classification,classification)
+                self.assertFalse(raised.exception.submission_attempted)
+                bind.assert_not_called()
+                page.locator.return_value.nth.return_value.set_input_files.assert_not_called()
+                page.close.assert_not_called()
+
+    def test_unknown_loading_state_does_not_become_login_required(self):
+        with patch.object(browser_cdp,'_login_page_state',return_value={'state':'unknown'}):
+            browser_cdp._require_creator_upload_session(MagicMock())
+
+    def test_original_upload_path_continues_when_not_on_login_page(self):
+        page = MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+        page.locator.return_value.count.return_value = 1
+        page.locator.return_value.nth.return_value.get_attribute.return_value = 'video/mp4'
+        context,command,bind = self._prepare_fixture(page)
+        with patch.object(browser_cdp,'_login_page_state',return_value={'state':'unknown'}), \
+                patch.object(browser_cdp,'_creator_description_field',side_effect=RuntimeError('fixture-reached-form')):
+            with self.assertRaisesRegex(RuntimeError,'fixture-reached-form'):
+                browser_cdp.prepare_douyin_publish(context,command)
+        bind.assert_called_once()
+        page.locator.return_value.nth.return_value.set_input_files.assert_called_once_with(command['videoPath'],timeout=30000)
+
+    def test_initial_scan_login_preserves_page_without_waiting_for_upload_controls(self):
+        page = MagicMock(url='https://creator.douyin.com/login')
+        context,command,bind = self._prepare_fixture(page)
+        with patch.object(browser_cdp,'_login_page_state',return_value={'state':'login_required'}):
+            with self.assertRaises(browser_cdp.CreatorUploadLoginRequired) as raised:
+                browser_cdp.prepare_douyin_publish(context,command)
+        self.assertIsInstance(raised.exception,browser_cdp.PublishSubmissionError)
+        self.assertFalse(raised.exception.submission_attempted)
+        bind.assert_not_called()
+        page.wait_for_timeout.assert_not_called()
+        page.close.assert_not_called()
+
+    def test_real_isolated_page_redirects_to_login_during_upload_wait_and_remains_open(self):
+        with tempfile.TemporaryDirectory() as profile, sync_playwright() as pw:
+            browser_context = pw.chromium.launch_persistent_context(profile,channel='msedge',headless=True)
+            try:
+                urls=[]
+                def serve(route):
+                    urls.append(route.request.url)
+                    body = '我是创作者 扫码登录' if '/login' in route.request.url else '作品管理 <script>setTimeout(()=>location.href="/login",300)</script>'
+                    route.fulfill(status=200,content_type='text/html; charset=utf-8',body='<html><body>'+body+'</body></html>')
+                browser_context.route('**/*',serve)
+                page=browser_context.new_page()
+                page.goto(browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+                context,command,bind=self._prepare_fixture(page)
+                with self.assertRaises(browser_cdp.CreatorUploadLoginRequired) as raised:
+                    browser_cdp.prepare_douyin_publish(context,command)
+                self.assertEqual(raised.exception.classification,'CREATOR_LOGIN_REQUIRED')
+                self.assertFalse(page.is_closed())
+                self.assertTrue(page.url.endswith('/login'))
+                self.assertIn('扫码登录',page.locator('body').inner_text())
+                self.assertTrue(any('/login' in url for url in urls))
+                bind.assert_not_called()
+            finally:
+                browser_context.close()

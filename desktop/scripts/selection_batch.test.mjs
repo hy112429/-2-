@@ -19,6 +19,7 @@ test('候选池完整目标达成后只通过原入口自动启动一次', async
     'clearCandidatePoolResumeTimer', 'startSelection']
   for (const scenario of ['full', 'partial', 'paused', 'login', 'changed', 'cooldown', 'blocked', 'completed']) {
     let starts = 0
+    let harness
     const pool = { target: 10, sourceState: { autoResumeAllowed: scenario !== 'blocked' } }
     const workflow = { value: 'pool' }
     const accountIds = { value: [] }
@@ -34,45 +35,64 @@ test('候选池完整目标达成后只通过原入口自动启动一次', async
       eligibleBatchPoolRows: () => Array(scenario === 'partial' ? 8 : 10).fill({}),
       requiresManualAccountRecovery: () => false, recoverySelectionBatchId: { value: null },
       recoverySelectedAccountIds: accountIds, clearCandidatePoolResumeTimer: () => {},
-      startSelection: async () => { starts += 1; assert.equal(workflow.value, 'selection') }
+      startSelection: async () => {
+        starts += 1
+        assert.equal(workflow.value, 'selection')
+        assert.equal(harness.marker(), 'batch')
+      }
     }
-    const run = new Function(...keys, `${transition}\nreturn transition`)(...keys.map((key) => fixture[key]))
-    await run()
+    harness = new Function(...keys,
+      `let automaticPoolResumeBatchId = null; ${transition}\nreturn { run: transition, marker: () => automaticPoolResumeBatchId }`
+    )(...keys.map((key) => fixture[key]))
+    await harness.run()
+    assert.equal(harness.marker(), null)
     assert.equal(starts, scenario === 'full' ? 1 : 0, scenario)
     if (scenario === 'full') assert.deepEqual(accountIds.value, [1])
   }
 })
-test('口播等待只针对仍存在的原发布任务', async () => {
-  const start = settingsViewSource.indexOf('async function originalSpeechTasksStillWaiting(')
-  const end = settingsViewSource.indexOf('\nasync function refreshBatchPublishCheckpoints(', start)
-  assert.ok(start >= 0 && end > start)
-  const functionSource = ts.transpileModule(settingsViewSource.slice(start, end), {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 }
-  }).outputText
-  const createWait = new Function('loadProductPublishLocks', 'localSpeechModelStillRequired',
-    `${functionSource}\nreturn originalSpeechTasksStillWaiting`)
-  const item = { productId: 'product-1', publishQueueTaskId: 100 }
-  const lock = { taskIds: [100], queueStatuses: ['scheduled'], speechModelWaiting: [true] }
-  let modelChecks = 0
-  const modelRequired = async () => { modelChecks += 1; return true }
-  for (const locks of [new Map(), new Map([['product-1', { ...lock, taskIds: [101] }]])]) {
-    const wait = createWait(async () => locks, modelRequired)
-    assert.equal(await wait(1, [item]), false)
+
+test('满池自动交接接受原检查点并跳过当前页面设置刷新', async () => {
+  const guardStart = settingsViewSource.indexOf('    if (requestedPoolResumeBatchId) {')
+  const guardEnd = settingsViewSource.indexOf('    const resumingExistingBatch', guardStart)
+  const refreshStart = settingsViewSource.indexOf('      const refreshableStage =', guardEnd)
+  const refreshEnd = settingsViewSource.indexOf('      let refreshableUpdate:', refreshStart)
+  assert.ok(guardStart >= 0 && guardEnd > guardStart && refreshStart > guardEnd && refreshEnd > refreshStart)
+  const emitted = ts.transpileModule(`async function resume() {
+    ${settingsViewSource.slice(guardStart, guardEnd)}
+    ${settingsViewSource.slice(refreshStart, refreshEnd)}
+    if (refreshableStage) throw new Error('不应刷新已有候选池的设置');
+    return batch.payload.settingsSnapshot;
+  }`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText
+  const keys = ['requestedPoolResumeBatchId', 'requestedRefillBatchId', 'batch', 'selectionWorkflowMode',
+    'candidatePoolRateLimitDeadline', 'eligibleBatchPoolRows', 'batchIsManuallyPaused',
+    'hasStaleReadyPoolAccount', 'recoveryBatch', 'notice', 'pendingAccounts', 'hasStartedSelectionConsumer']
+  for (const scenario of ['full', 'partial', 'cooldown', 'blocked', 'paused', 'changed', 'ended']) {
+    const snapshot = { candidatePoolTarget: 300, filters: { commission: 10 } }
+    const batch = { batchId: scenario === 'changed' ? 'other' : 'batch',
+      state: scenario === 'ended' ? 'abandoned' : 'needs_retry',
+      payload: { settingsSnapshot: snapshot, candidatePool: { status: 'ready', target: 300,
+        sourceState: { autoResumeAllowed: scenario !== 'blocked' } } },
+      accounts: [{ stage: 'queued', state: 'queued' }] }
+    const recovery = { value: null }
+    const args = ['batch', null, batch, { value: 'selection' },
+      () => scenario === 'cooldown' ? Date.now() + 60_000 : 0,
+      () => Array(scenario === 'partial' ? 299 : 300), () => scenario === 'paused',
+      () => false, recovery, { value: '' }, batch.accounts, () => false]
+    const resume = new Function(...keys, `${emitted}\nreturn resume`)(...args)
+    const result = await resume()
+    if (scenario === 'full') {
+      assert.equal(result, snapshot)
+      assert.equal(recovery.value, batch)
+    } else assert.equal(result, undefined, scenario)
   }
-  assert.equal(modelChecks, 0)
-  const cancelled = createWait(async () => new Map([['product-1', {
-    ...lock, queueStatuses: ['cancelled']
-  }]]), modelRequired)
-  assert.equal(await cancelled(1, [item]), false)
-  assert.equal(modelChecks, 0)
-  const wait = createWait(async () => new Map([['product-1', lock]]), modelRequired)
-  assert.equal(await wait(1, [item]), true)
-  assert.equal(await wait(1, [item, { productId: 'deleted', publishQueueTaskId: 102 }]), false)
-  const ready = createWait(async () => new Map([['product-1', lock]]), async () => false)
-  assert.equal(await ready(1, [item]), false)
-  const failed = createWait(async () => { throw new Error('读取失败') }, modelRequired)
-  assert.equal(await failed(1, [item]), true)
-  assert.equal(await wait(1, []), false)
+})
+test('取消口播模型后选品不再探测模型或维持模型轮询', () => {
+  assert.ok(!settingsViewSource.includes('localSpeechModelStillRequired'))
+  assert.ok(!settingsViewSource.includes('originalSpeechTasksStillWaiting'))
+  assert.ok(!settingsViewSource.includes('--check-publish-model'))
+  assert.ok(!settingsViewSource.includes('publishSpeechModelWaiting = true'))
+  assert.ok(settingsViewSource.includes('publishSpeechModelWaiting: false'))
+  assert.ok(settingsViewSource.includes('refillWaitingForSpeechModel: false'))
 })
 const errorUxSource = await readFile(new URL('../src/renderer/src/utils/selection_error_ux.ts', import.meta.url), 'utf8')
 const errorUxCompiled = ts.transpileModule(errorUxSource, {

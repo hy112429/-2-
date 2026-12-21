@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { parseProductListPageSize, useProductListPage } from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QianchuanOverviewView from './QianchuanOverviewView.vue'
 import QianchuanPlansView from './QianchuanPlansView.vue'
@@ -200,13 +201,13 @@ interface PreviewAdvertiser {
   estimatedDailyBudget: number
 }
 const previewStates: Record<PreviewProduct['state'], string> = {
-  ready: '本地建计划条件已齐',
-  material: '待准备素材',
+  ready: '可投放 · 提交前确认预算',
+  material: '需准备素材',
   review: '等待素材审核',
   existing: '已有发布计划',
   skipped: existingPlanSkipLabel,
   scheduled: '独立定时处理',
-  blocked: '暂不可建计划'
+  blocked: '需要处理'
 }
 
 const emit = defineEmits<{
@@ -739,6 +740,8 @@ const overviewRows = computed(() => {
     : overviewPlans.value.filter(plan => !hasVerifiedPlan(plan))
   const items = plans.map(plan => ({
     key: 'plan-' + plan.id,
+    productId: plan.product_id,
+    productTitle: plan.product_name,
     name: plan.product_name || plan.plan_name || plan.product_id,
     identity: [plan.product_id, overviewAccountNames.value[plan.account_id] || '账号 ' + plan.account_id,
       plan.advertiser_id && '广告主 ' + plan.advertiser_id].filter(Boolean).join(' · '),
@@ -760,6 +763,8 @@ const overviewRows = computed(() => {
     if (existingPlans.has(run.qianchuanAccountId ? `${key}:${run.qianchuanAccountId}` : key)) continue
     items.push({
       key: 'run-' + run.publishQueueId,
+      productId: run.productId,
+      productTitle: run.productName,
       name: run.productName || run.productId,
       identity: [run.productId, overviewAccountNames.value[run.accountId] || '账号 ' + run.accountId,
         run.advertiserId && '广告主 ' + run.advertiserId].filter(Boolean).join(' · '),
@@ -1413,28 +1418,41 @@ onBeforeUnmount(() => {
     <header class="workflow-heading">
       <div>
         <h1>千川投放</h1>
+        <p class="workflow-intro">选好商品，确认预算，自动完成素材准备、上传和建计划。</p>
       </div>
       <div class="workflow-actions">
-        <button class="btn" type="button" data-workspace-section-trigger="qc-publish-settings" data-workspace-section-stage="0" :disabled="workflowBusy" @click="openSettingsDialog">发布设置</button>
-        <button class="btn" type="button" @click="emit('navigate', '千川日志')">发布日志</button>
-        <button class="btn" type="button" @click="emit('open-qianchuan-accounts')">账号与登录</button>
-        <button class="btn primary" type="button" :disabled="previewLoading || executionSettingsLoading || executionSettingsSaving || planActionBusy"
+        <button class="btn" type="button" data-workspace-section-trigger="qc-publish-settings" data-workspace-section-stage="0" :disabled="workflowBusy || planActionBusy || previewLoading" @click="openSettingsDialog">投放设置</button>
+        <details class="workflow-tools">
+          <summary>更多工具</summary>
+          <div class="workflow-tools-menu">
+            <button class="btn" type="button" :disabled="workflowBusy" data-workspace-section-trigger="qc-upload-records qc-manual-assets" data-workspace-section-stage="0" @click="openMaterialsDialog">素材与上传详情</button>
+            <button class="btn" type="button" @click="emit('navigate', '千川日志')">诊断日志</button>
+            <button class="btn" type="button" @click="emit('open-qianchuan-accounts')">账号与登录</button>
+          </div>
+        </details>
+        <button v-if="workflowView === 'plans' || workflowBusy || !savedTargets.length" class="btn primary" type="button" :disabled="previewLoading || executionSettingsLoading || executionSettingsSaving || planActionBusy"
           @click="executeSavedScope">
-          {{ waitingForWorkflowLogin ? '继续登录' : workflowBusy ? '查看执行进度' : previewLoading ? '正在核对本轮范围…' : '执行计划' }}
+          {{ waitingForWorkflowLogin ? '查看登录提示' : workflowBusy ? '查看投放进度' : previewLoading ? '正在核对商品…' : !savedTargets.length ? '设置投放账号' : '开始投放' }}
         </button>
+        <button v-else-if="!currentPreview" class="btn primary" type="button" :disabled="previewLoading || executionSettingsLoading || executionSettingsSaving || planActionBusy" @click="loadExecutionPreview">
+          {{ previewLoading ? '正在读取商品…' : '查看可投商品' }}
+        </button>
+        <button v-else class="btn primary" type="button" :disabled="planActionBusy || previewLoading || !canStartPreviewedRun" @click="runWorkflow()">继续投放所列商品</button>
       </div>
     </header>
 
-    <div class="workflow-actions workflow-views" role="group" aria-label="千川工作区">
+    <div class="workflow-actions workflow-views" role="group" aria-label="千川投放流程">
       <button class="btn" type="button" :aria-pressed="workflowView === 'plans'" :disabled="workflowBusy || planActionBusy"
         data-workspace-section-trigger="qc-plan-list" data-workspace-section-stage="0"
         @click="selectWorkflowView('plans')">商品与计划</button>
       <button class="btn" type="button" :aria-pressed="workflowView === 'execution'" :disabled="planActionBusy"
         data-workspace-section-trigger="qc-execution qc-scope" data-workspace-section-stage="0"
-        @click="selectWorkflowView('execution')">本轮执行{{ waitingForWorkflowLogin ? '（等待登录）' : workflowBusy ? '（进行中）' : '' }}</button>
-      <button class="btn" type="button" :disabled="workflowBusy" data-workspace-section-trigger="qc-upload-records qc-manual-assets" data-workspace-section-stage="0"
-        @click="openMaterialsDialog">素材与上传</button>
-      <small v-if="workflowView === 'execution'" class="execution-scope-label">已保存 {{ savedTargets.length }} 个执行账号 · 当前可执行 {{ selectedBindings.length }} 个</small>
+        @click="selectWorkflowView('execution')">进度与结果{{ waitingForWorkflowLogin ? '（等待登录）' : workflowBusy ? '（进行中）' : '' }}</button>
+      <small class="execution-scope-label">
+        <template v-if="executionSettingsLoading">正在读取已保存的投放账号…</template>
+        <template v-else-if="savedTargets.length">已保存 {{ savedTargets.length }} 个账号 · 当前可执行 {{ selectedBindings.length }} 个；设置可重复使用</template>
+        <template v-else>首次使用先保存投放账号和预算</template>
+      </small>
     </div>
 
     <div v-if="workflowView === 'plans' && (workflowProgress || workflowMessage)" class="workflow-feedback" aria-live="polite">
@@ -1453,7 +1471,7 @@ onBeforeUnmount(() => {
         @keydown.esc.window.stop="closeSettingsDialog"
       >
         <header class="qc-settings-dialog-head">
-          <div><h2 id="qc-settings-title">千川发布设置</h2><p>计划、上传与额度配置集中管理；实际素材准备和计划发布仍按原流程执行。</p></div>
+          <div><h2 id="qc-settings-title">千川投放设置</h2><p>保存账号、广告主和预算后可重复使用；提交计划前仍需确认本轮投放预算。</p></div>
           <button class="qc-settings-close" type="button" aria-label="关闭发布设置" @click="closeSettingsDialog">×</button>
         </header>
         <nav class="qc-settings-tabs" aria-label="千川发布设置分组">
@@ -1518,11 +1536,8 @@ onBeforeUnmount(() => {
             <label class="product-search">限定商品 ID
               <input v-model="productSearch" :disabled="workflowBusy || previewLoading" inputmode="numeric" maxlength="20" placeholder="留空处理所选账号的商品" @input="productSearch = productSearch.replace(/\D/g, '').slice(0, 20)" />
             </label>
-            <button class="btn" :class="{ primary: !currentPreview }" type="button" :disabled="workflowBusy || planActionBusy || previewLoading || executionSettingsLoading || !savedTargets.length" @click="loadExecutionPreview">
-              {{ previewLoading ? '正在读取预览…' : currentPreview ? '刷新预览' : '预览本轮' }}
-            </button>
-            <button v-if="currentPreview || workflowBusy" class="btn primary" type="button" :disabled="workflowBusy || planActionBusy || previewLoading || !canStartPreviewedRun" @click="runWorkflow()">
-              {{ workflowBusy ? '本轮执行中…' : '执行本轮' }}
+            <button class="btn" type="button" :disabled="workflowBusy || planActionBusy || previewLoading || executionSettingsLoading || !savedTargets.length" @click="loadExecutionPreview">
+              {{ previewLoading ? '正在读取商品…' : currentPreview ? '刷新商品' : '读取限定商品' }}
             </button>
           </div>
         </header>
@@ -1539,13 +1554,13 @@ onBeforeUnmount(() => {
       </div>
 
       <p v-if="!currentPreview && !executionGroups.length && !workflowBusy" class="execution-empty">
-        {{ selectedBindings.length ? '可预览已保存账号的商品，或在首页直接执行。' : '请先在发布设置保存可执行的账号。' }}
+        {{ selectedBindings.length ? '可在顶部查看可投商品，也可回到商品列表投放单件商品。' : '请先在投放设置保存可执行的账号。' }}
       </p>
       <div ref="executionPanels" class="qc-execution-list" role="region" aria-label="本轮执行和本机商品" tabindex="0">
         <section v-if="currentPreview" class="execution-panel execution-preview-panel" aria-labelledby="qc-preview-title">
           <header class="execution-head">
             <div>
-              <h2 id="qc-preview-title">本轮执行预览</h2>
+              <h2 id="qc-preview-title">本轮商品与预算</h2>
               <small>预计金额为当前可建和待素材商品的计划日预算合计。提交前会再次显示本轮的投放设置。</small>
             </div>
           </header>
@@ -1559,8 +1574,8 @@ onBeforeUnmount(() => {
               <p v-if="!advertiser.products.length" class="execution-empty">所选范围内没有已确认抖音发布的商品。</p>
               <div v-for="item in advertiser.products.filter(product => previewItems.has(product))" :key="item.candidate.publishQueueId" class="execution-product product-list-lazy-row">
                 <div>
-                  <strong>{{ item.candidate.productName || item.candidate.productId }}</strong>
-                  <small>商品 ID {{ item.candidate.productId }} · {{ item.binding.account_name }} · 千川主体 {{ item.binding.principal_name || '#' + item.binding.principal_account_id }}</small>
+                  <ProductSummary :product-id="item.candidate.productId" :title="item.candidate.productName"
+                    :account-name="item.binding.account_name" :source="`千川主体 ${item.binding.principal_name || '#' + item.binding.principal_account_id}`" />
                 </div>
                 <div>
                   <span class="execution-status" :class="item.state">{{ previewStates[item.state] }}</span>
@@ -1586,7 +1601,7 @@ onBeforeUnmount(() => {
         <section v-if="executionGroups.length" class="execution-panel execution-progress-panel" aria-label="千川本轮执行进度">
           <header class="execution-head">
             <div>
-              <h2>本轮执行进度</h2>
+              <h2>投放进度与结果</h2>
               <small v-if="activeProduct && workflowBusy">{{ activeProduct.name }} · {{ executionStages[activeProduct.stage] }}</small>
             </div>
             <strong>已回读 {{ executionGroups.reduce((sum, group) => sum + group.published, 0) }} 个计划 ID</strong>
@@ -1615,8 +1630,10 @@ onBeforeUnmount(() => {
               <p v-if="!group.products.length" class="execution-empty">本轮范围内没有可处理商品。</p>
               <div v-for="item in group.products.filter(product => executionItems.has(product))" :key="item.queueId" class="execution-product product-list-lazy-row">
                 <div>
-                  <strong>{{ item.name }}</strong>
-                  <small>商品 ID {{ item.productId }} · 发布队列 #{{ item.queueId }}</small>
+                  <ProductSummary :product-id="item.productId" :title="item.name === item.productId ? '' : item.name"
+                    :account-name="group.binding.account_name">
+                    <small>发布队列 #{{ item.queueId }}</small>
+                  </ProductSummary>
                   <small v-if="item.materialReviewProgress || item.materialCount || item.lastMaterialId">
                     {{ item.materialReviewProgress ? reviewProgressText(item.materialReviewProgress) : `可用素材 ${item.materialCount} 条` }}<template v-if="item.lastMaterialId"> · 本轮素材 ID {{ item.lastMaterialId }}</template>
                   </small>
@@ -1650,7 +1667,8 @@ onBeforeUnmount(() => {
           </div>
           <ProductListPageSize label="本轮执行进度" v-bind="executionPager" @update:size="executionPage.setSize" @update:page="executionPage.setPage" />
         </section>
-        <section class="execution-panel qc-overview" aria-labelledby="qc-overview-title">
+        <details class="execution-panel qc-overview" aria-labelledby="qc-overview-title">
+          <summary>查看本机历史记录</summary>
           <header class="execution-head qc-overview-head">
             <h2 id="qc-overview-title">本机商品与计划</h2>
             <div class="workflow-actions" role="group" aria-label="商品与计划状态">
@@ -1668,8 +1686,7 @@ onBeforeUnmount(() => {
             <ul v-if="overviewRows.length" class="qc-overview-rows">
               <li v-for="row in visibleOverviewRows" :key="row.key" class="execution-product qc-overview-row product-list-lazy-row">
                 <div>
-                  <strong :title="row.name">{{ row.name }}</strong>
-                  <small>{{ row.identity }}</small>
+                  <ProductSummary :product-id="row.productId" :title="row.productTitle" :source="row.identity" />
                 </div>
                 <div>
                   <div class="qc-overview-state">
@@ -1683,7 +1700,7 @@ onBeforeUnmount(() => {
           </div>
           <ProductListPageSize :key="overviewTab" class="qc-overview-pager" :label="overviewTab === 'pending' ? '待投放商品' : '已发布计划'"
             v-bind="overviewPager" @update:size="applyOverviewPageSize" @update:page="overviewPage.setPage" />
-        </section>
+        </details>
       </div>
     </div>
 
@@ -1824,4 +1841,13 @@ onBeforeUnmount(() => {
 .binding-gate { padding:4px 8px; }
 .btn { min-height:30px; border-radius:var(--radius-control); }
 .btn.primary:hover:not(:disabled) { border-color: var(--brand-hover); background: var(--brand-hover); color: #fff; }
+.workflow-intro { margin:4px 0 0; color:var(--text-muted); font-size:12px; line-height:1.5; }
+.workflow-tools { position:relative; }
+.workflow-tools > summary { padding:5px 9px; font-size:12px; cursor:pointer; color:var(--text-muted); }
+.workflow-tools-menu { position:absolute; top:100%; right:0; z-index:20; display:grid; gap:6px; width:180px; padding:10px; background:var(--bg-panel); border:1px solid var(--border); border-radius:var(--radius-control); box-shadow:0 6px 18px rgb(15 23 42 / 12%); }
+.qc-overview > summary { cursor:pointer; color:var(--text-muted); padding:6px 9px; font-size:12px; }
+.execution-panel.qc-overview:not([open]) { display:block; flex:0 0 auto; min-height:0; }
+.execution-panel.qc-overview[open] { display:block; flex:0 0 auto; }
+.qc-overview[open] > .qc-overview-list { max-height:300px; }
+@media (max-width:640px) { .workflow-heading > div { min-width:0; } .workflow-heading > .workflow-actions { width:100%; } .workflow-heading > .workflow-actions > .primary { flex:1; } .workflow-tools-menu { right:auto; left:0; } }
 </style>

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { useProductListPage } from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -409,6 +410,10 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
               <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
             </summary>
             <div class="post-material-detail">
+              <ProductSummary :product-id="run.productId" :title="run.productName"
+                :account-name="accounts.find(account => account.id === run.accountId)?.name || `账号 ${run.accountId}`">
+                <small>发布任务 #{{ run.publishQueueId }}</small>
+              </ProductSummary>
               <ol class="post-material-steps" aria-label="素材获取阶段">
                 <li v-for="(stage, index) in postPublishStages" :key="stage" :class="`step-${postPublishStepState(run, index)}`" :aria-current="postPublishStepState(run, index) === 'current' ? 'step' : undefined">
                   <span class="post-material-step-index">{{ index + 1 }}</span><span>{{ stage }}</span>
@@ -461,7 +466,15 @@ onBeforeUnmount(() => { if (refreshTimer) clearInterval(refreshTimer) })
         <p class="scope-note">仅在抖音发布状态确认成功后触发。下载素材以发布队列商品 ID 和账号 ID 登记为 web_download；千川上传仍由 Step17 原队列、登录态与额度规则执行。</p>
         <div v-if="!postPublishRuns.length" class="empty">暂无发布后素材记录。</div>
         <div v-else ref="settingsRunList" class="post-publish-list product-list-scroll"><article v-for="run in visibleSettingsRuns" :key="run.publishQueueId" class="post-publish-row product-list-lazy-row">
-          <div><strong>{{ run.productName || `商品 ${run.productId}` }}</strong><small>发布任务 #{{ run.publishQueueId }} · 账号 {{ run.accountId }} · 商品 {{ run.productId }} · 第 {{ run.attemptCount }} 次</small><small v-if="run.cartDownload">百应同款下载：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}<span v-if="run.cartDownload.nextRetryAt"> · 下次重试 {{ run.cartDownload.nextRetryAt.replace('T', ' ') }}</span></small><small v-if="run.cartDownload?.error" class="reason">{{ run.cartDownload.error }}</small><small :class="{ reason: ['blocked_auth','blocked_binding','failed_query','failed_download','needs_review','candidate_exhausted'].includes(run.status) }">{{ run.reason || postPublishStatus(run.status) }}</small></div>
+          <div>
+            <ProductSummary :product-id="run.productId" :title="run.productName"
+              :account-name="accounts.find(account => account.id === run.accountId)?.name || `账号 ${run.accountId}`">
+              <small>发布任务 #{{ run.publishQueueId }} · 第 {{ run.attemptCount }} 次</small>
+              <small v-if="run.cartDownload">百应同款下载：{{ cartStatus(run.cartDownload.status) }} · 不同内容 {{ run.cartDownload.uniqueCount }}/{{ run.cartDownload.targetCount }}<span v-if="run.cartDownload.nextRetryAt"> · 下次重试 {{ run.cartDownload.nextRetryAt.replace('T', ' ') }}</span></small>
+              <small v-if="run.cartDownload?.error" class="reason">{{ run.cartDownload.error }}</small>
+              <small :class="{ reason: ['blocked_auth','blocked_binding','failed_query','failed_download','needs_review','candidate_exhausted'].includes(run.status) }">{{ run.reason || postPublishStatus(run.status) }}</small>
+            </ProductSummary>
+          </div>
           <span class="status" :class="run.status">{{ postPublishStatus(run.status) }}</span>
           <button v-if="run.canRetry" class="btn" :disabled="busy" @click="retryPostPublish(run)">重试</button>
         </article></div>

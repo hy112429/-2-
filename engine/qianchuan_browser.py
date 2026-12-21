@@ -6,6 +6,11 @@
 
 from __future__ import annotations
 
+try:
+    from .browser_page_budget import new_budgeted_page, page_capacity_error
+except ImportError:
+    from browser_page_budget import new_budgeted_page, page_capacity_error
+
 import argparse
 import json
 import queue
@@ -646,7 +651,7 @@ def _upload_workbench(browser: Any, advertiser_id: str, *, prepare: bool = False
             raise UploadStopped("千川登录态失效，请在千川浏览器人工登录", stage="connect", manual=True)
         if not prepare:
             raise UploadStopped("已准备的目标千川工作台不可用，请等待浏览器重新就绪", stage="connect")
-        page = current if current is not None else context.new_page()
+        page = current if current is not None else new_budgeted_page(context)
         page.goto(
             f"https://{QIANCHUAN_HOST}/home?" + urlencode({"aavid": advertiser_id}),
             wait_until="domcontentloaded", timeout=30_000,
@@ -728,7 +733,7 @@ def _claim_task_page(context: Any, advertiser_id: str, path: str, *, reuse: bool
                 with suppress(PlaywrightError):
                     extra.close()
             return page
-    return context.new_page()
+    return new_budgeted_page(context)
 
 def _load_task_page(page: Any, advertiser_id: str, path: str, workbench: Any | None) -> None:
     target_url = f"https://{QIANCHUAN_HOST}{path}?" + urlencode({"aavid": advertiser_id})
@@ -772,7 +777,7 @@ def _workflow_page(context: Any, tab_id: str, reuse_opened_login: bool, advertis
                    or is_login_page(page.url) or _is_account_picker(page)]
         if len(landing) == 1:
             return landing[0]
-    return context.new_page()
+    return new_budgeted_page(context)
 
 
 def prepare_upload_browser(profile_path: Path, cdp_port: int, qianchuan_account_id: int,
@@ -816,7 +821,8 @@ def prepare_upload_browser(profile_path: Path, cdp_port: int, qianchuan_account_
                 "manualActionRequired": error.manual, "reason": str(error), **tab_result}
     except Exception as error:
         return {"ok": True, "status": "waiting", "stage": "connect",
-                "reason": f"千川工作台准备失败（{type(error).__name__}），请检查浏览器连接", **tab_result}
+                "reason": str(error) if page_capacity_error(error) else
+                    f"千川工作台准备失败（{type(error).__name__}），请检查浏览器连接", **tab_result}
     return {"ok": True, "status": "ready", "stage": "connect", **tab_result}
 
 
@@ -1921,7 +1927,7 @@ def upload_material(options: UploadOptions) -> dict[str, Any]:
         result["fileTransferMethod"] = transfer_method
         return save_result(result)
     except Exception as error:
-        status = "needs_review" if submitted else "failed"
+        status = "needs_review" if submitted or page_capacity_error(error) else "failed"
         result = _result(status, f"千川上传在 {stage} 阶段异常：{error}", stage, submitted)
         result["fileTransferMethod"] = transfer_method
         return save_result(result)
@@ -2356,7 +2362,7 @@ def upload_material_batch(options_list: list[UploadOptions], *, fill_to_ten: boo
             stage = error.stage
         reason = str(error)
         manual = isinstance(error, UploadStopped) and error.manual
-        status = "needs_review" if handed_off else "failed"
+        status = "needs_review" if handed_off or page_capacity_error(error) else "failed"
         items = [{"jobId": item.job_id, "assetName": item.asset_name, "manualActionRequired": manual,
                   "verificationNameApplied": verification_name_applied,
                   **(_result("rejected_quality", removed[item.job_id], "upload_wait", True) if item.job_id in removed else

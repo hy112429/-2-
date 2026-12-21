@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync } from 'fs'
 import { homedir } from 'os'
 import { basename, join, resolve } from 'path'
 import { createInterface } from 'readline'
@@ -19,13 +19,26 @@ const CDP_START_TIMEOUT_MS = 30_000
 const MANAGED_START_PAGE = 'about:blank#touguang-managed-start'
 const bridgeSessions = new Map<string, BridgeSession>()
 const creatingSessions = new Map<string, Promise<BridgeSession>>()
+const MAX_AUTOMATIC_WINDOWS = 2
+// 仅计数，不授予这些窗口任何关闭权限。
+const windowBudgetSlots = new Map<string, { pid?: number; target?: BrowserCloseTarget; launching?: boolean }>()
+const manualWindowRequests = new Set<string>()
+let windowAdmissionTail: Promise<void> = Promise.resolve()
 const closingBrowserProfiles = new Map<string, { operation: Promise<boolean>; recycle?: true }>()
 // 只跟踪当前客户端进程亲自启动的 Chrome；不会关闭用户手动打开的专属浏览器。
 const automationLaunchedProfiles = new Set<string>()
 const automationLaunchTargets = new Map<string, { target: BrowserCloseTarget; pid: number; marker: string }>()
 const userOpenedProfiles = new Map<string, symbol>()
 const productVideoProfiles = new Set<string>()
+const accountPageOperations = new Map<string, Promise<void>>()
+let accountPageOperationsDisposed = false
 const deferredProductVideoClose = new Set<string>()
+const completedPublishCleanup = new Map<string, {
+  options: OpenManagedBrowserOptions
+  task: { accountId: number; queueId: number; productId: string }
+  session: BridgeSession
+  launch: { target: BrowserCloseTarget; pid: number; marker: string }
+}>()
 // 自定义 profile 路径不能反推出业务账号，通过明确的 account-{id} profileKey 关联采集来源。
 const baiyingAccountByProfilePath = new Map<string, number | null>()
 let bridgeSequence = 0
@@ -235,19 +248,97 @@ async function waitForActivePort(profilePath: string): Promise<number> {
   )
 }
 
-async function waitForBrowserClosed(profilePath: string, timeoutMs = 6_000): Promise<boolean> {
+async function waitForBrowserClosed(profilePath: string, timeoutMs = 6_000, target?: BrowserCloseTarget): Promise<boolean> {
   const startedAt = Date.now()
   while (Date.now() - startedAt < timeoutMs) {
-    if (await readActivePort(profilePath) === null) return true
+    if (target ? await probeBrowserCloseTarget(profilePath, target) === null : await readActivePort(profilePath) === null) return true
     await new Promise((resolvePromise) => setTimeout(resolvePromise, 250))
   }
   return false
 }
 
 async function launchChrome(profilePath: string, productVideoLaunch?: ProductVideoLaunch): Promise<number> {
+  const key = canonicalProfilePath(profilePath)
+  const existing = await readActivePort(profilePath)
+  if (existing !== null) { rememberWindowForBudget(profilePath); return existing }
+  if (!manualWindowRequests.has(key)) {
+    const previous = windowAdmissionTail
+    let release!: () => void
+    windowAdmissionTail = new Promise<void>((resolvePromise) => { release = resolvePromise })
+    await previous
+    try {
+      let reported = false
+      while (true) {
+        if (accountPageOperationsDisposed) throw new Error('客户端正在退出，已取消等待开窗')
+        const port = await readActivePort(profilePath)
+        if (port !== null) { rememberWindowForBudget(profilePath); return port }
+        await refreshWindowBudget()
+        if (!windowBudgetSlots.has(key) && windowBudgetSlots.size < MAX_AUTOMATIC_WINDOWS) break
+        if (!reported) {
+          console.info(`[浏览器额度] ${basename(profilePath)} 等待空闲窗口；上限2个，不关闭保护页`)
+          reported = true
+        }
+        await recycleIdleAutomationBrowsers()
+        await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 1_000))
+      }
+      windowBudgetSlots.set(key, { launching: true })
+    } finally { release() }
+  }
+  try { return await launchChromeWithinBudget(profilePath, productVideoLaunch) }
+  catch (error) {
+    const slot = windowBudgetSlots.get(key)
+    if (slot?.launching && !slot.pid && !slot.target) windowBudgetSlots.delete(key)
+    throw error
+  }
+}
+
+function rememberWindowForBudget(profilePath: string): void {
+  const key = canonicalProfilePath(profilePath)
+  try {
+    const target = readBrowserCloseTarget(profilePath)
+    windowBudgetSlots.set(key, { ...windowBudgetSlots.get(key), ...(target ? { target } : {}), launching: false })
+  } catch {
+    // 调试身份不明也占额度；登记不产生任何整窗关闭权限。
+    windowBudgetSlots.set(key, { ...windowBudgetSlots.get(key), launching: false })
+  }
+}
+
+async function refreshWindowBudget(): Promise<void> {
+  const root = getClientPaths().browserProfilesDir
+  try {
+    for (const entry of readdirSync(root, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^(?:account-|qianchuan)/.test(entry.name)) {
+        const path = join(root, entry.name)
+        const key = canonicalProfilePath(path)
+        if (windowBudgetSlots.has(key)) continue
+        try {
+          const target = readBrowserCloseTarget(path)
+          if (target && await probeBrowserCloseTarget(path, target) !== null) rememberWindowForBudget(path)
+        } catch {
+          // 老窗口 CDP 暂时不响应也占额度，不能把超时当成空闲名额。
+          rememberWindowForBudget(path)
+        }
+      }
+    }
+  } catch { /* 目录尚未创建时，继续核对已登记的自定义路径。 */ }
+  for (const [path, slot] of windowBudgetSlots) {
+    if (slot.launching) continue
+    let pidAlive = false
+    if (slot.pid) {
+      try { process.kill(slot.pid, 0); pidAlive = true }
+      catch (error) { pidAlive = (error as NodeJS.ErrnoException).code !== 'ESRCH' }
+    }
+    if (pidAlive) continue
+    try {
+      if (slot.target && await probeBrowserCloseTarget(path, slot.target) === null) windowBudgetSlots.delete(path)
+    } catch { /* 超时或身份不明不能视为窗口已关闭，继续占额度。 */ }
+  }
+}
+
+async function launchChromeWithinBudget(profilePath: string, productVideoLaunch?: ProductVideoLaunch): Promise<number> {
   const profileKey = canonicalProfilePath(profilePath)
   const activePort = await readActivePort(profilePath)
-  if (activePort !== null) return activePort
+  if (activePort !== null) { rememberWindowForBudget(profilePath); return activePort }
 
   const chrome = findChrome()
   const child = spawn(chrome, [
@@ -259,10 +350,17 @@ async function launchChrome(profilePath: string, productVideoLaunch?: ProductVid
     '--no-default-browser-check',
     productVideoLaunch?.marker ?? MANAGED_START_PAGE
   ], { detached: true, stdio: 'ignore', windowsHide: false })
-  child.on('error', () => undefined)
+  windowBudgetSlots.set(profileKey, { pid: child.pid, launching: true })
+  child.on('error', () => { if (!child.pid) windowBudgetSlots.delete(profileKey) })
   if (productVideoLaunch) productVideoLaunch.pid = child.pid
   child.unref()
-  const port = await waitForActivePort(profilePath)
+  let port: number
+  try { port = await waitForActivePort(profilePath) }
+  finally {
+    const slot = windowBudgetSlots.get(profileKey)
+    if (slot) slot.launching = false
+  }
+  rememberWindowForBudget(profilePath)
   // 只保存本次启动的明确 Chrome 调试身份；后续借用时再用桥接核对实际进程。
   automationLaunchTargets.delete(profileKey)
   try {
@@ -357,6 +455,7 @@ function parseBridgeLine(line: string, session: BridgeSession, readyResolve: (va
 async function startBridge(profilePath: string, port: number): Promise<BridgeSession> {
   const scriptPath = join(getEngineDir(), 'browser_cdp.py')
   if (!existsSync(scriptPath)) throw new Error(`CDP 桥接脚本不存在：${scriptPath}`)
+  rememberWindowForBudget(profilePath)
   const child = spawn(getPythonPath(), [scriptPath, 'watch', '--profile', profilePath], {
     cwd: getEngineDir(),
     windowsHide: true,
@@ -440,6 +539,7 @@ async function createSession(profilePath: string, productVideoLaunch?: ProductVi
 function retireSession(profilePath: string, session: BridgeSession): void {
   const key = canonicalProfilePath(profilePath)
   session.ready = false
+  if (completedPublishCleanup.get(key)?.session === session) completedPublishCleanup.delete(key)
   if (bridgeSessions.get(key) === session) bridgeSessions.delete(key)
   try {
     session.child.stdin.end()
@@ -632,10 +732,12 @@ function sendBridgeCommand(
   session: BridgeSession,
   action: string,
   data: Record<string, unknown> = {},
-  onProgress?: (progress: ManagedBrowserProgress) => void
+  onProgress?: (progress: ManagedBrowserProgress) => void,
+  closingOperation?: Promise<boolean>
 ): Promise<Record<string, unknown>> {
   if (session.stoppingSelection) return Promise.reject(new Error('仍在等待超时的选品桥接退出，暂不使用该浏览器。'))
-  if (closingBrowserProfiles.has(canonicalProfilePath(session.profilePath))) {
+  const closing = closingBrowserProfiles.get(canonicalProfilePath(session.profilePath))
+  if (closing && (action !== 'close-browser' || closing.operation !== closingOperation)) {
     return Promise.reject(new Error('该账号的专属浏览器正在关闭，请稍后再使用。'))
   }
   const id = `cdp-${++bridgeSequence}`
@@ -669,6 +771,7 @@ function sendBridgeCommand(
     const commandStartedAt = Date.now()
     let phaseStartedAt = commandStartedAt
     let currentPhase = '等待桥接开始采集'
+    let loginPhase = '等待桥接执行登录检查'
     const completedPhases: string[] = []
     const formatPhase = (phase: string, startedAt: number, endedAt: number): string =>
       `${phase} ${Math.max(0, Math.round((endedAt - startedAt) / 1000))} 秒`
@@ -692,7 +795,7 @@ function sendBridgeCommand(
       timer = setTimeout(onTimeout, duration)
     }
     const onTimeout = (): void => {
-      const error = new Error(`Chrome 操作超时（${action}）`)
+      const error = new Error(`Chrome 操作超时（${action}）${action === 'check-account-logins' ? `；最后阶段：${loginPhase}` : ''}`)
       if (readOnlySelection) {
         stopping = true
         const now = Date.now()
@@ -755,7 +858,11 @@ function sendBridgeCommand(
         if (!stopping) rejectPromise(error)
       },
       readOnlySelection,
-      onProgress: readOnlySelection ? reportReadOnlyProgress : onProgress,
+      onProgress: action === 'check-account-logins' ? (progress) => {
+        loginPhase = progress.stage.replace(/\s+/g, ' ').trim().slice(0, 48)
+        console.info(`[登录预检] ${basename(session.profilePath)} ${loginPhase}`)
+        onProgress?.(progress)
+      } : readOnlySelection ? reportReadOnlyProgress : onProgress,
       onSelectionCheckpoint: poolSelection ? (payload) => {
         if (payload['phase'] === 'ready') {
           checkpointReady = true
@@ -803,6 +910,12 @@ export async function commandManagedBrowser(
 ): Promise<Record<string, unknown>> {
   const profilePath = resolveProfilePath(options)
   registerBaiyingAccount(options, profilePath)
+  if (action === 'check-account-logins') {
+    return withAccountPageOperation(profilePath, async () => {
+      const { result } = await sendManagedCommand(profilePath, action, data, onProgress)
+      return result
+    })
+  }
   try {
     const command = action === 'prepare-douyin-publish' || action === 'submit-douyin-publish'
       ? { ...data, localDownloadDir: getDownloadDir() }
@@ -1018,6 +1131,69 @@ export async function recycleIdleAutomationBrowsers(): Promise<{ closed: number;
   return { closed, skipped, failed }
 }
 
+/** 回执已落盘后申请收尾；不重新启动浏览器或为旧窗口扩大归属权限。 */
+export async function recycleCompletedPublishBrowser(
+  options: OpenManagedBrowserOptions,
+  task: { accountId: number; queueId: number; productId: string }
+): Promise<boolean> {
+  try {
+    if (options.profileKey !== `account-${task.accountId}` || !Number.isInteger(task.queueId) ||
+        task.queueId < 1 || [38, 39].includes(task.queueId)) return false
+    const key = canonicalProfilePath(resolveProfilePath(options, false))
+    const session = bridgeSessions.get(key)
+    const launch = automationLaunchTargets.get(key)
+    if (!session || !launch || !automationLaunchedProfiles.has(key) || userOpenedProfiles.has(key)) return false
+    completedPublishCleanup.set(key, { options: { ...options }, task: { ...task }, session, launch })
+    return await retryCompletedPublishCleanup(key)
+  } catch (error) {
+    console.warn(`[发布回收] ${options.profileKey} 已保留：${error instanceof Error ? error.message : String(error)}`)
+    return false
+  }
+}
+
+async function retryCompletedPublishCleanup(key: string): Promise<boolean> {
+  const request = completedPublishCleanup.get(key)
+  if (!request) return false
+  const { session, launch, options, task } = request
+  const owned = (): boolean => bridgeSessions.get(key) === session &&
+    automationLaunchTargets.get(key) === launch && automationLaunchedProfiles.has(key) &&
+    !userOpenedProfiles.has(key)
+  const busy = (): boolean => productVideoProfiles.has(key) || creatingSessions.has(key) ||
+    !session.ready || session.pending.size > 0 || session.timedOutCommands.size > 0 || Boolean(session.stoppingSelection)
+  if (!owned()) { completedPublishCleanup.delete(key); return false }
+  if (busy() || closingBrowserProfiles.has(key)) return false
+  const operation: Promise<boolean> = Promise.resolve().then(async () => {
+    const current = readBrowserCloseTarget(session.profilePath)
+    if (!owned() || busy() || !current || current.port !== launch.target.port ||
+        current.browserPath !== launch.target.browserPath || session.port !== current.port) return false
+    if (await probeBrowserCloseTarget(session.profilePath, launch.target) === null) return false
+    if (!owned() || busy()) return false
+    const result = await sendBridgeCommand(session, 'close-browser', {
+      completedPublish: task, databasePath: getClientPaths().databasePath, browserProcessId: launch.pid
+    }, undefined, operation)
+    if (result['browserClosed'] !== true) {
+      if (result['pageClosed'] === true) completedPublishCleanup.delete(key)
+      console.info(`[发布回收] ${options.profileKey} 保留窗口：${String(result['reason'] ?? '未确认可回收')}`)
+      return false
+    }
+    if (!await waitForBrowserClosed(session.profilePath, 6_000, launch.target)) throw new Error('原账号浏览器尚未确认退出')
+    automationLaunchedProfiles.delete(key)
+    automationLaunchTargets.delete(key)
+    retireSession(session.profilePath, session)
+    console.info(`[发布回收] ${options.profileKey} 已确认退出；队列 #${task.queueId}`)
+    return true
+  })
+  closingBrowserProfiles.set(key, { operation })
+  try {
+    return await operation
+  } catch (error) {
+    console.warn(`[发布回收] ${options.profileKey} 已保留：${error instanceof Error ? error.message : String(error)}`)
+    return false
+  } finally {
+    if (closingBrowserProfiles.get(key)?.operation === operation) closingBrowserProfiles.delete(key)
+  }
+}
+
 /** 后台采集只借用 Chrome 连接；本次启动且用户未手动打开时，采集结束后回收（含 chrome://newtab/）。 */
 export async function withManagedCollectorBrowser<T>(
   options: OpenManagedBrowserOptions, work: () => Promise<T>
@@ -1056,6 +1232,39 @@ function productVideoBrowserIsBusy(key: string): boolean {
     Boolean(session && (session.pending.size || session.timedOutCommands.size || session.stoppingSelection))
 }
 
+/** 只串行同账号登录检查和素材网页采集；文件下载不持有此锁。 */
+async function withAccountPageOperation<T>(profilePath: string, work: () => Promise<T>): Promise<T> {
+  if (accountPageOperationsDisposed) throw new Error('客户端正在退出，不再启动账号页面操作')
+  const key = canonicalProfilePath(profilePath)
+  const previous = accountPageOperations.get(key)
+  let release!: () => void
+  const current = new Promise<void>((resolvePromise) => { release = resolvePromise })
+  accountPageOperations.set(key, current)
+  try {
+    if (previous) {
+      console.info(`[账号浏览器] ${basename(profilePath)} 等待同账号页面操作结束`)
+      await previous
+    }
+    // 外层已报告超时不代表引擎停止；等迟到回执、桥接退出或会话被替换后才发送下一条。
+    let waitingReported = false
+    while (true) {
+      if (accountPageOperationsDisposed) throw new Error('客户端正在退出，已取消等待中的账号页面操作')
+      const session = bridgeSessions.get(key)
+      if (!session || session.child.exitCode !== null ||
+          (!session.timedOutCommands.size && !session.stoppingSelection)) break
+      if (!waitingReported) {
+        console.info(`[账号浏览器] ${basename(profilePath)} 等待旧超时命令结束，尚未发送新命令`)
+        waitingReported = true
+      }
+      await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 100))
+    }
+    return await work()
+  } finally {
+    release()
+    if (accountPageOperations.get(key) === current) accountPageOperations.delete(key)
+  }
+}
+
 async function waitForProductVideoBrowserExit(profilePath: string, target: BrowserCloseTarget, pid: number): Promise<void> {
   const deadline = Date.now() + 6_000
   while (Date.now() < deadline) {
@@ -1078,6 +1287,15 @@ export async function withProductVideoBrowser<T>(
   report: (result: 'closed' | 'preserved' | 'unconfirmed', reason?: string, detail?: string) => void,
   mode: 'id' | 'cart' = 'id',
   recycleTarget?: BrowserCloseTarget
+): Promise<T> {
+  return withAccountPageOperation(resolveProfilePath(options, false), () =>
+    runProductVideoBrowser(options, work, report, mode, recycleTarget))
+}
+
+async function runProductVideoBrowser<T>(
+  options: OpenManagedBrowserOptions, work: () => Promise<T>,
+  report: (result: 'closed' | 'preserved' | 'unconfirmed', reason?: string, detail?: string) => void,
+  mode: 'id' | 'cart', recycleTarget?: BrowserCloseTarget
 ): Promise<T> {
   const profilePath = resolveProfilePath(options, false)
   const key = canonicalProfilePath(profilePath)
@@ -1262,11 +1480,13 @@ export async function withProductVideoBrowser<T>(
     if (deferred && busyBorrowTarget && !recycleTarget && !productVideoBrowserIsBusy(key) && !userOpenedProfiles.has(key)) {
       // 仅重查本次借用的原会话；沿用下载的账户、页面、进程归属及退出核验，不重新启动 Chrome。
       try {
-        await withProductVideoBrowser(options, async () => undefined, report, 'cart', busyBorrowTarget)
+        // 已持有原账号的页面锁，延后回收不能再次排到自己后面。
+        await runProductVideoBrowser(options, async () => undefined, report, 'cart', busyBorrowTarget)
       } catch (error) {
         report('unconfirmed', 'exit_unconfirmed', error instanceof Error ? error.message : String(error))
       }
     }
+    await retryCompletedPublishCleanup(key)
   }
 }
 
@@ -1312,8 +1532,11 @@ export async function openManagedBrowser(
   url: string,
   options: OpenManagedBrowserOptions
 ): Promise<{ ok: boolean; url: string; external: true; profilePath?: string; port?: number; title?: string; error?: string }> {
+  let manualKey: string | undefined
   try {
     const profilePath = resolveProfilePath(options)
+    manualKey = canonicalProfilePath(profilePath)
+    manualWindowRequests.add(manualKey)
     registerBaiyingAccount(options, profilePath)
     userOpenedProfiles.set(canonicalProfilePath(profilePath), Symbol())
     const { session, result } = await sendManagedCommand(profilePath, 'open', { url })
@@ -1327,15 +1550,19 @@ export async function openManagedBrowser(
     }
   } catch (error) {
     return { ok: false, external: true, url, error: error instanceof Error ? error.message : String(error) }
-  }
+  } finally { if (manualKey) manualWindowRequests.delete(manualKey) }
 }
 
 export async function openAccountUrl(url: string, options: OpenManagedBrowserOptions): Promise<void> {
   const profilePath = resolveProfilePath(options)
   registerBaiyingAccount(options, profilePath)
   userOpenedProfiles.set(canonicalProfilePath(profilePath), Symbol())
-  const session = await getSession(profilePath)
-  await sendBridgeCommand(session, 'open-account-url', { url })
+  const key = canonicalProfilePath(profilePath)
+  manualWindowRequests.add(key)
+  try {
+    const session = await getSession(profilePath)
+    await sendBridgeCommand(session, 'open-account-url', { url })
+  } finally { manualWindowRequests.delete(key) }
 }
 
 /** 在客户端专属、持久的 Chrome 用户资料中新开 OAuth 窗口。 */
@@ -1363,6 +1590,7 @@ export function openQianchuanOAuthInPersistentProfile(url: string): Promise<{ ok
 
 /** 应用退出时仅关闭 Playwright 连接；外部 Chrome 与其登录 profile 保持打开。 */
 export function disposeExternalBrowserBridges(): void {
+  accountPageOperationsDisposed = true
   for (const session of bridgeSessions.values()) {
     try {
       session.child.stdin.write(`${JSON.stringify({ action: 'stop' })}\n`)
@@ -1378,4 +1606,5 @@ export function disposeExternalBrowserBridges(): void {
   automationLaunchTargets.clear()
   userOpenedProfiles.clear()
   deferredProductVideoClose.clear()
+  completedPublishCleanup.clear()
 }

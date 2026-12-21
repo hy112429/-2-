@@ -99,6 +99,10 @@ export interface EngineRunParams {
 }
 
 const RUNNING = new Map<string, TaskHandle>()
+const MEDIA_SCRIPTS = new Set(['image_to_video.py', 'auto_video_editor.py', 'video_visual_dedupe.py'])
+let mediaScriptTail: Promise<void> = Promise.resolve()
+let mediaScriptsStopped = false
+const mediaScriptTasks = new Set<TaskHandle>()
 let taskSeq = 0
 
 interface ProductDownloadLogContext {
@@ -308,6 +312,40 @@ interface RunOptions {
 
 /** 拉起脚本直到结束。promise = 终态结论；kill() = 请求取消（幂等） */
 export function runScript(script: string, options: RunOptions): TaskHandle {
+  if (!MEDIA_SCRIPTS.has(script)) return startScript(script, options)
+  const flag = { canceled: false }
+  let active: TaskHandle | undefined
+  let cancelQueued!: () => void
+  const canceledOutcome = (): ScriptOutcome => ({ ok: false, canceled: true, error: '任务已被取消' })
+  const canceled = new Promise<ScriptOutcome>((resolveOutcome) => {
+    cancelQueued = () => resolveOutcome(canceledOutcome())
+  })
+  // 排队期间不启动Python、不导入OpenCV；下载网络、浏览器和普通查询走原入口。
+  const execution = mediaScriptTail.then(() => {
+    if (flag.canceled || mediaScriptsStopped) {
+      flag.canceled = true
+      return canceledOutcome()
+    }
+    active = startScript(script, options)
+    return active.promise
+  })
+  mediaScriptTail = execution.then(() => undefined, () => undefined)
+  const handle: TaskHandle = {
+    flag,
+    promise: Promise.race([execution, canceled]),
+    kill: () => {
+      if (flag.canceled) return
+      flag.canceled = true
+      if (active) active.kill() // 仍等原进程树退出后才给下一项让槽。
+      else cancelQueued()
+    }
+  }
+  mediaScriptTasks.add(handle)
+  void execution.then(() => mediaScriptTasks.delete(handle), () => mediaScriptTasks.delete(handle))
+  return handle
+}
+
+function startScript(script: string, options: RunOptions): TaskHandle {
   const flag = { canceled: false }
   let active: ChildProcessWithoutNullStreams | null = null
 
@@ -584,6 +622,8 @@ export function registerEngineIpc(): void {
 
 /** 应用退出前收尾：杀掉所有还没结束的引擎任务 */
 export function disposeEngine(): void {
+  mediaScriptsStopped = true
+  for (const handle of mediaScriptTasks) handle.kill()
   for (const handle of RUNNING.values()) {
     handle.kill()
   }

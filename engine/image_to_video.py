@@ -13,6 +13,11 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
+try:
+    from .media_work_slot import media_work_slot
+except ImportError:
+    from media_work_slot import media_work_slot
+
 
 def emit(payload: dict[str, Any], code: int = 0) -> int:
     print(json.dumps(payload, ensure_ascii=False))
@@ -43,6 +48,7 @@ def resolve_ffmpeg(override: Optional[str] = None) -> str:
     return found
 
 
+@media_work_slot()
 def validate_detail_image(ffmpeg: str, image: Path) -> None:
     with image.open("rb") as stream:
         header = stream.read(512)
@@ -70,6 +76,7 @@ def validate_detail_image(ffmpeg: str, image: Path) -> None:
         raise ValueError(f"INVALID_DETAIL_IMAGE：商品详情图 {image.name} 无法解码")
 
 
+@media_work_slot()
 def build_video(
     ffmpeg: str, images: list[Path], output: Path, width: int, height: int, *, aspect: str, percent: int,
 ) -> None:
@@ -122,6 +129,7 @@ def build_video(
             return
 
 
+@media_work_slot()
 def build_product_cover(ffmpeg: str, image: Path, output: Path, width: int, height: int) -> None:
     """用一张商品详情图做无 AI 的比例封面；保留原图主体并用模糊背景补齐画布。"""
     if not image.is_file():

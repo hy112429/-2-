@@ -9,9 +9,212 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import selection_recovery
 import selection_settings
+
+
+class CandidatePoolPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.connection = selection_recovery.connect(Path(self.folder.name) / "pool-save.sqlite")
+        self.addCleanup(self.connection.close)
+        self.settings = {
+            "candidatePoolTarget": 3, "candidateCollectorAccountIds": [11],
+            "candidatePoolMode": "total", "sourceScopedFilters": True,
+            "thresholds": {"commissionRate": 10, "commissionRateMax": 50},
+            "bannedWords": ["屏蔽测试词"],
+            "excludedCategorySelection": {"level1": ["999"], "level2": [], "level3": []},
+            "categoryTree": [{"id": "101", "children": [
+                {"id": "201", "children": [{"id": "301"}]}, {"id": "202"},
+            ]}],
+        }
+        self.request = {
+            "target": 3, "mode": "total", "collectorAccountIds": [11],
+            "collectorAccountId": 11, "filterFingerprint": "v2:save-guard",
+            "sourceState": {"collectors": {"11": {"tabOffsets": {"hotSpot": 2}}}},
+        }
+        selection_recovery.create_batch(self.connection, "pool-save", {
+            "settingsSnapshot": self.settings, "accounts": [{"id": 11}],
+        })
+
+    def candidate(self, index=0, **overrides):
+        return {
+            "productId": str(810000000 + index), "commodityId": str(820000000 + index),
+            "title": "正常商品", "sourceKey": "hotSpot", "sources": ["hotSpot"],
+            "collectedByAccountId": 11, "sourceCategoryIds": ["101"],
+            "categoryStatus": "source_level", "dataMetrics": {"commissionRate": 20},
+            "capturedAt": selection_recovery.now_text(), **overrides,
+        }
+
+    def raw_checkpoint(self):
+        return self.connection.execute(
+            "SELECT payload_json FROM selection_run_batches WHERE batch_id='pool-save'"
+        ).fetchone()[0]
+
+    def configure(self, **settings):
+        payload = json.loads(self.raw_checkpoint())
+        payload["settingsSnapshot"].update(settings)
+        with self.connection:
+            self.connection.execute(
+                "UPDATE selection_run_batches SET payload_json=? WHERE batch_id='pool-save'",
+                (json.dumps(payload),),
+            )
+
+    def save(self, rows, **overrides):
+        return selection_recovery.save_candidate_pool(
+            self.connection, "pool-save", {**self.request, "rows": rows, **overrides},
+        )
+
+    def interleaved_connection(self, callback):
+        connection = self.connection
+
+        class InterleavedConnection:
+            injected = False
+
+            def execute(self, sql, args=()):
+                cursor = connection.execute(sql, args)
+                if not self.injected and sql.startswith("SELECT state,payload_json FROM selection_run_batches"):
+                    rows = cursor.fetchall()
+                    self.injected = True
+                    callback()
+                    return SimpleNamespace(fetchone=lambda: rows[0])
+                return cursor
+
+            def __enter__(self):
+                connection.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return connection.__exit__(*args)
+
+        return InterleavedConnection()
+
+    def test_changed_fingerprint_preserves_rows_exclusions_and_cursor(self):
+        self.save([self.candidate(), self.candidate(1)], excludedProductIds=["810000099"])
+        self.save([], revalidateProductIds=["810000001"])
+        original = self.raw_checkpoint()
+        with self.assertRaisesRegex(ValueError, "筛选.*变化|筛选.*不一致"):
+            self.save([], filterFingerprint="v2:different")
+        self.assertEqual(self.raw_checkpoint(), original)
+        self.assertEqual(self.save([self.candidate(1)])["count"], 2)
+
+    def test_empty_checkpoint_does_not_lose_its_cursor_on_fingerprint_change(self):
+        self.save([])
+        original = self.raw_checkpoint()
+        with self.assertRaises(ValueError):
+            self.save([], filterFingerprint="v2:different")
+        self.assertEqual(self.raw_checkpoint(), original)
+
+    def test_legacy_fingerprint_resumes_but_cannot_be_implicitly_replaced(self):
+        self.save([self.candidate()], filterFingerprint="save-guard")
+        self.assertEqual(self.save([self.candidate(1)], filterFingerprint="save-guard")["count"], 2)
+        original = self.raw_checkpoint()
+        with self.assertRaises(ValueError):
+            self.save([])
+        self.assertEqual(self.raw_checkpoint(), original)
+
+    def test_banned_title_rejects_the_whole_increment_without_changing_original(self):
+        self.save([self.candidate()])
+        original = self.raw_checkpoint()
+        with self.assertRaisesRegex(ValueError, "屏蔽"):
+            self.save([self.candidate(1), self.candidate(2, title="含屏蔽测试词的商品")])
+        self.assertEqual(self.raw_checkpoint(), original)
+        self.assertEqual(self.save([self.candidate(1)])["count"], 2)
+
+    def test_total_pool_checks_root_second_and_third_level_exclusions(self):
+        for exclusions, path in [
+            ({"level1": ["999"]}, ["999"]),
+            ({"level2": ["201"]}, ["101", "201"]),
+            ({"level3": ["301"]}, ["101", "201", "301"]),
+            ({"level2": ["201"]}, ["101"]),
+            ({"level1": ["999"]}, []),
+        ]:
+            with self.subTest(exclusions=exclusions, path=path):
+                self.configure(excludedCategorySelection=exclusions)
+                original = self.raw_checkpoint()
+                with self.assertRaisesRegex(ValueError, "排除|类目路径"):
+                    self.save([self.candidate(sourceCategoryIds=path)])
+                self.assertEqual(self.raw_checkpoint(), original)
+        self.configure(excludedCategorySelection={"level2": ["201"]})
+        self.assertEqual(self.save([self.candidate(sourceCategoryIds=["101", "202"])])["count"], 1)
+
+    def test_unrestricted_legacy_total_pool_does_not_gain_category_requirements(self):
+        self.configure(excludedCategorySelection={})
+        self.assertEqual(self.save([self.candidate(sourceCategoryIds=[])],
+                                  filterFingerprint="legacy")["count"], 1)
+
+    def test_explicit_history_selection_can_upgrade_matching_legacy_fingerprint(self):
+        self.save([self.candidate(), self.candidate(1)])
+        original_history = self.raw_checkpoint()
+        selection_recovery.update_batch(self.connection, "pool-save", "completed")
+        selection_recovery.create_batch(self.connection, "current-save", {
+            "settingsSnapshot": self.settings, "accounts": [{"id": 11}],
+        })
+        selection_recovery.save_candidate_pool(self.connection, "current-save", {
+            **self.request, "filterFingerprint": "save-guard", "rows": [self.candidate(2)],
+        })
+        reused = selection_recovery.reuse_candidate_pool(
+            self.connection, "current-save", "v2:save-guard", "pool-save",
+        )
+        self.assertEqual(reused["count"], 2)
+        self.assertEqual(self.raw_checkpoint(), original_history)
+
+    def test_quota_pool_keeps_progress_and_uses_the_same_title_guard(self):
+        rules = [{"id": "hot", "sourceKey": "hotSpot", "categoryPath": ["101"], "target": 3}]
+        self.configure(candidatePoolMode="quota", candidatePoolQuotas=rules)
+        self.request.update(mode="quota", quotaRules=rules)
+        self.save([self.candidate(quotaRuleId="hot")])
+        original = self.raw_checkpoint()
+        with self.assertRaisesRegex(ValueError, "屏蔽"):
+            self.save([self.candidate(1, quotaRuleId="hot", title="屏蔽测试词")])
+        self.assertEqual(self.raw_checkpoint(), original)
+        self.assertEqual(self.save([self.candidate(1, quotaRuleId="hot")])["count"], 2)
+        pool = json.loads(self.raw_checkpoint())["candidatePool"]
+        self.assertEqual((pool["quotaProgress"][0]["collected"], pool["quotaProgress"][0]["deficit"]), (2, 1))
+
+    def test_concurrent_manual_pause_is_not_overwritten_and_fresh_save_can_continue(self):
+        self.save([self.candidate()])
+        interleaved = self.interleaved_connection(
+            lambda: selection_recovery.set_batch_manual_pause(self.connection, "pool-save", True)
+        )
+        with self.assertRaisesRegex(ValueError, "检查点已变化"):
+            selection_recovery.save_candidate_pool(
+                interleaved, "pool-save", {**self.request, "rows": [self.candidate(1)]},
+            )
+        payload = json.loads(self.raw_checkpoint())
+        self.assertTrue(payload["manualPause"]["active"])
+        self.assertEqual(len(payload["candidatePool"]["rows"]), 1)
+        self.assertEqual(self.save([self.candidate(1)])["count"], 2)
+        self.assertTrue(json.loads(self.raw_checkpoint())["manualPause"]["active"])
+
+    def test_concurrent_candidate_increment_survives_conflict_and_retry(self):
+        self.save([self.candidate()])
+        interleaved = self.interleaved_connection(lambda: self.save([self.candidate(1)]))
+        with self.assertRaisesRegex(ValueError, "检查点已变化"):
+            selection_recovery.save_candidate_pool(
+                interleaved, "pool-save", {**self.request, "rows": [self.candidate(2)]},
+            )
+        self.assertEqual(len(json.loads(self.raw_checkpoint())["candidatePool"]["rows"]), 2)
+        self.assertEqual(self.save([self.candidate(2)])["count"], 3)
+        pool = json.loads(self.raw_checkpoint())["candidatePool"]
+        self.assertEqual({row["productId"] for row in pool["rows"]},
+                         {self.candidate(index)["productId"] for index in range(3)})
+        self.assertEqual(pool["status"], "ready")
+
+    def test_batch_finished_during_save_is_not_reported_as_success(self):
+        self.save([self.candidate()])
+        original = self.raw_checkpoint()
+        interleaved = self.interleaved_connection(
+            lambda: selection_recovery.update_batch(self.connection, "pool-save", "completed")
+        )
+        with self.assertRaisesRegex(ValueError, "检查点已变化"):
+            selection_recovery.save_candidate_pool(
+                interleaved, "pool-save", {**self.request, "rows": [self.candidate(1)]},
+            )
+        self.assertEqual(self.raw_checkpoint(), original)
 
 
 class SelectionRecoveryTests(unittest.TestCase):

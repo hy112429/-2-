@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import ProductListPageSize, { useProductListPage, useProductTableChunks } from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -84,6 +85,17 @@ function displayDate(value: string): string {
   if (!value) return '—'
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? value.replace('T', ' ') : date.toLocaleString('zh-CN', { hour12: false })
+}
+
+function productSummaryMetrics(row: ProductRow) {
+  const item = row.candidateSnapshot ?? {}
+  const metrics = item.dataMetrics as Record<string, unknown> | undefined
+  return [
+    { label: '价格', value: item.price, format: 'price' as const },
+    { label: '佣金', value: item.commissionRate, format: 'percent' as const },
+    { label: '月销', value: item.monthSales },
+    { label: '体验分', value: metrics?.experienceScore ?? item.shopScore }
+  ]
 }
 
 async function copyId(value: string, label: string): Promise<void> {
@@ -501,23 +513,11 @@ onMounted(() => { void load() })
             <tr v-for="(row, rowIndex) in chunk.rows" :key="rowKey(row)" :aria-rowindex="chunk.start + rowIndex + 2">
               <td><input type="checkbox" :aria-label="'选择商品 ' + row.productId" :checked="selectedKeys.has(rowKey(row))" @change="toggleRow(row)" /></td>
               <td>
-                <div class="product-cell">
-                  <div class="thumb">
-                    <img v-if="row.coverUrl" loading="lazy" :src="row.coverUrl" :alt="row.title" @error="($event.target as HTMLImageElement).style.display='none'" />
-                    <span v-else>商品</span>
-                  </div>
-                  <div class="product-copy">
-                    <strong :title="row.title">{{ row.title || '未获取商品名称' }}</strong>
-                    <small :title="row.accountName">{{ row.accountName }}</small>
-                    <div class="product-id-row">
-                      <span :title="`商品 ID ${row.productId}`">商品 ID {{ row.productId }}</span>
-                      <button type="button" class="copy-id-button" :aria-label="`复制商品 ID ${row.productId}`" @click.stop="copyId(row.productId, '商品 ID')">复制</button>
-                    </div>
-                    <small>规格：{{ row.sku || '—' }}　分类：{{ row.categoryLabels.join(' / ') || '—' }}</small>
-                    <button v-if="row.materialCount" type="button" class="material-summary" @click="openMaterialRecords(row)">千川已上传 {{ row.materialCount }} · 首发 {{ row.materialFirstCount }} · 搬运 {{ row.materialMovedCount }} · 待判定 {{ row.materialPendingCount }}<template v-if="row.materialOtherCount"> · 其他 {{ row.materialOtherCount }}</template>　查看素材质量</button>
-
-                  </div>
-                </div>
+                <ProductSummary :product-id="row.productId" :title="row.title" :cover-url="row.coverUrl"
+                  :account-name="row.accountName" :metrics="productSummaryMetrics(row)">
+                  <small class="product-row-meta">规格：{{ row.sku || '未记录' }}　分类：{{ row.categoryLabels.join(' / ') || '未记录' }}</small>
+                  <button v-if="row.materialCount" type="button" class="material-summary" @click="openMaterialRecords(row)">千川已上传 {{ row.materialCount }} · 首发 {{ row.materialFirstCount }} · 搬运 {{ row.materialMovedCount }} · 待判定 {{ row.materialPendingCount }}<template v-if="row.materialOtherCount"> · 其他 {{ row.materialOtherCount }}</template>　查看素材质量</button>
+                </ProductSummary>
               </td>
               <td><span class="status-pill" :class="`status-${row.status}`">{{ statusLabel(row) }}</span></td>
               <td class="code-cell">
@@ -622,12 +622,7 @@ th { padding:8px 8px; color:var(--text-muted); font-size:11px; font-weight:600; 
 td { padding:7px 8px; border-top:1px solid #edf0f5; font-size:12px; vertical-align:middle; }
 .check-col { width:34px; }.action-col { width:186px; }.code-col { width:178px; }
 th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
-.product-cell { display:flex; align-items:center; min-width:0; gap:8px; }
-.thumb { width:40px; height:40px; flex:0 0 40px; display:grid; place-items:center; overflow:hidden; border:1px solid #e6eaf0; border-radius:7px; color:#98a3b5; background:#f3f5f8; font-size:10px; }
-.thumb img { width:100%; height:100%; object-fit:cover; }
-.product-copy { display:flex; flex-direction:column; min-width:0; gap:3px; }
-.product-copy strong { display:-webkit-box; overflow:hidden; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-height:1.35; }
-.product-copy span,.product-copy small { color:var(--text-muted); font-size:10px; }
+.product-row-meta { color:var(--text-muted); font-size:11px; overflow-wrap:anywhere; }
 .product-row-detail { margin-top:4px; color:var(--text-muted); font-size:11px; }
 .product-row-detail summary { color:var(--brand); width:fit-content; }
 .failure-reason { margin:5px 0; color:var(--danger); overflow-wrap:anywhere; line-height:1.4; }
@@ -640,8 +635,6 @@ th:nth-child(3) { width:96px; } th:nth-child(5) { width:145px; }
 .code-cell { overflow:hidden; color:#475569; font-variant-numeric:tabular-nums; }
 .code-id-row { display:flex; align-items:center; gap:5px; min-width:0; }
 .code-id-row span { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-.product-id-row { display:flex; align-items:center; gap:6px; min-width:0; }
-.product-id-row span { min-width:0; overflow-wrap:anywhere; font-variant-numeric:tabular-nums; }
 .copy-id-button { flex:0 0 auto; padding:2px 5px; border:1px solid var(--border); border-radius:5px; background:var(--bg-panel); color:var(--brand); font-size:10px; line-height:1.3; cursor:pointer; white-space:nowrap; }
 .copy-id-button:hover { border-color:var(--brand); background:var(--brand-soft); }
 .date-cell { overflow:hidden; color:var(--text-muted); font-size:11px; text-overflow:ellipsis; white-space:nowrap; }

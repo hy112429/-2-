@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import ProductListPageSize from './ProductListPageSize.vue'
+import ProductSummary from './ProductSummary.vue'
 import { useAppRefresh } from '../utils/app_refresh'
 
 const stages = { douyin: '抖音发布确认', download: '素材下载', upload: '千川上传', plan: '千川计划' }
@@ -315,14 +316,16 @@ onMounted(() => { void load() })
         <div v-if="loading" class="panel-message">正在读取千川发布日志…</div>
         <div v-else-if="!items.length" class="panel-message">没有符合条件的商品发布记录。</div>
         <div v-else :key="[page, pageSize].join(':')" class="product-list-scroll log-list" role="region" aria-label="商品发布记录" tabindex="0">
-          <button v-for="item in items" :key="item.key" class="plan-item product-list-lazy-row"
-            :class="{ selected: selectedKey === item.key }" :aria-pressed="selectedKey === item.key"
-            type="button" @click="loadDetails(item)">
+          <article v-for="item in items" :key="item.key" class="plan-item product-list-lazy-row"
+            :class="{ selected: selectedKey === item.key }">
             <span class="plan-head">
               <b>{{ stages[item.stage] }}</b><i class="state-pill" :class="'is-' + statusTone(item.status)">{{ statusLabel(item.status) }}</i>
+              <button class="log-record-trigger" type="button" :aria-pressed="selectedKey === item.key" @click="loadDetails(item)">查看记录</button>
             </span>
-            <strong>{{ item.productName || '未填写商品名' }}</strong>
-            <span>{{ item.accountName || ('账号 ' + item.accountId) }} · 商品 {{ item.productId }} · 队列 #{{ item.publishQueueId }}</span>
+            <ProductSummary details :product-id="item.productId" :title="item.productName"
+              :account-name="item.accountName || ('账号 ' + item.accountId)" @details="loadDetails(item)">
+              <small>发布队列 #{{ item.publishQueueId }}</small>
+            </ProductSummary>
             <span>已下载 {{ item.downloaded }} · 已回读上传 {{ item.uploadSummary.succeeded }}/{{ item.uploadSummary.total }} · {{ format(item.updatedAt) }}</span>
             <span v-if="item.reason" class="list-reason">{{ mainLogReason(item) }}</span>
             <span v-if="item.uploadSummary.queued || item.uploadSummary.needsReview || item.uploadSummary.failed" class="list-counts">
@@ -337,7 +340,7 @@ onMounted(() => { void load() })
             <span v-if="downloadIssue(item)" class="list-reason is-issue">百应补素材 · {{ downloadIssue(item) }}</span>
             <span v-if="nextLogStep(item)">{{ nextLogStep(item) }}</span>
             <span v-if="item.remotePlanId">计划 ID {{ item.remotePlanId }}</span>
-          </button>
+          </article>
         </div>
         <ProductListPageSize label="商品发布记录" :page="page" :size="pageSize" :total="total" :disabled="loading"
           @update:size="pageSize = $event; search()" @update:page="move" />
@@ -442,7 +445,9 @@ onMounted(() => { void load() })
 .panel-title, .timeline-title { padding: 10px 12px; border-bottom: 1px solid var(--border); font-size: 13px; }
 .panel-title span, .timeline-title span, .plan-item span, .event-head time, .event-meta, .event small { color: var(--text-muted); font-size: 11px; }
 .log-list { max-height: min(60vh, 560px); overflow: auto; }
-.plan-item { display: grid; gap: 4px; width: 100%; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--border); background: transparent; color: var(--text); text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.plan-item { display: grid; box-sizing: border-box; gap: 4px; width: 100%; padding: 8px 12px; border: 0; border-bottom: 1px solid var(--border); background: transparent; color: var(--text); text-align: left; overflow-wrap: anywhere; }
+.plan-head { flex-wrap: wrap; }
+.log-record-trigger { margin-left: auto; padding: 3px 7px; border: 1px solid var(--border); border-radius: var(--radius-control); background: var(--bg-panel); color: var(--brand); cursor: pointer; }
 .plan-item:hover, .plan-item.selected { background: var(--brand-soft); }
 .plan-item.selected { box-shadow: inset 3px 0 var(--brand); }
 .plan-item strong { font-size: 12px; }

@@ -3,6 +3,11 @@
 """向已有千川商品全域计划追加一条素材；保存结果必须回读原计划。"""
 from __future__ import annotations
 
+try:
+    from .browser_page_budget import new_budgeted_page
+except ImportError:
+    from browser_page_budget import new_budgeted_page
+
 import argparse
 import json
 import re
@@ -133,7 +138,7 @@ def append_material(db_path: Path, supplement_id: int, profile_path: Path, port:
             context = browser.contexts[0]
             workbench = (require_confirmed_qianchuan_workbench(context, advertiser_id)
                          if is_managed_qianchuan_profile(profile_path) else None)
-            page = context.new_page()
+            page = new_budgeted_page(context)
             try:
                 before = read_verified_edit(page, job, workbench)
                 applied = set(json.loads(job["applied_material_ids_json"] or "[]"))

@@ -21,6 +21,11 @@ from typing import Any
 import cv2
 import numpy as np
 
+try:
+    from .media_work_slot import media_work_slot
+except ImportError:
+    from media_work_slot import media_work_slot
+
 
 MAX_ITEMS = 500
 MAX_SAMPLES = 90
@@ -47,6 +52,7 @@ def _frame_signature(frame: np.ndarray) -> FrameSignature:
     return FrameSignature(visual_hash, pixels)
 
 
+@media_work_slot()
 def video_signature(path: Path, max_samples: int = MAX_SAMPLES) -> list[FrameSignature]:
     if not path.is_file():
         return []
@@ -88,6 +94,7 @@ def ordered_match_count(left: list[FrameSignature], right: list[FrameSignature])
     return previous[-1]
 
 
+@media_work_slot()
 def visual_overlap(left: list[FrameSignature], right: list[FrameSignature]) -> float:
     shortest = min(len(left), len(right))
     if shortest == 0:
@@ -98,6 +105,7 @@ def visual_overlap(left: list[FrameSignature], right: list[FrameSignature]) -> f
     return matched / shortest
 
 
+@media_work_slot()
 def select_unique(anchors: list[dict[str, Any]], candidates: list[dict[str, Any]],
                   limit: int, overlap_limit: float = OVERLAP_LIMIT,
                   max_samples: int = MAX_SAMPLES) -> dict[str, Any]:

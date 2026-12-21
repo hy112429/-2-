@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""保留原片并可裁剪首尾，生成中文语音字幕和商品信息卡。"""
+"""保留原片并可裁剪首尾，叠加商品信息卡，不加载语音模型。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,11 @@ import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Sequence
+
+try:
+    from .media_work_slot import media_work_slot
+except ImportError:
+    from media_work_slot import media_work_slot
 
 
 def emit(payload: dict[str, Any], code: int = 0) -> int:
@@ -59,14 +64,6 @@ def probe_video(ffprobe: str, source: Path) -> tuple[float, int, int, bool]:
     return duration, width, height, has_audio
 
 
-def srt_time(seconds: float) -> str:
-    millis = max(0, int(round(seconds * 1000)))
-    hours, remainder = divmod(millis, 3_600_000)
-    minutes, remainder = divmod(remainder, 60_000)
-    secs, millis = divmod(remainder, 1000)
-    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
-
-
 def ass_time(seconds: float) -> str:
     centis = max(0, int(round(seconds * 100)))
     hours, remainder = divmod(centis, 360_000)
@@ -94,26 +91,10 @@ def wrap_text(text: str, limit: int) -> str:
 
 
 def ass_text(text: str) -> str:
-    # 保留自己插入的 ASS 换行控制符，只转义用户/识别文本中的控制字符。
+    # 保留自己插入的 ASS 换行控制符，转义用户文本中的控制字符。
     parts = text.split(r"\N")
     escaped = [part.replace("\\", r"\\").replace("{", r"\{").replace("}", r"\}").replace("\r", "") for part in parts]
     return r"\N".join(escaped)
-
-
-def filtered_segments(raw_segments: list[tuple[float, float, str]], clip_start: float, clip_end: float) -> list[tuple[float, float, str]]:
-    kept: list[tuple[float, float, str]] = []
-    for start, end, text in raw_segments:
-        start, end = max(start, clip_start), min(end, clip_end)
-        text = re.sub(r"\s+", " ", text).strip()
-        if end <= start or not text:
-            continue
-        kept.append((start - clip_start, end - clip_start, text))
-    return kept
-
-
-def write_srt(path: Path, segments: list[tuple[float, float, str]]) -> None:
-    blocks = [f"{index}\n{srt_time(start)} --> {srt_time(end)}\n{text}" for index, (start, end, text) in enumerate(segments, 1)]
-    path.write_text("\n\n".join(blocks) + ("\n" if blocks else ""), encoding="utf-8-sig")
 
 
 def write_ass(
@@ -192,114 +173,12 @@ def unique_output_path(directory: Path, stem: str) -> Path:
     return candidate
 
 
-def transcribe(
-    source: Path, model_cache: Path, *, local_files_only: bool = False,
-) -> tuple[list[tuple[float, float, str]], str]:
-    try:
-        from faster_whisper import WhisperModel
-    except ImportError as error:
-        raise RuntimeError("缺少 faster-whisper 语音识别组件。请在项目 Python 环境安装 engine/requirements.txt 后重启客户端。") from error
-
-    if not local_files_only:
-        model_cache.mkdir(parents=True, exist_ok=True)
-    model = WhisperModel(
-        str(model_cache) if local_files_only else "small",
-        device="cpu",
-        compute_type="int8",
-        cpu_threads=max(2, min(8, os.cpu_count() or 4)),
-        download_root=None if local_files_only else str(model_cache),
-        local_files_only=local_files_only,
-    )
-    segments, info = model.transcribe(str(source), beam_size=5, vad_filter=True)
-    result: list[tuple[float, float, str]] = []
-    for segment in segments:
-        text = str(segment.text or "").strip()
-        if text:
-            result.append((float(segment.start), float(segment.end), text))
-    language = str(getattr(info, "language", "unknown") or "unknown")
-    return result, language
-
-
-class LocalSpeechModelUnavailable(FileNotFoundError):
-    pass
-
-
-def _has_audio_track(source: Path) -> bool:
-    try:
-        ffprobe = resolve_media_tool("ffprobe")
-    except FileNotFoundError:
-        # faster-whisper 已依赖 PyAV。安装机没有单独的 ffprobe 时依然可以识别音轨。
-        import av
-
-        with av.open(str(source)) as media:
-            return bool(media.streams.audio)
-    return probe_video(ffprobe, source)[3]
-
-
-def _speech_model_cache(root: Path) -> Path:
-    return root / ".touguang-models" / "faster-whisper-small"
-
-
-def _complete_speech_model(snapshot: Path) -> bool:
-    # 缺少 tokenizer 时 faster-whisper 可能联网查找，发布路径只接受完整的本地模型。
-    try:
-        files = (snapshot / name for name in ("model.bin", "config.json", "tokenizer.json"))
-        return all(path.is_file() and path.stat().st_size > 0 for path in files)
-    except OSError:
-        return False
-
-
-def _local_speech_model(download_root: str, source: Path | None = None) -> Path:
-    from faster_whisper.utils import download_model
-    from huggingface_hub.errors import LocalEntryNotFoundError
-
-    roots = [Path(root).expanduser().resolve() for root in (download_root, os.environ.get("TOUGUANG_DOWNLOADS_DIR")) if root]
-    if source is not None:
-        roots.extend(source.parents)
-    caches = [str(_speech_model_cache(root)) for root in dict.fromkeys(roots)]
-    for cache in [*caches, None]:
-        try:
-            snapshot = Path(download_model("small", cache_dir=cache, local_files_only=True))
-        except (LocalEntryNotFoundError, OSError):
-            continue
-        if _complete_speech_model(snapshot):
-            return snapshot
-    raise LocalSpeechModelUnavailable("本地口播转写模型尚未准备完成")
-
-
 def _publish_speech_status(source: Path, output_root: Path) -> dict[str, Any]:
-    if not _has_audio_track(source):
-        return {"ok": True, "speechModelRequired": False}
-    try:
-        _local_speech_model(str(output_root), source)
-    except LocalSpeechModelUnavailable:
-        return {"ok": True, "speechModelRequired": True}
-    return {"ok": True, "speechModelRequired": False}
+    # 兼容旧版只读命令；功能已取消，不探测、加载或下载模型。
+    return {"ok": True, "speechModelRequired": False, "speechModelDisabled": True}
 
 
-def _prepare_speech_model(output_root: Path) -> None:
-    from faster_whisper.utils import download_model
-
-    try:
-        _local_speech_model(str(output_root))
-        return
-    except LocalSpeechModelUnavailable:
-        pass
-    cache = _speech_model_cache(output_root)
-    cache.mkdir(parents=True, exist_ok=True)
-    snapshot = Path(download_model("small", cache_dir=str(cache)))
-    if not _complete_speech_model(snapshot):
-        raise RuntimeError("下载的口播模型文件不完整，请重新准备")
-
-
-def transcribe_for_publish(source: Path, download_root: str) -> list[tuple[float, float, str]]:
-    if not _has_audio_track(source):
-        return []
-    snapshot = _local_speech_model(download_root, source)
-    segments, _ = transcribe(source, snapshot, local_files_only=True)
-    return segments
-
-
+@media_work_slot()
 def render(
     ffmpeg: str,
     source: Path,
@@ -372,23 +251,14 @@ def run(source: Path, output_root: Path, payload: dict[str, Any]) -> dict[str, A
     output_dir = output_root / "视频自动剪辑"
     output_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    stem = f"{safe_stem(source.stem)}_字幕商品信息_{timestamp}"
+    stem = f"{safe_stem(source.stem)}_商品信息_{timestamp}"
     output = unique_output_path(output_dir, stem)
-    subtitle_path = output.with_suffix(".srt")
     ass_path = output.with_suffix(".ass")
 
-    if has_audio:
-        emit_stage("加载中文语音识别模型（首次运行会下载模型）", 8)
-        model_cache = _speech_model_cache(output_root)
-        emit_stage("识别视频语音并生成同步字幕", 20)
-        raw_segments, language = transcribe(source, model_cache)
-    else:
-        raw_segments, language = [], "unknown"
-        emit_stage("视频没有音轨，将只添加商品信息卡", 65)
-    segments = filtered_segments(raw_segments, clip_start, clip_end)
-    write_srt(subtitle_path, segments)
+    segments: list[tuple[float, float, str]] = []
+    emit_stage("保留原声并叠加商品信息", 65)
 
-    emit_stage("合成字幕、商品信息与 MP4", 72)
+    emit_stage("合成商品信息与 MP4", 72)
     write_ass(
         ass_path,
         segments,
@@ -405,37 +275,35 @@ def run(source: Path, output_root: Path, payload: dict[str, Any]) -> dict[str, A
     finally:
         ass_path.unlink(missing_ok=True)
 
-    warning = "未识别到清晰语音；成片仅添加商品信息卡。" if not segments else ""
     return {
         "ok": True,
         "output": str(output),
-        "subtitle": str(subtitle_path),
+        "subtitle": "",
         "subtitleCount": len(segments),
-        "language": language,
+        "language": "unknown",
         "durationSeconds": round(clip_duration, 3),
         "width": output_width,
         "height": output_height,
         "videoCodec": "H.264",
         "audioCodec": "AAC 128kbps",
-        "warning": warning,
+        "warning": "",
     }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="自动裁剪视频首尾、识别语音字幕并叠加商品信息")
+    parser = argparse.ArgumentParser(description="保留原声、裁剪视频首尾并叠加商品信息")
     parser.add_argument("--input", help="本地 MP4 文件路径")
     parser.add_argument("--output-dir", required=True, help="输出目录")
     model_action = parser.add_mutually_exclusive_group()
-    model_action.add_argument("--check-publish-model", action="store_true", help="只读检查该素材是否需要准备口播模型")
-    model_action.add_argument("--prepare-publish-model", action="store_true", help="准备可离线使用的口播模型")
+    model_action.add_argument("--check-publish-model", action="store_true", help="兼容旧命令：语音模型已取消")
+    model_action.add_argument("--prepare-publish-model", action="store_true", help="兼容旧命令：不下载语音模型")
     args = parser.parse_args(argv)
     if not args.prepare_publish_model and not args.input:
         parser.error("需要提供 --input")
     try:
         output_root = Path(args.output_dir).expanduser().resolve()
         if args.prepare_publish_model:
-            _prepare_speech_model(output_root)
-            return emit({"type": "result", "ok": True})
+            return emit({"type": "result", "ok": True, "speechModelRequired": False, "speechModelDisabled": True})
         source = Path(args.input).expanduser().resolve()
         if args.check_publish_model:
             return emit({"type": "result", **_publish_speech_status(source, output_root)})

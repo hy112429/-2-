@@ -301,7 +301,8 @@ const appPaths = {
     databaseExists: boolean
     downloadsDir: string
     browserProfilesDir: string
-  }> => ipcRenderer.invoke('app:getPaths')
+  }> => ipcRenderer.invoke('app:getPaths'),
+  initialize: (): Promise<void> => ipcRenderer.invoke('app:initialize')
 }
 
 // ---------------------------------------------------------------- 素材库辅助（缩略图 / 打开文件夹）

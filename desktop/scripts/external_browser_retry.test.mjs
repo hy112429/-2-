@@ -24,6 +24,8 @@ const localRequire = (specifier) => {
 function loadBrowserModule(requireStub = localRequire, globals = {}) {
   const moduleValue = { exports: {} }
   new Function('exports', 'require', 'module', ...Object.keys(globals), compiled + `
+    module.exports.pageOperationsForTest = () => accountPageOperations.size;
+    module.exports.replaceVideoWorkerForTest = worker => { runProductVideoBrowser = worker; };
     module.exports.occupyDownloadForTest = options => {
       const key = canonicalProfilePath(resolveProfilePath(options, false));
       productVideoProfiles.add(key);
@@ -126,7 +128,7 @@ function readOnlySelectionFixture() {
   const client = loadBrowserModule(requireStub, {
     process: { env: {}, platform: 'win32' },
     Date: { now: () => clock },
-    console: { warn: (message) => warnings.push(message) },
+    console: { warn: (message) => warnings.push(message), info: (message) => warnings.push(message) },
     setTimeout: (callback, milliseconds) => {
       const id = Symbol()
       timers.set(id, { callback, milliseconds, dueAt: clock + milliseconds })
@@ -505,4 +507,231 @@ test('选中商品的成功检查点及时发出展示回执，失败和未就�
   callback({ phase: 'confirmed', productId: '3820927851633443249', item: { productId: '3820927851633443249', cartAdded: true } })
   assert.equal(events.length, 1)
   assert.equal(results.get(productId).cartAdded, true)
+})
+
+
+function deferredValue() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('同账号登录预检等待采集网页完成，等待不启动60秒执行计时器', async () => {
+  const f = readOnlySelectionFixture()
+  const collecting = deferredValue()
+  f.client.replaceVideoWorkerForTest((_options, work) => work())
+  const material = f.client.withProductVideoBrowser(f.options, () => collecting.promise, () => {})
+  await afterBridgeEvent()
+  const login = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  assert.equal(f.children.length, 0)
+  f.advance(120000)
+  collecting.resolve('videos-discovered')
+  assert.equal(await material, 'videos-discovered')
+  await afterBridgeEvent()
+  const child = f.children[0]
+  assert.equal(child.writes[0].action, 'check-account-logins')
+  child.send({ type: 'result', id: child.writes[0].id, ok: true })
+  assert.equal((await login).ok, true)
+  assert.equal(f.client.pageOperationsForTest(), 0)
+})
+
+test('登录预检执行中同账号采集排队，其他账号不被阻塞，失败释放锁', async () => {
+  const f = readOnlySelectionFixture()
+  f.client.replaceVideoWorkerForTest((_options, work) => work())
+  const login = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  let entered = false
+  const material = f.client.withProductVideoBrowser(f.options, async () => { entered = true; return 7 }, () => {})
+  assert.equal(await f.client.withProductVideoBrowser({ profileKey: 'account-5' }, async () => 9, () => {}), 9)
+  assert.equal(entered, false)
+  const child = f.children[0]
+  const rejected = assert.rejects(login, /fixture-login-failure/)
+  child.send({ type: 'result', id: child.writes[0].id, ok: false, error: 'fixture-login-failure' })
+  await rejected
+  assert.equal(await material, 7)
+  assert.equal(f.client.pageOperationsForTest(), 0)
+})
+
+test('登录检查报超时后迟到回执前不发送新预检，不丢失最后阶段', async () => {
+  const f = readOnlySelectionFixture()
+  const first = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  const child = f.children[0]
+  child.send({ type: 'progress', id: child.writes[0].id, stage: '登录预检：创作者中心' })
+  await afterBridgeEvent()
+  const failed = assert.rejects(first, /Chrome 操作超时.*最后阶段：登录预检：创作者中心/)
+  f.fire(60000)
+  await failed
+  const second = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  assert.equal(child.writes.length, 1)
+  child.send({ type: 'result', id: child.writes[0].id, ok: true })
+  await afterBridgeEvent()
+  f.fire(100)
+  await afterBridgeEvent()
+  assert.equal(child.writes.length, 2)
+  child.send({ type: 'result', id: child.writes[1].id, ok: true })
+  assert.equal((await second).ok, true)
+  assert.equal(f.client.pageOperationsForTest(), 0)
+})
+
+test('采集只保护网页阶段，文件下载可以继续而登录预检正常开始', async () => {
+  const f = readOnlySelectionFixture()
+  f.client.replaceVideoWorkerForTest((_options, work) => work())
+  const fileDownload = deferredValue()
+  const downloaded = f.client.withProductVideoBrowser(f.options, async () => 'links', () => {})
+    .then(() => fileDownload.promise)
+  await afterBridgeEvent()
+  const login = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  const child = f.children[0]
+  assert.equal(child.writes.length, 1)
+  child.send({ type: 'result', id: child.writes[0].id, ok: true })
+  assert.equal((await login).ok, true)
+  fileDownload.resolve('file-saved')
+  assert.equal(await downloaded, 'file-saved')
+})
+
+test('同账号采集抛错后仍允许下一次登录预检，不跨账号累计锁', async () => {
+  const f = readOnlySelectionFixture()
+  f.client.replaceVideoWorkerForTest((_options, work) => work())
+  await assert.rejects(f.client.withProductVideoBrowser(f.options, async () => { throw new Error('fixture-collector') }, () => {}), /fixture-collector/)
+  assert.equal(f.client.pageOperationsForTest(), 0)
+  const login = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  const child = f.children[0]
+  child.send({ type: 'result', id: child.writes[0].id, ok: true })
+  await login
+  assert.equal(f.client.pageOperationsForTest(), 0)
+})
+
+test('超时后原桥接退出也可释放后续采集，且不重放旧登录命令', async () => {
+  const f = readOnlySelectionFixture()
+  f.client.replaceVideoWorkerForTest((_options, work) => work())
+  const login = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  await afterBridgeEvent()
+  const child = f.children[0]
+  const failed = assert.rejects(login, /Chrome 操作超时/)
+  f.fire(60000)
+  await failed
+  let entered = false
+  const material = f.client.withProductVideoBrowser(f.options, async () => { entered = true; return 'links' }, () => {})
+  await afterBridgeEvent()
+  assert.equal(entered, false)
+  child.exit()
+  await afterBridgeEvent()
+  f.fire(100)
+  assert.equal(await material, 'links')
+  assert.equal(child.writes.length, 1)
+  assert.equal(f.client.pageOperationsForTest(), 0)
+})
+
+test('客户端退出后取消排队的预检，不重启浏览器或桥接', async () => {
+  const f = readOnlySelectionFixture()
+  const gate = deferredValue()
+  f.client.replaceVideoWorkerForTest((_options, work) => work())
+  const material = f.client.withProductVideoBrowser(f.options, () => gate.promise, () => {})
+  await afterBridgeEvent()
+  const login = f.client.commandManagedBrowser('check-account-logins', { accountId: 4 }, f.options)
+  const cancelled = assert.rejects(login, /客户端正在退出/)
+  f.client.disposeExternalBrowserBridges()
+  gate.resolve('original-result')
+  assert.equal(await material, 'original-result')
+  await cancelled
+  assert.equal(f.children.length, 0)
+  assert.equal(f.client.pageOperationsForTest(), 0)
+})
+
+function windowBudgetFixture() {
+  const ports = new Map(), launches = [], waits = [], slots = [], mod = {exports:{}}
+  const req = name => name === 'fs' ? { existsSync:()=>true, mkdirSync(){}, readFileSync:()=>'', readdirSync:()=>[] } : localRequire(name)
+  new Function('exports','require','module','ports','launches','waits','slots','setTimeout','console', compiled + `
+    readActivePort = async path => ports.get(canonicalProfilePath(path)) ?? null;
+    recycleIdleAutomationBrowsers = async () => { slots.push(windowBudgetSlots.size); };
+    launchChromeWithinBudget = async path => {
+      launches.push(path);
+      if (path.includes('fail')) throw new Error('fixture-start-failed');
+      const key = canonicalProfilePath(path), port = 50000 + launches.length;
+      ports.set(key, port); windowBudgetSlots.set(key, {pid:port,launching:false}); return port;
+    };
+    module.exports.launch = launchChrome;
+    module.exports.size = () => windowBudgetSlots.size;
+    module.exports.closed = path => { const key=canonicalProfilePath(path); ports.delete(key); windowBudgetSlots.delete(key); };
+    module.exports.stopWaiting = () => { accountPageOperationsDisposed=true; };
+    module.exports.allowManual = path => manualWindowRequests.add(canonicalProfilePath(path));
+  `)(mod.exports,req,mod,ports,launches,waits,slots,callback=>{waits.push(callback)}, {info(){},warn(){}})
+  return {...mod.exports,launches,waits,slots,step:async()=>{waits.splice(0).forEach(fn=>fn()); await afterBridgeEvent()}}
+}
+
+test('自动窗口并发准入最多两个，同账号连接优先复用；满额不启动第三个',async()=>{
+  const h=windowBudgetFixture()
+  await Promise.all([h.launch('account-1'),h.launch('account-2')])
+  assert.equal(h.size(),2);assert.equal(h.launches.length,2)
+  await h.launch('account-1');assert.equal(h.launches.length,2)
+  let resolved=false
+  const pending=h.launch('account-3').then(()=>{resolved=true})
+  await afterBridgeEvent()
+  assert.equal(resolved,false);assert.equal(h.launches.length,2)
+  assert.ok(h.slots.every(n=>n===2));assert.equal(h.waits.length,1)
+  h.closed('account-1');await h.step();await pending
+  assert.equal(h.size(),2);assert.equal(h.launches.length,3)
+})
+
+test('全是占用窗口时等待可随应用退出取消，不强关现有窗口',async()=>{
+  const h=windowBudgetFixture();await h.launch('account-1');await h.launch('account-2')
+  const pending=assert.rejects(h.launch('account-3'),/客户端正在退出/)
+  await afterBridgeEvent();h.stopWaiting();await h.step();await pending
+  assert.equal(h.launches.length,2);assert.equal(h.size(),2)
+})
+
+test('真正启动失败释放空预约，不永久堵住后续账号',async()=>{
+  const h=windowBudgetFixture();await assert.rejects(h.launch('fail-account'),/fixture-start-failed/)
+  assert.equal(h.size(),0);await h.launch('account-1');await h.launch('account-2');assert.equal(h.size(),2)
+})
+
+test('用户明确打开窗口不被后台准入阻塞，但该窗口计入后续自动额度',async()=>{
+  const h=windowBudgetFixture();await h.launch('account-1');await h.launch('account-2')
+  h.allowManual('account-manual');await h.launch('account-manual');assert.equal(h.size(),3)
+  const pending=assert.rejects(h.launch('account-3'),/客户端正在退出/)
+  await afterBridgeEvent();assert.equal(h.launches.length,3)
+  h.stopWaiting();await h.step();await pending
+})
+
+
+test('窗口额度身份账本只在确认旧端口关闭后释放，超时和身份变化都保留额度',async()=>{
+  const mod={exports:{}};let mode='timeout'
+  const req=name=>name==='fs'?{existsSync:()=>true,readdirSync:()=>[]}:localRequire(name)
+  new Function('exports','require','module','process','getMode',compiled+`
+    probeBrowserCloseTarget = async () => {
+      if (getMode() === 'closed') return null;
+      if (getMode() === 'alive') return 50100;
+      throw new Error('identity unknown or timeout');
+    };
+    module.exports.seed=()=>windowBudgetSlots.set('fixture-account',{target:{port:50100,browserPath:'/devtools/browser/fixture'},pid:123});
+    module.exports.refresh=refreshWindowBudget;
+    module.exports.size=()=>windowBudgetSlots.size;
+  `)(mod.exports,req,mod,{env:{},platform:'win32',kill(){throw Object.assign(new Error('gone'),{code:'ESRCH'})}},()=>mode)
+  mod.exports.seed()
+  for(mode of ['timeout','changed','alive']){await mod.exports.refresh();assert.equal(mod.exports.size(),1,mode)}
+  mode='closed';await mod.exports.refresh();assert.equal(mod.exports.size(),0)
+})
+
+
+test('启动前盘点旧账号和千川窗口，未知端口继续占额，明确关闭的旧记录不占额',async()=>{
+  const mod={exports:{}}
+  const req=name=>name==='fs'?{existsSync:()=>true,readdirSync:()=>['account-1','account-2','qianchuan-1','other'].map(name=>({name,isDirectory:()=>true}))}:localRequire(name)
+  new Function('exports','require','module',compiled+`
+    readBrowserCloseTarget = path => ({port:path.endsWith('account-2')?2:1,browserPath:'/devtools/browser/fixture'});
+    probeBrowserCloseTarget = async (path,target) => {
+      if(path.endsWith('account-2'))return null;
+      if(path.endsWith('qianchuan-1'))throw new Error('temporary timeout');
+      return target.port;
+    };
+    module.exports.refresh=refreshWindowBudget;
+    module.exports.paths=()=>[...windowBudgetSlots.keys()];
+  `)(mod.exports,req,mod)
+  await mod.exports.refresh();const paths=mod.exports.paths()
+  assert.equal(paths.length,2);assert.ok(paths.some(p=>p.endsWith('account-1')));assert.ok(paths.some(p=>p.endsWith('qianchuan-1')))
+  assert.ok(!paths.some(p=>p.endsWith('account-2')))
 })

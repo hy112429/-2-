@@ -208,27 +208,77 @@ function collectCommodityPairs(
   for (const value of Object.values(record)) collectCommodityPairs(value, out)
 }
 
-/** 把选品列表响应里的 (product_id, commodity_id) 补全落库 */
-function linkCommodities(pairs: Array<{ productId: string; commodityId: string }>): void {
-  for (const { productId, commodityId } of pairs) {
-    const now = Date.now()
-    if (now - (lastUpsert.get(productId) ?? 0) < DEBOUNCE_MS) continue
-    lastUpsert.set(productId, now)
+interface PendingCommodity {
+  commodityId: string
+  failures: number
+  retryAt: number
+}
+const pendingCommodities = new Map<string, PendingCommodity>()
+const writingCommodities = new Set<string>()
+const linkedCommodities = new Map<string, { commodityId: string; at: number }>()
+const COMMODITY_WRITE_CONCURRENCY = 2
+let commodityRetryTimer: ReturnType<typeof setTimeout> | undefined
 
-    const handle = runScript('baiying_cache.py', {
+/** 列表缓存只限制本地写入并发；同商品按顺序更新，不阻塞选品或增加平台请求。 */
+function drainCommodityWrites(): void {
+  if (commodityRetryTimer) clearTimeout(commodityRetryTimer)
+  commodityRetryTimer = undefined
+  if (writingCommodities.size >= COMMODITY_WRITE_CONCURRENCY) return
+  const now = Date.now()
+  let retryAt = Infinity
+  for (const [productId, pending] of pendingCommodities) {
+    if (writingCommodities.has(productId)) continue
+    if (pending.retryAt > now) {
+      retryAt = Math.min(retryAt, pending.retryAt)
+      continue
+    }
+    writingCommodities.add(productId)
+    void writeCommodity(productId, pending)
+    if (writingCommodities.size >= COMMODITY_WRITE_CONCURRENCY) return
+  }
+  if (Number.isFinite(retryAt)) {
+    commodityRetryTimer = setTimeout(drainCommodityWrites, Math.max(1, retryAt - Date.now()))
+    commodityRetryTimer.unref()
+  }
+}
+
+async function writeCommodity(productId: string, pending: PendingCommodity): Promise<void> {
+  const { commodityId } = pending
+  try {
+    const outcome = await runScript('baiying_cache.py', {
       args: ['set-commodity', '--product-id', productId, '--commodity-id', commodityId],
       onEvent: () => undefined
-    })
-    void handle.promise.then((outcome) => {
-      logCompact({
-        action: 'link',
-        productId,
-        commodityId,
-        ok: outcome.ok,
-        error: outcome.error ?? undefined
-      })
-    })
+    }).promise
+    if (!outcome.ok) throw new Error(outcome.error ?? '商品映射缓存写入失败')
+    linkedCommodities.set(productId, { commodityId, at: Date.now() })
+    // 写入期间收到的新值继续保留，不能被旧写入的完成回调删除。
+    if (pendingCommodities.get(productId) === pending) pendingCommodities.delete(productId)
+    logCompact({ action: 'link', productId, commodityId, ok: true })
+  } catch (error) {
+    // 同步启动异常也让出一次微任务，避免连续失败时递归耗尽调用栈。
+    await Promise.resolve()
+    if (pendingCommodities.get(productId) === pending) {
+      pending.failures += 1
+      pending.retryAt = Date.now() + Math.min(30_000, 1000 * 2 ** Math.min(pending.failures - 1, 5))
+    }
+    logCompact({ action: 'link', productId, commodityId, ok: false,
+      error: error instanceof Error ? error.message : String(error) })
+  } finally {
+    writingCommodities.delete(productId)
+    drainCommodityWrites()
   }
+}
+
+/** 相同待写映射合并；新映射覆盖待写旧值，已成功的相同映射才使用5秒防抖。 */
+function linkCommodities(pairs: Array<{ productId: string; commodityId: string }>): void {
+  for (const { productId, commodityId } of pairs) {
+    const pending = pendingCommodities.get(productId)
+    if (pending?.commodityId === commodityId) continue
+    const linked = linkedCommodities.get(productId)
+    if (!pending && linked?.commodityId === commodityId && Date.now() - linked.at < DEBOUNCE_MS) continue
+    pendingCommodities.set(productId, { commodityId, failures: 0, retryAt: 0 })
+  }
+  drainCommodityWrites()
 }
 
 /** 从百应真实响应中提取带父子关系的类目节点；只读取平台返回内容，不构造请求参数。 */

@@ -33,59 +33,12 @@ const recordCount = ref(0)
 const downloadDir = ref('')
 const startupReady = ref(false)
 const startupError = ref('')
+const startupSlow = ref(false)
 const refreshing = ref(false)
 let databasePath = ''
+let startupTimer = 0
 let stopDownloadDirChanged: (() => void) | undefined
 let stopAutoPublishNotification: (() => void) | undefined
-
-function runEngineOnce(script: string, args: string[]): Promise<Record<string, unknown>> {
-  return new Promise((resolve, reject) => {
-    let taskId: string | undefined
-    let settled = false
-    const earlyEvents: EngineEventPayload[] = []
-    let off = (): void => undefined
-    let timer = 0
-    const finish = (error?: Error, data?: Record<string, unknown>): void => {
-      if (settled) return
-      settled = true
-      window.clearTimeout(timer)
-      off()
-      if (error) reject(error)
-      else resolve(data ?? {})
-    }
-    const accept = (event: EngineEventPayload): void => {
-      if (event.type === 'error') {
-        finish(new Error(event.message ?? '初始化本地数据库失败'))
-      } else if (event.type === 'result') {
-        const data = (event.data ?? {}) as Record<string, unknown>
-        if (data.ok === false) finish(new Error(String(data.error ?? '初始化本地数据库失败')))
-        else finish(undefined, data)
-      }
-    }
-    timer = window.setTimeout(() => finish(new Error('初始化本地数据库超时')), 30_000)
-
-    off = window.api.engine.onEvent((event) => {
-      if (!taskId) {
-        earlyEvents.push(event)
-        return
-      }
-      if (event.taskId === taskId) accept(event)
-    })
-
-    void window.api.engine.run({ script, args }).then((reply) => {
-      if (!reply.taskId) {
-        finish(new Error(reply.error ?? '无法启动数据库初始化'))
-        return
-      }
-      taskId = reply.taskId
-      for (const event of earlyEvents) {
-        if (event.taskId === taskId) accept(event)
-      }
-    }).catch((error: unknown) => {
-      finish(error instanceof Error ? error : new Error(String(error)))
-    })
-  })
-}
 
 /** 查询素材库记录数（assets 表行数） */
 function queryAssetCount(): Promise<number> {
@@ -158,21 +111,24 @@ onMounted(async () => {
     const details = progress.error || progress.message || progress.stage
     notifyGlobal(`${task}${product}${progress.state === 'succeeded' ? '处理完成' : '失败'}：${details}`, progress.state === 'failed' ? 'error' : 'success')
   })
+  startupTimer = window.setTimeout(() => { startupSlow.value = true }, 30_000)
   try {
     const paths = await window.api.appPaths.get()
     databasePath = paths.databasePath
     downloadDir.value = await window.api.dir.getDownloadDir()
-    // 每次启动执行幂等初始化，修复旧版本或后台模块先创建的半初始化数据库。
-    // db.py init 只创建缺失表并运行增量迁移，不删除用户数据。
-    await runEngineOnce('db.py', ['--db', databasePath, 'init'])
+    // 与主进程共用启动结果；数据库和原调度器均确认后才显示就绪。
+    await window.api.appPaths.initialize()
     startupReady.value = true
     void refreshAssetCount()
   } catch (error) {
     startupError.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    window.clearTimeout(startupTimer)
   }
 })
 
 onBeforeUnmount(() => {
+  window.clearTimeout(startupTimer)
   window.removeEventListener('asset-library-changed', refreshAssetCount)
   stopDownloadDirChanged?.()
   stopAutoPublishNotification?.()
@@ -192,11 +148,13 @@ onBeforeUnmount(() => {
     <div class="body">
       <SideNav :active="activeTop === '商品查询' || activeTop === '链接解析下载' ? '' : activeNav" :active-section="activeSection" @update:active="activateNav" @select-section="activateSection" />
       <div v-if="startupError" class="startup-state error">本地数据初始化失败：{{ startupError }}</div>
-      <div v-else-if="!startupReady" class="startup-state">正在准备本机数据目录…</div>
+      <div v-else-if="!startupReady" class="startup-state">{{ startupSlow ? '本机初始化耗时较长，仍在等待结果…' : '正在准备本机数据目录…' }}</div>
       <WorkArea v-else :top="activeTop" :nav="activeNav" :section="activeSection" :section-request-id="sectionRequestId" @navigate="activateNav" />
     </div>
 
     <StatusBar
+      :startup-ready="startupReady"
+      :startup-error="startupError"
       :asset-count="assetCount"
       :record-count="recordCount"
       :download-dir="downloadDir"

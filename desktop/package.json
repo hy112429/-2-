@@ -15,7 +15,8 @@
     "typecheck:web": "vue-tsc --noEmit -p tsconfig.web.json --composite false",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "audit:ui": "node scripts/audit_ui_interactions.mjs",
-    "pack": "npm run build && npm run verify:python-staging && electron-builder --win",
+    "pack": "npm run verify:customer-config && npm run build && npm run verify:python-staging && electron-builder --config electron-builder.yml --win",
+    "verify:customer-config": "node --test scripts/customer_package.test.mjs",
     "verify:python-staging": "node scripts/verify_python_staging.mjs"
   },
   "dependencies": {
