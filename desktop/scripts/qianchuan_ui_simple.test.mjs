@@ -93,12 +93,12 @@ test('状态名称面向用户，仍区分准备、确认、审核和真实成�
     const ast=ts.createSourceFile('view.ts',parse(text).descriptor.scriptSetup.content,ts.ScriptTarget.Latest,true)
     const decl=ast.statements.filter(ts.isVariableStatement).flatMap(s=>[...s.declarationList.declarations]).find(d=>d.name.getText(ast)===name)
     const labels=new Function(`return (${decl.initializer.getText(ast)})`.replace('existingPlanSkipLabel',JSON.stringify('已有投放计划')))()
-    assert.match(labels.ready,/确认预算/);assert.match(labels.material,/准备素材/)
+    assert.match(labels.ready,text === source ? /保存设置/ : /确认预算/);assert.match(labels.material,/准备素材/)
     assert.equal(labels.blocked,'需要处理');assert.notEqual(labels.review,labels.published)
   }
 })
 test('预算确认、保存应用确认、单品目标和发布回执守卫保持在原流程中',()=>{
-  assert.match(source,/if \(!window\.confirm\(`本轮拟提交以下商品：[\s\S]*?确认后，符合条件的商品将在千川提交并启动付费投放。现在执行？/)
+  assert.match(source,/if \(needsBudgetConfirmation && !window\.confirm\(`本轮拟提交以下商品：[\s\S]*?确认后，符合条件的商品将在千川提交并启动付费投放。现在执行？/)
   assert.match(source,/已保留.*待发布计划，已暂停在预算确认前/)
   assert.match(source,/\(!productId \|\| candidate\.productId === productId\)/)
   assert.match(source,/remote_plan_id/)
@@ -122,6 +122,76 @@ function evaluateFunction(text, name, bindings) {
   const js=ts.transpileModule(fn.getText(ast),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText
   return new Function(...Object.keys(bindings),`${js};return ${name}`)(...Object.values(bindings))
 }
+
+function automaticBudgetFixture(overrides={}) {
+  const strategy={delivery_mode:'放量投放',video_source:'my_video',daily_budget_yuan:100,roi_target:0,
+    long_running:0,delivery_start_date:'2099-01-01',delivery_end_date:'2099-01-01',smart_coupon:0,
+    aigc_enabled:0,home_visibility:'first',roi_override:0,review_before_publish:0}
+  const plan={id:7,qianchuan_account_id:2,creation_source:'auto',...overrides.plan}
+  const settings={...strategy,qianchuan_account_id:2,enabled:1,activated_at:'2098-12-31T10:00:00',...overrides.settings}
+  const calls=[]
+  const window={api:{qianchuan:{planSettings:async id=>{
+    calls.push(id)
+    if(overrides.readFailure) throw new Error('isolated settings read failed')
+    return {ok:true,settings}
+  }}}}
+  const checked=evaluateFunction(source,'checked',{})
+  const check=evaluateFunction(source,'plansNeedBudgetConfirmation',{window,checked})
+  return {plan,strategy,settings,calls,check}
+}
+
+test('明确开启且快照匹配的自动计划不需逐轮确认，相同广告主只读一次设置',async()=>{
+  const h=automaticBudgetFixture(),second={...h.plan,id:8}
+  assert.equal(await h.check([h.plan,second],new Map([[7,h.strategy],[8,h.strategy]])),false)
+  assert.deepEqual(h.calls,[2])
+})
+
+test('手动及来源不明旧计划保留原预算确认，不借自动授权跳过',async()=>{
+  for(const creation_source of ['manual',undefined,'unknown']) {
+    const h=automaticBudgetFixture({plan:{creation_source}})
+    assert.equal(await h.check([h.plan],new Map([[7,h.strategy]])),true)
+    assert.deepEqual(h.calls,[])
+  }
+})
+
+test('自动开关关闭、授权缺失、账号不匹配和读取失败均停止',async()=>{
+  for(const options of [{settings:{enabled:0}},{settings:{enabled:'1'}},{settings:{activated_at:''}},
+    {settings:{qianchuan_account_id:3}},{readFailure:true}]) {
+    const h=automaticBudgetFixture(options)
+    await assert.rejects(()=>h.check([h.plan],new Map([[7,h.strategy]])))
+  }
+})
+
+test('预算、期限、素材及其他投放设置变化都不能继续自动发布',async()=>{
+  const changes={delivery_mode:'控成本投放',video_source:'uploaded',daily_budget_yuan:101,long_running:1,
+    delivery_start_date:'2099-01-02',delivery_end_date:'2099-01-02',smart_coupon:1,aigc_enabled:1,
+    home_visibility:'always',roi_override:2,review_before_publish:1}
+  for(const [key,value] of Object.entries(changes)) {
+    const h=automaticBudgetFixture({settings:{[key]:value}})
+    await assert.rejects(()=>h.check([h.plan],new Map([[7,h.strategy]])),/配置已变化/,key)
+  }
+})
+
+test('实际预算分支只对手动计划弹确认，取消零提交，自动模式直接进入原执行循环',async()=>{
+  const script=parse(source).descriptor.scriptSetup.content
+  const start=script.indexOf('const needsBudgetConfirmation = await plansNeedBudgetConfirmation(')
+  const end=script.indexOf('for (const plan of plans)',start)
+  assert.ok(start>0&&end>start)
+  const block=ts.transpileModule(`async function step(){${script.slice(start,end)};return true}`,{
+    compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText
+  for(const [creation_source,confirmed,closed=false] of [['auto',false],['manual',false],['manual',true],['auto',false,true]]) {
+    const h=automaticBudgetFixture({plan:{creation_source}}),prompts=[]
+    const progress={value:''},message={value:''}
+    const step=new Function('plansNeedBudgetConfirmation','plans','strategies','summary','window','workflowProgress','workflowMessage','workflowViewClosed',
+      block+';return step')(h.check,[h.plan],new Map([[7,h.strategy]]),'fixture预算',
+      {confirm:message=>{prompts.push(message);return confirmed}},progress,message,closed)
+    const entersOriginalLoop=await step()
+    assert.equal(entersOriginalLoop,!closed&&(creation_source==='auto'||confirmed)?true:undefined)
+    assert.equal(prompts.length,creation_source==='auto'?0:1)
+    if(creation_source==='auto'&&!closed) assert.match(progress.value,/直接执行/)
+    if(creation_source==='manual'&&!confirmed) assert.match(message.value,/已保留.*暂停在预算确认前/)
+  }
+})
 test('单品执行仍核对账号、主体、广告主和商品ID，队列38与39保持禁止',()=>{
   const match=evaluateFunction(source,'candidateMatchesBinding',{})
   const binding={account_id:1,qianchuan_account_id:2,principal_account_id:3,qc_id:'10000001'}

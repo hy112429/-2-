@@ -92,6 +92,101 @@ class PublishQueueTests(unittest.TestCase):
     def planned_at(self) -> str:
         return (datetime.now() + timedelta(minutes=20)).replace(second=0, microsecond=0).isoformat(timespec="minutes")
 
+    def page_wait_fixture(self, *, generated=False):
+        publish_queue.set_auto_publish_enabled(self.connection, True)
+        added = publish_queue.add_task(self.connection, 1, "product-a", str(self.video_a), "资源等待",
+                                       "", self.planned_at(), "scheduled", auto_publish=True, batch_generated=generated)
+        publish_queue.start_upload(self.connection, added["id"])
+        row = self.connection.execute("SELECT * FROM publish_queue WHERE id=?", (added["id"],)).fetchone()
+        proof = {"accountId": 1, "productId": "product-a", "videoPath": row["video_path"],
+                 "classification": "BROWSER_PAGE_LIMIT", "fileSelectionAttempted": False, "submissionAttempted": False}
+        return added["id"], proof
+
+    def test_page_wait_resumes_original_once_and_survives_database_reopen(self):
+        task_id, proof = self.page_wait_fixture()
+        held = publish_queue.page_resource_wait(self.connection, task_id, "hold", proof)
+        self.assertTrue(held["waiting"])
+        self.connection.commit()
+        self.connection.close()
+        self.connection = self.open_connection()
+        resumed = publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])
+        self.assertTrue(resumed["resumed"])
+        self.assertFalse(publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])["waiting"])
+        self.assertEqual(self.connection.execute("SELECT count(*) FROM publish_queue").fetchone()[0], 1)
+
+    def test_page_wait_rejects_unknown_file_selection_identity_and_old_reviews(self):
+        task_id, proof = self.page_wait_fixture()
+        before = tuple(self.connection.execute("SELECT * FROM publish_queue WHERE id=?", (task_id,)).fetchone())
+        for changed in ({"fileSelectionAttempted": True}, {"fileSelectionAttempted": None},
+                        {"submissionAttempted": True}, {"accountId": 2}, {"productId": "other"}):
+            self.assertFalse(publish_queue.page_resource_wait(self.connection, task_id, "hold", {**proof, **changed})["waiting"])
+        self.assertEqual(tuple(self.connection.execute("SELECT * FROM publish_queue WHERE id=?", (task_id,)).fetchone()), before)
+        publish_queue.finish_upload(self.connection, task_id, "needs_review", "历史待核查")
+        self.assertFalse(publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, 1)["waiting"])
+
+    def test_page_wait_paused_ended_batch_and_disabled_account_do_not_resume(self):
+        task_id, proof = self.page_wait_fixture(generated=True)
+        self.connection.execute("UPDATE selection_run_accounts SET completed_json=? WHERE batch_id=? AND account_id=1",
+                                (json.dumps([{"productId": "product-a", "publishQueueTaskId": task_id}]), "publish-test-batch"))
+        held = publish_queue.page_resource_wait(self.connection, task_id, "hold", proof)
+        for state, payload in (("needs_retry", {"manualPause": {"active": True}}), ("completed", {})):
+            self.connection.execute("UPDATE selection_run_batches SET state=?, payload_json=? WHERE batch_id=?",
+                                    (state, json.dumps(payload), "publish-test-batch"))
+            result = publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])
+            self.assertTrue(result["waiting"])
+            self.assertFalse(result["allowed"])
+        self.connection.execute("UPDATE selection_run_batches SET state='needs_retry', payload_json='{}'")
+        self.connection.execute("UPDATE accounts SET status='disabled' WHERE id=1")
+        self.assertFalse(publish_queue.page_resource_wait(self.connection, task_id, "check", proof, held["eventId"])["allowed"])
+
+    def test_page_wait_changed_cancelled_or_removed_task_and_new_event_cannot_resume(self):
+        task_id, proof = self.page_wait_fixture()
+        held = publish_queue.page_resource_wait(self.connection, task_id, "hold", proof)
+        for sql in ("UPDATE publish_queue SET video_path='changed' WHERE id=?",
+                    "UPDATE publish_queue SET status='cancelled' WHERE id=?",
+                    "DELETE FROM publish_queue WHERE id=?"):
+            self.connection.execute("SAVEPOINT fixture_change")
+            self.connection.execute(sql, (task_id,))
+            self.assertFalse(publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])["waiting"])
+            self.connection.execute("ROLLBACK TO fixture_change")
+            self.connection.execute("RELEASE fixture_change")
+        publish_queue.record_publish_event(self.connection, task_id, "抖音上传", "needs_review", "用户已处理")
+        self.assertFalse(publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])["waiting"])
+
+    def test_page_wait_global_pause_preserves_original_checkpoint(self):
+        task_id, proof = self.page_wait_fixture()
+        held = publish_queue.page_resource_wait(self.connection, task_id, "hold", proof)
+        publish_queue.set_auto_publish_enabled(self.connection, False)
+        result = publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])
+        self.assertTrue(result["waiting"])
+        self.assertFalse(result["allowed"])
+
+    def test_page_wait_pause_after_release_still_blocks_upload_claim(self):
+        task_id, proof = self.page_wait_fixture()
+        held = publish_queue.page_resource_wait(self.connection, task_id, "hold", proof)
+        self.assertTrue(publish_queue.page_resource_wait(self.connection, task_id, "resume", proof, held["eventId"])["resumed"])
+        publish_queue.set_auto_publish_enabled(self.connection, False)
+        with self.assertRaisesRegex(ValueError, "已暂停或批次已变化"):
+            publish_queue.start_upload(self.connection, task_id)
+        self.assertEqual(self.connection.execute("SELECT platform_status FROM publish_queue WHERE id=?", (task_id,)).fetchone()[0], "not_uploaded")
+
+    def test_page_wait_cli_hold_check_and_resume_use_original_event(self):
+        task_id, proof = self.page_wait_fixture()
+        self.connection.commit()  # CLI uses its own connection, as in the real scheduler.
+        captured = io.StringIO()
+        with redirect_stdout(captured):
+            code = publish_queue.main(['--db', str(self.db_path), 'page-resource-wait', 'hold',
+                                       '--id', str(task_id), '--receipt', json.dumps(proof)])
+        self.assertEqual(code, 0, captured.getvalue())
+        event_id = json.loads(captured.getvalue())['eventId']
+        for action in ('check', 'resume'):
+            captured = io.StringIO()
+            with redirect_stdout(captured):
+                code = publish_queue.main(['--db', str(self.db_path), 'page-resource-wait', action,
+                                           '--id', str(task_id), '--receipt', json.dumps(proof), '--event-id', str(event_id)])
+            self.assertEqual(code, 0, captured.getvalue())
+            self.assertTrue(json.loads(captured.getvalue()).get('allowed' if action == 'check' else 'resumed'))
+
     def test_legacy_model_wait_does_not_block_upload_without_ready_flag(self) -> None:
         added = publish_queue.add_task(self.connection, 1, "product-a", str(self.video_a), "旧等待任务",
                                        "", self.planned_at(), "scheduled")

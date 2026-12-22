@@ -28,6 +28,80 @@ class ProductSelectionTests(unittest.TestCase):
         self.addCleanup(self.context.close)
         self.page = self.context.new_page()
 
+    def test_homepage_video_keeps_its_read_only_title(self):
+        self.page.set_content("""<button disabled onclick='window.clicked=true'>添加标题</button>
+            <span>抖音主页视频 &amp; 抖音主页图文标题不支持更改</span>""")
+        self.assertFalse(target.add_title(self.page, "原作品标题", homepage_only=True))
+        self.assertIsNone(self.page.evaluate("window.clicked"))
+        with self.assertRaises(UploadStopped):
+            target.add_title(self.page, "上传视频仍需标题")
+
+    def test_disabled_title_without_platform_explanation_stops(self):
+        self.page.set_content("<button disabled>添加标题</button>")
+        with self.assertRaises(UploadStopped):
+            target.add_title(self.page, "原作品标题", homepage_only=True)
+
+    def test_uploaded_video_still_adds_and_verifies_title(self):
+        self.page.set_content("""<button onclick="document.querySelector('input').hidden=false">添加标题</button>
+            <input hidden placeholder='请输入标题或使用系统推荐标题'>""")
+        self.assertTrue(target.add_title(self.page, "测试商品标题"))
+        self.assertEqual(self.page.locator('input').input_value(), "测试商品标题")
+
+    def commission_page(self, checked=True, disabled=False):
+        self.page.set_content(f"""<style>label{{display:inline-block;padding:0;height:24px;line-height:24px}}</style>
+            <script>window.agreements=0;window.changes=0;</script>
+            <label class='ovui-checkbox'><input type='checkbox' {'checked' if checked else ''}
+            {'disabled' if disabled else ''} onchange='changes++'>开启<a href='#agreement'
+            onclick='agreements++;event.preventDefault()'>佣金直投</a></label>""")
+
+    def test_default_commission_recharge_is_disabled_without_opening_agreement(self):
+        self.commission_page()
+        target.disable_commission_recharge(self.page)
+        self.assertFalse(self.page.locator('input').is_checked())
+        self.assertEqual(self.page.evaluate('agreements'), 0)
+        self.assertEqual(self.page.evaluate('changes'), 1)
+        target.disable_commission_recharge(self.page)
+        self.assertEqual(self.page.evaluate('changes'), 1)
+
+    def test_unchecked_commission_recharge_is_not_toggled_on(self):
+        self.commission_page(checked=False)
+        target.disable_commission_recharge(self.page)
+        self.assertFalse(self.page.locator('input').is_checked())
+        self.assertEqual(self.page.evaluate('changes'), 0)
+
+    def test_hidden_checkbox_uses_its_visual_control_not_the_agreement(self):
+        self.page.set_content("""<script>window.agreements=0</script>
+            <div class='ovui-checkbox' style='width:300px;height:30px'
+            onclick="if(event.target.tagName !== 'A')document.querySelector('input').checked=false">
+              <input type='checkbox' checked style='display:none'>开启
+              <a href='#agreement' onclick='agreements++;event.preventDefault()'>佣金直投</a>
+            </div>""")
+        target.disable_commission_recharge(self.page)
+        self.assertFalse(self.page.locator('input').is_checked())
+        self.assertEqual(self.page.evaluate('agreements'), 0)
+
+    def test_ambiguous_commission_checkboxes_stop_without_changing_either(self):
+        self.page.set_content("<div>开启<span>佣金直投</span><input type='checkbox' checked><input type='checkbox' checked></div>")
+        with self.assertRaises(UploadStopped):
+            target.disable_commission_recharge(self.page)
+        self.assertEqual(self.page.locator('input:checked').count(), 2)
+
+    def test_locked_commission_recharge_stops_before_submission(self):
+        self.commission_page(disabled=True)
+        with self.assertRaises(UploadStopped) as stopped:
+            target.disable_commission_recharge(self.page)
+        self.assertEqual(stopped.exception.stage, 'payment')
+        self.assertTrue(self.page.locator('input').is_checked())
+
+    def test_missing_commission_control_does_not_guess_another_checkbox(self):
+        self.page.set_content("<div>开启佣金直投</div><input type='checkbox' checked>")
+        with self.assertRaises(UploadStopped):
+            target.disable_commission_recharge(self.page)
+        self.assertTrue(self.page.locator('input').is_checked())
+        self.page.set_content("<input type='checkbox' checked><div>其他设置</div>")
+        target.disable_commission_recharge(self.page)
+        self.assertTrue(self.page.locator('input').is_checked())
+
     def test_waits_for_repainted_id_without_reissuing_search(self):
         self.page.set_content("<div id='row'></div><script>window.searches=1;</script>")
         locator = self.page.get_by_text("ID: " + PRODUCT, exact=True)

@@ -707,6 +707,57 @@ class BrowserCdpRecoveryTests(unittest.TestCase):
         self.assertEqual(results[0]["failedCategoryPath"], ["2"])
         self.assertEqual(results[0]["status"], "skipped")
 
+    def test_rank_filter_failure_keeps_cursor_and_previous_successful_products(self):
+        settings = {"_collectorSourceKey": "allianceRank", "_sourceCategoryTabOffsets": {"allianceRank": 0}}
+        error = browser_cdp.RankSourceOptionsUnavailable('带货商品榜「实时」控件未唯一定位（可见匹配 0 个）')
+        with patch.object(browser_cdp, '_selection_square_allowed_category_paths', return_value=[('1',), ('2',), ('3',)]), \
+             patch.object(browser_cdp, '_read_priority_source_product_ids', side_effect=[
+                 ({'123456789'}, [{'product_id': '123456789'}], {}), error]) as read:
+            membership, _, results, candidates = _collect_priority_source_ids(MagicMock(), settings)
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(results[0]['categoryTabNextOffset'], 1)
+        self.assertEqual(results[0]['failedCategoryPath'], ['2'])
+        self.assertEqual(results[0]['productCount'], 1)
+        self.assertEqual(membership['allianceRank'], {'123456789'})
+        self.assertEqual(candidates['allianceRank'][0]['product_id'], '123456789')
+
+    def test_rank_genuine_empty_category_advances_to_the_next_one(self):
+        settings = {"_collectorSourceKey": "allianceRank", "_sourceCategoryTabOffsets": {"allianceRank": 1}}
+        with patch.object(browser_cdp, '_selection_square_allowed_category_paths', return_value=[('1',), ('2',), ('3',)]), \
+             patch.object(browser_cdp, '_read_priority_source_product_ids', return_value=(set(), [], {})) as read:
+            _, _, results, _ = _collect_priority_source_ids(MagicMock(), settings)
+        self.assertGreaterEqual(read.call_count, 1)
+        self.assertGreater(results[0]['categoryTabNextOffset'], 1)
+        self.assertEqual(results[0]['status'], 'empty')
+        self.assertNotIn('failedCategoryPath', results[0])
+
+    def test_rank_common_filter_detachment_and_price_error_keep_category_cursor(self):
+        for phase, error in (
+            ('_select_rank_source_options', browser_cdp.PlaywrightError('element detached')),
+            ('_select_rank_price_range', browser_cdp.RecoverablePrioritySourceReadError('售价区间未确认')),
+        ):
+            with self.subTest(phase=phase):
+                source_page = MagicMock(url=browser_cdp.BAIYING_PRIORITY_SOURCES['allianceRank'][1])
+                source_page.goto.return_value.status = 200
+                with patch.object(browser_cdp, '_create_selection_work_page', return_value=source_page), \
+                     patch.object(browser_cdp, '_visible_baiying_prompt', return_value=('', '')), \
+                     patch.object(browser_cdp, '_select_rank_source_options', return_value={}), \
+                     patch.object(browser_cdp, '_select_rank_category', return_value={}), \
+                     patch.object(browser_cdp, phase, side_effect=error):
+                    with self.assertRaisesRegex(browser_cdp.RankSourceOptionsUnavailable, '类目游标保留'):
+                        browser_cdp._read_priority_source_product_ids_once(MagicMock(), 'allianceRank')
+
+    def test_rank_filter_failure_does_not_downgrade_login_verification_or_rate_limit(self):
+        settings = {'_collectorSourceKey': 'allianceRank', '_sourceCategoryTabOffsets': {'allianceRank': 1}}
+        for message in ('HTTP 429', '百应需要重新登录', '请完成验证码'):
+            with self.subTest(message=message):
+                error = browser_cdp.RankSourceOptionsUnavailable(message)
+                with patch.object(browser_cdp, '_selection_square_allowed_category_paths', return_value=[('1',), ('2',)]), \
+                     patch.object(browser_cdp, '_read_priority_source_product_ids', side_effect=error) as read:
+                    with self.assertRaisesRegex(RuntimeError, '已停止当前账号'):
+                        _collect_priority_source_ids(MagicMock(), settings)
+                self.assertEqual(read.call_count, 1)
+
     def test_applied_experience_chip_and_commission_custom_menu_offline(self):
         chrome = Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
         if not chrome.exists():
@@ -6381,6 +6432,22 @@ class LoginPreflightBudgetTests(unittest.TestCase):
 
 class CreatorUploadLoginTests(unittest.TestCase):
     _creator_preparation_video = BrowserCdpRecoveryTests._creator_preparation_video
+
+    def test_missing_upload_control_is_explicitly_before_file_and_submission(self):
+        import itertools
+        page = MagicMock(url=browser_cdp.DOUYIN_CREATOR_UPLOAD_URL)
+        page.locator.return_value.count.return_value = 0
+        context, command, bind = self._prepare_fixture(page)
+        with patch.object(browser_cdp, '_login_page_state', return_value={'state': 'unknown'}), \
+                patch.object(browser_cdp.time, 'monotonic', side_effect=itertools.count(0, 30).__next__):
+            with self.assertRaises(browser_cdp.CreatorUploadControlMissing) as raised:
+                browser_cdp.prepare_douyin_publish(context, command)
+        self.assertIsInstance(raised.exception, browser_cdp.PublishSubmissionError)
+        self.assertEqual(raised.exception.retry_reason, 'CREATOR_UPLOAD_CONTROL_MISSING')
+        self.assertFalse(raised.exception.submission_attempted)
+        bind.assert_not_called()
+        page.locator.return_value.nth.return_value.set_input_files.assert_not_called()
+        page.close.assert_not_called()
 
     def _prepare_fixture(self, page):
         from contextlib import ExitStack

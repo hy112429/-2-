@@ -1209,6 +1209,89 @@ def hold_auto_publish_task(connection: sqlite3.Connection, task_id: int, error: 
     return {"ok": True, "id": task_id, "held": cursor.rowcount == 1}
 
 
+def page_resource_wait(connection: sqlite3.Connection, task_id: int, action: str, receipt: Dict[str, Any],
+                       event_id: int = 0) -> Dict[str, Any]:
+    outer = connection.in_transaction
+    connection.execute("SAVEPOINT page_resource_wait" if outer else "BEGIN IMMEDIATE")
+    try:
+        result = _page_resource_wait(connection, task_id, action, receipt, event_id)
+        connection.execute("RELEASE SAVEPOINT page_resource_wait") if outer else connection.commit()
+        return result
+    except Exception:
+        if outer:
+            connection.execute("ROLLBACK TO SAVEPOINT page_resource_wait")
+            connection.execute("RELEASE SAVEPOINT page_resource_wait")
+        else:
+            connection.rollback()
+        raise
+
+
+def _page_resource_wait(connection: sqlite3.Connection, task_id: int, action: str, receipt: Dict[str, Any],
+                        event_id: int) -> Dict[str, Any]:
+    """只恢复本次明确未选文件的满额检查点，不接管普通待核查记录。"""
+    if not isinstance(receipt, dict) or action not in {"hold", "check", "resume"}:
+        raise ValueError("页面资源等待回执无效")
+    row = connection.execute("SELECT * FROM publish_queue WHERE id=?", (task_id,)).fetchone()
+    event = connection.execute(
+        "SELECT id, stage, outcome, reason FROM publish_queue_events WHERE task_id=? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    identity = {"accountId": receipt.get("accountId"), "productId": receipt.get("productId"),
+                "videoPath": receipt.get("videoPath")}
+    valid = (row is not None and task_id not in {38, 39, 42} and row["status"] == "scheduled"
+             and row["auto_publish"] == 1 and identity == {
+                 "accountId": row["account_id"], "productId": row["product_id"], "videoPath": row["video_path"]})
+    if not valid or event is None:
+        return {"ok": True, "waiting": False}
+    if action == "hold":
+        if (row["platform_status"] != "uploading" or event["stage"] != "抖音上传" or event["outcome"] != "started"
+                or receipt.get("classification") != "BROWSER_PAGE_LIMIT"
+                or receipt.get("fileSelectionAttempted") is not False or receipt.get("submissionAttempted") is not False):
+            return {"ok": True, "waiting": False}
+        proof = json.dumps(identity, ensure_ascii=False, sort_keys=True)
+        connection.execute("UPDATE publish_queue SET platform_status='needs_review', platform_error=?, "
+                           "platform_updated_at=?, updated_at=? WHERE id=? AND platform_status='uploading'",
+                           ("BROWSER_PAGE_LIMIT：未选择文件，等待页面资源后自动恢复原任务", now_text(), now_text(), task_id))
+        record_publish_event(connection, task_id, "抖音上传", "page_capacity_wait", proof)
+        saved = connection.execute("SELECT MAX(id) FROM publish_queue_events WHERE task_id=?", (task_id,)).fetchone()[0]
+        return {"ok": True, "waiting": True, "eventId": saved, "id": task_id}
+    if (row["platform_status"] != "needs_review" or event["id"] != event_id
+            or event["outcome"] != "page_capacity_wait" or json.loads(event["reason"]) != identity):
+        return {"ok": True, "waiting": False}
+    allowed = _page_resource_auto_allowed(connection, row)
+    if action == "resume" and allowed:
+        connection.execute("UPDATE publish_queue SET platform_status='not_uploaded', platform_error='', "
+                           "platform_updated_at=?, updated_at=? WHERE id=? AND platform_status='needs_review'",
+                           (now_text(), now_text(), task_id))
+        record_publish_event(connection, task_id, "抖音上传", "page_capacity_resumed", "页面资源已释放，恢复原任务")
+        return {"ok": True, "waiting": False, "resumed": True, "id": task_id}
+    return {"ok": True, "waiting": True, "allowed": bool(allowed), "id": task_id}
+
+
+def _page_resource_auto_allowed(connection: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    task_id = row["id"]
+    settings = connection.execute("SELECT auto_publish_activated_at, auto_publish_queue_start_id FROM publish_settings WHERE setting_id=1").fetchone()
+    allowed = (get_auto_publish_enabled(connection) and settings is not None
+               and bool(settings["auto_publish_activated_at"]) and task_id > int(settings["auto_publish_queue_start_id"] or 0))
+    account = connection.execute("SELECT status FROM accounts WHERE id=?", (row["account_id"],)).fetchone()
+    allowed = allowed and account is not None and account["status"] == "active"
+    if row["batch_generated"]:
+        # 只承接仍属于活动批次的原商品；删除、结束、手动暂停均保留检查点。
+        batches = connection.execute(
+            "SELECT b.state, b.payload_json, a.completed_json FROM selection_run_batches b "
+            "JOIN selection_run_accounts a ON a.batch_id=b.batch_id WHERE a.account_id=?",
+            (row["account_id"],),
+        ).fetchall()
+        owners = [batch for batch in batches if any(
+            isinstance(item, dict) and item.get("publishQueueTaskId") == task_id
+            and str(item.get("productId")) == row["product_id"]
+            for item in json.loads(batch["completed_json"] or "[]"))]
+        allowed = allowed and len(owners) == 1 and owners[0]["state"] in {"in_progress", "needs_retry"}
+        if owners:
+            allowed = allowed and not json.loads(owners[0]["payload_json"]).get("manualPause", {}).get("active", False)
+    return bool(allowed)
+
+
 def isolate_upload_task(connection: sqlite3.Connection, task_id: int, reason: str, screenshot_path: str = "") -> Dict[str, Any]:
     """隔离仍处于上传准备锁定态的单项任务，避免继续重试并阻塞后续队列。"""
     row = connection.execute(
@@ -1291,6 +1374,9 @@ def start_upload(
         if not row:
             raise ValueError("队列任务不存在")
         require_active_account(connection, int(row["account_id"]))
+        last_event = connection.execute("SELECT outcome FROM publish_queue_events WHERE task_id=? ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+        if last_event and last_event["outcome"] == "page_capacity_resumed" and not _page_resource_auto_allowed(connection, row):
+            raise ValueError("页面资源恢复后任务已暂停或批次已变化，未开始上传")
         if row["status"] != "scheduled":
             raise ValueError("请先确认本地排期，再准备上传到创作者中心")
         if cart_row_retry:
@@ -2138,6 +2224,11 @@ def build_parser() -> argparse.ArgumentParser:
     auto_hold = commands.add_parser("auto-hold", help="将自动发布预检失败的任务停在待核查")
     auto_hold.add_argument("--id", type=int, required=True)
     auto_hold.add_argument("--error", required=True)
+    resource_wait = commands.add_parser("page-resource-wait", help="核对并恢复明确未选文件的页面资源等待")
+    resource_wait.add_argument("action", choices=("hold", "check", "resume"))
+    resource_wait.add_argument("--id", type=int, required=True)
+    resource_wait.add_argument("--receipt", type=json.loads, required=True)
+    resource_wait.add_argument("--event-id", type=int, default=0)
     upload_isolate = commands.add_parser("upload-isolate", help="隔离仍处于上传准备锁定态的单项发布任务")
     upload_isolate.add_argument("--id", type=int, required=True)
     upload_isolate.add_argument("--error", required=True)
@@ -2259,6 +2350,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 result = mark_speech_model_wait(connection, args.id, args.account_id, args.video_path, args.expected_status)
             elif args.command == "auto-hold":
                 result = hold_auto_publish_task(connection, args.id, args.error)
+            elif args.command == "page-resource-wait":
+                result = page_resource_wait(connection, args.id, args.action, args.receipt, args.event_id)
             elif args.command == "pre-submit-block":
                 result = finish_pre_submit_block(
                     connection, args.id, args.from_status, args.result, args.error, args.screenshot_path,

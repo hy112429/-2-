@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import ProductListPageSize, { parseProductListPageSize, useProductListPage } from './ProductListPageSize.vue'
 import ProductSummary from './ProductSummary.vue'
+import MaterialPipelineProgress from './MaterialPipelineProgress.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QianchuanOverviewView from './QianchuanOverviewView.vue'
 import QianchuanPlansView from './QianchuanPlansView.vue'
@@ -101,6 +102,7 @@ interface WorkflowPlanJob {
   schedule_state?: string
   remote_plan_id?: string
   plan_name?: string
+  creation_source?: string
   reason?: string
 }
 
@@ -114,12 +116,43 @@ interface PlanStrategy {
   delivery_start_date: string
   delivery_end_date: string
   smart_coupon: number
+  aigc_enabled?: number
+  roi_override?: number
   home_visibility: string
 }
 
 function planStrategy(plan: WorkflowPlanJob): PlanStrategy {
   if (!plan.execution_strategy_json) throw new Error('计划缺少确认所需的投放参数，请刷新后继续')
   return JSON.parse(plan.execution_strategy_json) as PlanStrategy
+}
+
+async function plansNeedBudgetConfirmation(plans: WorkflowPlanJob[], strategies: Map<number, PlanStrategy>): Promise<boolean> {
+  let manualConfirmation = false
+  const saved = new Map<number, Record<string, unknown>>()
+  const fields = ['delivery_mode', 'video_source', 'daily_budget_yuan', 'long_running', 'delivery_start_date',
+    'delivery_end_date', 'smart_coupon', 'aigc_enabled', 'home_visibility', 'roi_override', 'review_before_publish'] as const
+  const textFields = new Set<string>(['delivery_mode', 'video_source', 'delivery_start_date', 'delivery_end_date', 'home_visibility'])
+  for (const plan of plans) {
+    // 手动计划及来源不明的旧任务仍走原预算确认，不扩大为自动授权。
+    if (plan.creation_source !== 'auto') { manualConfirmation = true; continue }
+    const strategy = strategies.get(plan.id)
+    if (!strategy) throw new Error('计划缺少已锁定的投放参数，请刷新后继续')
+    let settings = saved.get(plan.qianchuan_account_id)
+    if (!settings) {
+      const result = checked(await window.api.qianchuan.planSettings(plan.qianchuan_account_id))
+      settings = result.settings as Record<string, unknown> | undefined
+      if (!settings || settings.qianchuan_account_id !== plan.qianchuan_account_id ||
+          ![1, true].includes(settings.enabled as number | boolean) || !settings.activated_at) {
+        throw new Error(`千川账号 ${plan.qianchuan_account_id} 尚未保存并开启自动发布，原计划已保留`)
+      }
+      saved.set(plan.qianchuan_account_id, settings)
+    }
+    if (fields.some(key => {
+      const fallback = textFields.has(key) ? '' : 0
+      return (settings![key] ?? fallback) !== (strategy[key] ?? fallback)
+    })) throw new Error(`千川账号 ${plan.qianchuan_account_id} 的自动投放配置已变化，请核对原计划后继续`)
+  }
+  return manualConfirmation
 }
 
 function describePlanStrategy(strategy: PlanStrategy): string {
@@ -201,7 +234,7 @@ interface PreviewAdvertiser {
   estimatedDailyBudget: number
 }
 const previewStates: Record<PreviewProduct['state'], string> = {
-  ready: '可投放 · 提交前确认预算',
+  ready: '可投放 · 按保存设置执行',
   material: '需准备素材',
   review: '等待素材审核',
   existing: '已有发布计划',
@@ -700,6 +733,13 @@ const overviewError = ref('')
 const overviewPlans = ref<WorkflowPlanJob[]>([])
 const overviewPublished = ref<WorkflowPlanJob[]>([])
 const overviewRuns = ref<WorkflowRun[]>([])
+const overviewUpdatedAt = ref('')
+const pipelineSummary = computed(() => ({
+  products: overviewRuns.value.length,
+  processing: overviewRuns.value.filter(run => ['enqueued', 'running', 'needs_fill', 'awaiting_upload'].includes(run.status)).length,
+  materialsReady: overviewRuns.value.filter(run => run.status === 'completed').length,
+  confirmedPlans: overviewPlans.value.filter(hasVerifiedPlan).length
+}))
 const overviewAccountNames = ref<Record<number, string>>({})
 const overviewStatuses: Record<string, string> = {
   ready: '待发布',
@@ -769,8 +809,10 @@ const overviewRows = computed(() => {
       identity: [run.productId, overviewAccountNames.value[run.accountId] || '账号 ' + run.accountId,
         run.advertiserId && '广告主 ' + run.advertiserId].filter(Boolean).join(' · '),
       state: overviewStatuses[run.status] || run.status,
-      detail: run.reason || '',
-      metrics: '素材 ' + (run.assetIds?.length ?? 0) + ' 条 · 上传任务 ' + (run.uploadJobIds?.length ?? 0) + ' 条'
+      detail: [run.reason, run.cartDownload?.error,
+        run.cartDownload?.nextRetryAt && '下次补素材 ' + run.cartDownload.nextRetryAt.replace('T', ' ')].filter(Boolean).join('；'),
+      metrics: (run.cartDownload ? '已下载 ' + run.cartDownload.uniqueCount + ' 条 · ' : '') +
+        '可用素材 ' + (run.assetIds?.length ?? 0) + ' 条 · 上传任务 ' + (run.uploadJobIds?.length ?? 0) + ' 条'
     })
   }
   return items
@@ -812,6 +854,7 @@ async function loadOverview(): Promise<void> {
     overviewPlans.value = loadedPlans
     overviewPublished.value = loadedPlans.filter(hasVerifiedPlan)
     overviewRuns.value = loadedRuns
+    overviewUpdatedAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
   } catch (error) {
     overviewError.value = error instanceof Error ? error.message : String(error)
   } finally {
@@ -1202,12 +1245,16 @@ async function runWorkflow(queueId?: number, onlyPendingPlans = false): Promise<
           return `${binding?.account_name} / 广告主 ${job.advertiser_id} · ${product} · ${describePlanStrategy(strategy)}`
         }).join('\n')
         workflowProgress.value = '正在确认千川投放设置…'
-        if (!window.confirm(`本轮拟提交以下商品：\n\n${summary}\n\n确认后，符合条件的商品将在千川提交并启动付费投放。现在执行？`)) {
+        const needsBudgetConfirmation = await plansNeedBudgetConfirmation(plans, strategies)
+        if (workflowViewClosed) return
+        if (needsBudgetConfirmation && !window.confirm(`本轮拟提交以下商品：\n\n${summary}\n\n确认后，符合条件的商品将在千川提交并启动付费投放。现在执行？`)) {
           workflowProgress.value = ''
           workflowMessage.value = `已保留 ${plans.length} 个待发布计划，已暂停在预算确认前。`
           return
         }
+        workflowProgress.value = needsBudgetConfirmation ? '本轮预算已确认，正在执行…' : '已核对保存的自动投放设置，正在直接执行…'
         for (const plan of plans) {
+          if (workflowViewClosed) return
           attemptedPlanIds.add(plan.id)
           const strategy = strategies.get(plan.id)
           const binding = bindings.find((item) => item.account_id === plan.account_id &&
@@ -1221,6 +1268,7 @@ async function runWorkflow(queueId?: number, onlyPendingPlans = false): Promise<
             setExecutionProduct(plan.publish_queue_id, 'publish', 'blocked', reason)
             continue
           }
+          if (workflowViewClosed) return
           setExecutionProduct(plan.publish_queue_id, 'publish', 'running', '正在提交并回读千川计划')
           workflowProgress.value = `正在为 ${binding.account_name} 发布 ${plan.product_name || plan.product_id}…`
           const result = await window.api.qianchuan.runPlan(
@@ -1403,11 +1451,17 @@ useAppRefresh(async () => {
     workflowView.value === 'execution' ? loadOverview() : Promise.resolve()
   ])
 })
+let overviewRefreshTimer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   void refreshBindingGate()
   void loadExecutionSettings()
+  void loadOverview()
+  overviewRefreshTimer = setInterval(() => {
+    if (!workflowBusy.value && document.visibilityState === 'visible') void loadOverview()
+  }, 30_000)
 })
 onBeforeUnmount(() => {
+  if (overviewRefreshTimer) clearInterval(overviewRefreshTimer)
   workflowViewClosed = true
   finishWorkflowLoginWait(false)
 })
@@ -1441,6 +1495,13 @@ onBeforeUnmount(() => {
       </div>
     </header>
 
+    <MaterialPipelineProgress />
+    <p v-if="overviewUpdatedAt" class="workflow-intro" role="status">
+      本机千川记录：{{ pipelineSummary.products }} 个商品 · 素材处理中 {{ pipelineSummary.processing }} ·
+      素材备齐 {{ pipelineSummary.materialsReady }} · 已核验计划 {{ pipelineSummary.confirmedPlans }}。
+      更新于 {{ overviewUpdatedAt }}；素材备齐不代表计划已发布，自动计划按已保存并开启的预算设置执行。
+    </p>
+    <p v-if="overviewError" class="workflow-intro" role="alert">进度读取失败：{{ overviewError }}</p>
     <div class="workflow-actions workflow-views" role="group" aria-label="千川投放流程">
       <button class="btn" type="button" :aria-pressed="workflowView === 'plans'" :disabled="workflowBusy || planActionBusy"
         data-workspace-section-trigger="qc-plan-list" data-workspace-section-stage="0"
@@ -1471,7 +1532,7 @@ onBeforeUnmount(() => {
         @keydown.esc.window.stop="closeSettingsDialog"
       >
         <header class="qc-settings-dialog-head">
-          <div><h2 id="qc-settings-title">千川投放设置</h2><p>保存账号、广告主和预算后可重复使用；提交计划前仍需确认本轮投放预算。</p></div>
+          <div><h2 id="qc-settings-title">千川投放设置</h2><p>保存账号、广告主和预算并开启自动发布后直接执行；配置变化时停止，手动计划仍需确认预算。不会自动开启佣金直投。</p></div>
           <button class="qc-settings-close" type="button" aria-label="关闭发布设置" @click="closeSettingsDialog">×</button>
         </header>
         <nav class="qc-settings-tabs" aria-label="千川发布设置分组">

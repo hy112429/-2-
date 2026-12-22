@@ -1486,5 +1486,196 @@ class SelectionCandidateFilterTests(unittest.TestCase):
                 connection.close()
 
 
+class SquarePoolResumeTests(unittest.TestCase):
+    def run_round(self, settings, failure=None):
+        from contextlib import ExitStack
+
+        page = MagicMock()
+        page.url = browser_cdp.BAIYING_SELECTION_SQUARE_SOURCE[1]
+        seen = []
+        self.scroll_settings = []
+
+        def collect(_page, query_settings, **_kwargs):
+            seen.append(query_settings)
+            if failure:
+                raise RuntimeError(failure)
+            return {"candidates": []}
+
+        def scroll(_page, query_settings, _known_ids, **_kwargs):
+            self.scroll_settings.append(query_settings)
+            return [], [{"scrollTop": query_settings.get("_candidatePoolScrollPosition", 0)}], False
+
+        with ExitStack() as stack:
+            for name, value in {
+                "_visible_baiying_prompt": ("", ""),
+                "_allowed_paths_for_requested_category": [("1", "101"), ("1", "102"), ("1", "103")],
+                "_page_applied_filter_signature": "",
+                "_get_cached_material_list": {"data": {"summary_promotions": []}},
+            }.items():
+                stack.enter_context(patch.object(browser_cdp, name, return_value=value))
+            stack.enter_context(patch.object(browser_cdp, "_scroll_selection_square_rows", side_effect=scroll))
+            stack.enter_context(patch.object(browser_cdp, "_apply_one_category_and_collect_candidates", side_effect=collect))
+            rows, result = browser_cdp._collect_selection_square_rows_impl(page, settings)
+        return seen, rows, result
+
+    def settings(self):
+        return {
+            "_quotaCategoryPath": ["1"], "_candidatePoolSlowCollection": True,
+            "_sourceCategoryTabOffsets": {"selectionSquare": 0},
+            "categoryTree": [{"id": "1", "children": [
+                {"id": str(i), "children": [{"id": str(i + 200)}]} for i in range(101, 104)
+            ]}],
+            "filters": {"product": {"商家体验分": ["80分以上"]}},
+            "thresholds": {"commissionRate": 10},
+        }
+
+    def test_old_expanded_quota_checkpoint_advances_without_rotation_marker(self):
+        settings = self.settings()
+        seen_ids = []
+        for expected_offset in (1, 2, 3):
+            seen, rows, result = self.run_round(settings)
+            seen_ids.append(seen[0]["categorySelection"]["level2"][0])
+            self.assertEqual(rows, [])
+            self.assertEqual(result["categoryTabNextOffset"], expected_offset)
+            self.assertEqual(seen[0]["filters"], settings["filters"])
+            self.assertEqual(seen[0]["_platformCommissionRateBounds"], [10.0, None])
+            settings["_sourceCategoryTabOffsets"]["selectionSquare"] = result["categoryTabNextOffset"]
+        self.assertEqual(seen_ids, ["101", "102", "103"])
+        self.assertFalse(result["sourceReadLimitReached"])
+
+    def test_square_failure_keeps_cursor_and_exposes_actual_reason(self):
+        settings = self.settings()
+        settings["_sourceCategoryTabOffsets"]["selectionSquare"] = 1
+        seen, rows, result = self.run_round(settings, "类目控件重绘，筛选未确认")
+        self.assertEqual(seen[0]["categorySelection"]["level2"], ["102"])
+        self.assertEqual(rows, [])
+        self.assertEqual(result["categoryTabNextOffset"], 1)
+        self.assertIn("类目控件重绘", result["readError"])
+        # 恢复后只处理原失败类目，成功的上一类目不重放。
+        _, _, recovered = self.run_round(settings)
+        self.assertEqual(recovered["categoryTabNextOffset"], 2)
+        self.assertEqual(recovered["readError"], "")
+
+    def test_square_login_and_rate_limit_still_propagate(self):
+        for reason in ("需要重新登录", "验证码验证 required", "HTTP 429 too many requests"):
+            with self.subTest(reason=reason), self.assertRaises(RuntimeError):
+                self.run_round(self.settings(), reason)
+
+    def test_resumed_category_uses_its_own_scroll_position(self):
+        settings = self.settings()
+        settings["_sourceCategoryTabOffsets"]["selectionSquare"] = 1
+        settings["_candidatePoolScrollPositions"] = {
+            "selectionSquare:1/101": 400, "selectionSquare:1/102": 900, "selectionSquare": 200,
+        }
+        _, _, result = self.run_round(settings)
+        self.assertEqual(self.scroll_settings[0]["_candidatePoolScrollPosition"], 900)
+        self.assertEqual(result["scrollPositions"], {"selectionSquare:1/102": 900})
+        self.assertEqual(result["categoryTabNextOffset"], 2)
+
+    def test_existing_checkpoint_format_keeps_scroll_map_after_reopening_database(self):
+        import json
+
+        rules = [{"id": "square", "sourceKey": "selectionSquare", "categoryPath": ["1"], "target": 3}]
+        settings = {**self.settings(), "candidatePoolTarget": 3, "candidateCollectorAccountIds": [4],
+                    "candidatePoolMode": "quota", "candidatePoolQuotas": rules}
+        positions = {"selectionSquare:1/101": 400, "selectionSquare:1/102": 900}
+        source_state = {"autoResumeAllowed": False, "collectors": {"4": {
+            "tabOffsets": {"selectionSquare": 1}, "scrollPositions": positions,
+            "ruleStates": {"square": {"categoryTabOffset": 1, "scrollPosition": 900}},
+        }}}
+        with TemporaryDirectory() as folder:
+            db_path = Path(folder) / "checkpoint.db"
+            with closing(selection_recovery.connect(db_path)) as connection:
+                selection_recovery.create_batch(connection, "resume", {
+                    "accounts": [{"id": 4, "name": "隔离采集"}], "settingsSnapshot": settings,
+                })
+                saved = selection_recovery.save_candidate_pool(connection, "resume", {
+                    "mode": "quota", "quotaRules": rules,
+                    "target": 3, "collectorAccountIds": [4], "collectorAccountId": 4,
+                    "filterFingerprint": "v2:isolated-resume", "capturedAt": datetime.now(timezone.utc).isoformat(),
+                    "sourceState": source_state, "rows": [],
+                })
+                self.assertEqual(saved["status"], "collecting")
+            with closing(selection_recovery.connect(db_path)) as connection:
+                payload = json.loads(connection.execute(
+                    "SELECT payload_json FROM selection_run_batches WHERE batch_id=?", ("resume",)
+                ).fetchone()[0])
+            restored = payload["candidatePool"]["sourceState"]
+            self.assertFalse(restored["autoResumeAllowed"])
+            self.assertEqual(restored["collectors"]["4"]["scrollPositions"], positions)
+            self.assertEqual(restored["collectors"]["4"]["ruleStates"]["square"]["categoryTabOffset"], 1)
+
+
+class RankFilterDomTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        cls.playwright = sync_playwright().start()
+        cls.browser = cls.playwright.chromium.launch(channel="chrome", headless=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.browser.close()
+        cls.playwright.stop()
+
+    def setUp(self):
+        self.context = self.browser.new_context()
+        self.context.route('**/*', lambda route: route.abort())
+        self.addCleanup(self.context.close)
+        self.page = self.context.new_page()
+        self.settings = {"sources": {"rankBoard": "爆款榜", "rankPeriod": "实时", "rankCarrier": "不限载体"}}
+
+    def render(self, before='', extra_period='', period=None):
+        period = period if period is not None else '<button id="realtime" aria-selected="true">实时</button><button>昨日</button><button>近7日</button>'
+        self.page.set_content(f"""{before}<main>
+          <div id='board'><button aria-selected='true'>爆款榜</button><button>趋势榜</button></div>
+          <div id='period'>{period}</div>
+          <div id='carrier'><button aria-selected='true'>不限体裁</button><button>短视频</button></div>
+          {extra_period}</main><script>window.clicks=[];
+          document.querySelectorAll('button').forEach(b=>b.addEventListener('click',()=>{{
+            window.clicks.push(b.id||b.textContent); b.parentElement.querySelectorAll('button')
+            .forEach(n=>n.setAttribute('aria-selected',String(n===b))); }}));</script>""")
+
+    def test_visible_navigation_duplicate_does_not_block_real_period_control(self):
+        self.render(before='<aside><button id="unrelated" aria-selected="true">实时</button></aside>')
+        selected = browser_cdp._select_rank_source_options(self.page, self.settings)
+        self.assertEqual(selected, self.settings['sources'])
+        self.assertEqual(self.page.evaluate('window.clicks'), [])
+
+    def test_hidden_first_board_and_period_duplicates_are_ignored(self):
+        self.render(before='<div hidden><button>爆款榜</button><button>实时</button></div>')
+        self.assertEqual(browser_cdp._select_rank_source_options(self.page, self.settings)['rankPeriod'], '实时')
+
+    def test_click_and_selected_readback_stay_in_the_filter_group(self):
+        self.render(before='<aside><button aria-selected="true">实时</button></aside>', period=
+            '<button id="realtime">实时</button><button aria-selected="true">昨日</button><button>近7日</button>')
+        self.assertEqual(browser_cdp._select_rank_source_options(self.page, self.settings)['rankPeriod'], '实时')
+        self.assertEqual(self.page.evaluate('window.clicks'), ['realtime'])
+
+    def test_two_visible_period_groups_remain_ambiguous_and_are_not_clicked(self):
+        self.render(extra_period='<section><button>实时</button><button>昨日</button></section>')
+        with self.assertRaisesRegex(browser_cdp.RankSourceOptionsUnavailable, '可见筛选组 2 个'):
+            browser_cdp._select_rank_source_options(self.page, self.settings)
+        self.assertEqual(self.page.evaluate('window.clicks'), [])
+
+    def test_missing_realtime_reports_zero_without_replacing_it_with_yesterday(self):
+        self.render(period='<button aria-selected="true">昨日</button><button>近7日</button>')
+        with self.assertRaisesRegex(browser_cdp.RankSourceOptionsUnavailable, '可见匹配 0 个'):
+            browser_cdp._select_rank_source_options(self.page, self.settings)
+        self.assertEqual(self.page.evaluate('window.clicks'), [])
+
+    def test_delayed_period_control_waits_without_reclicking_the_board(self):
+        self.render(period='<button id="realtime" hidden aria-selected="true">实时</button><button>昨日</button><button>近7日</button>')
+        self.page.evaluate("setTimeout(()=>document.querySelector('#realtime').hidden=false,250)")
+        self.assertEqual(browser_cdp._select_rank_source_options(self.page, self.settings)['rankPeriod'], '实时')
+        self.assertEqual(self.page.evaluate('window.clicks'), [])
+
+    def test_obstruction_does_not_advance_into_the_wrong_filter(self):
+        self.render(period='<button id="realtime" disabled>实时</button><button aria-selected="true">昨日</button>')
+        with patch('playwright.sync_api.Locator.click', side_effect=browser_cdp.PlaywrightTimeoutError('covered')):
+            with self.assertRaisesRegex(browser_cdp.RankSourceOptionsUnavailable, '控件未能选中'):
+                browser_cdp._select_rank_source_options(self.page, self.settings)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -625,6 +625,7 @@ const candidatePoolProgress = ref<CandidatePoolProgressState | null>(null)
 const batchProgressPhase = ref<'pool' | 'account'>('pool')
 const selectionWorkflowMode = ref<'pool' | 'selection'>('selection')
 const candidatePoolNextReadAt = ref<number | null>(null)
+const candidatePoolResumeStatus = ref('')
 const CANDIDATE_POOL_READ_INTERVAL_MS = 10_000
 let candidatePoolLastReadFinishedAt = 0
 const liveAccountCheckpoints = ref<Record<number, ReturnType<typeof summarizeAccountCheckpoint>>>({})
@@ -2119,6 +2120,7 @@ function clearAutoResumeTimer(): void {
 function clearCandidatePoolResumeTimer(): void {
   if (candidatePoolResumeTimer !== null) window.clearTimeout(candidatePoolResumeTimer)
   candidatePoolResumeTimer = null
+  candidatePoolResumeStatus.value = ''
 }
 
 function clearSelectionRefillTimer(): void {
@@ -2133,6 +2135,33 @@ function freshPublishRecoveryBlock(batch: Pick<SelectionRecoveryBatch, 'accounts
     const error = String(account.error ?? '')
     return error.startsWith('CREATOR_FRESH_CHECKPOINT_FAILED：') || error.includes('账号浏览器关闭失败：')
   })?.error ?? ''
+}
+
+const resourceRecoveryQueues = new Map<number, { batchId: string; accountId: number; ready: boolean }>()
+
+async function resumeResourceWaitingSelection(): Promise<void> {
+  if (busy.value || selectionViewUnmounted || props.dialogOnly || manualPausePending() || loginPreflight.value) return
+  const pending = [...resourceRecoveryQueues.entries()].find(([, value]) => value.ready)
+  if (!pending) return
+  const [queueId, waiting] = pending
+  const loaded = await runRecovery(['batch', 'latest'])
+  const batch = loaded.batch as SelectionRecoveryBatch | null
+  if (busy.value || selectionViewUnmounted || manualPausePending() || loginPreflight.value ||
+      resourceRecoveryQueues.get(queueId) !== waiting) return
+  if (!batch || batch.batchId !== waiting.batchId || sessionSelectionBatchId !== waiting.batchId ||
+      recoveryBatch.value?.batchId !== waiting.batchId) { resourceRecoveryQueues.delete(queueId); return }
+  const account = batch.accounts.find((item) => item.accountId === waiting.accountId)
+  if (batch.state !== 'needs_retry' || batchIsManuallyPaused(batch) || freshPublishRecoveryBlock(batch) ||
+      !account || account.state !== 'needs_retry' || !account.error.startsWith('BROWSER_PAGE_LIMIT：') ||
+      !account.completed?.some((item) => item.publishQueueTaskId === queueId)) return
+  resourceRecoveryQueues.delete(queueId)
+  recoveryBatch.value = batch
+  recoverySelectionBatchId.value = batch.batchId
+  recoverySelectedAccountIds.value = [account.accountId]
+  automaticRefillBatchId = batch.batchId
+  automaticRefillAccountId = account.accountId
+  notice.value = '原发布任务已恢复成功，正在从原账号检查点继续。'
+  await startSelection()
 }
 
 function scheduleSelectionRefill(batch: SelectionRecoveryBatch | null): void {
@@ -2323,17 +2352,33 @@ async function canResumePendingCandidatePool(batch: SelectionRecoveryBatch, pool
 }
 
 function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchCandidatePool, allowReadyAfterCooldown = false): void {
+  // 旧回调不能清掉新批次的定时器；未满池的原批次也可从“继续选品”入口接回准备阶段。
+  if (selectionViewUnmounted || batch.batchId !== sessionSelectionBatchId ||
+      recoveryBatch.value?.batchId !== batch.batchId || props.dialogOnly) return
+  const preparingInitialPool = pool.status === 'collecting' && !hasStartedSelectionConsumer(batch)
+  if (selectionWorkflowMode.value !== 'pool' && !preparingInitialPool) return
   clearCandidatePoolResumeTimer()
-  if (selectionWorkflowMode.value !== 'pool') return
+  if (manualPauseRequested.value || batchIsManuallyPaused(batch)) {
+    candidatePoolResumeStatus.value = '已手动暂停，候选和进度已保留；不会自动续采。'
+    return
+  }
+  if (loginPreflight.value) {
+    candidatePoolResumeStatus.value = '等待登录状态确认或安全验证，候选已保留；处理完成后继续。'
+    return
+  }
+  if (pool.sourceState.autoResumeAllowed === false || freshPublishRecoveryBlock(batch)) {
+    candidatePoolResumeStatus.value = '自动续采暂未安排：采集状态或检查点需要人工处理，请查看本轮来源日志。'
+    return
+  }
   const readyAccountRecovery = hasStaleReadyPoolAccount(batch, pool)
   const rateLimitDeadline = candidatePoolRateLimitDeadline(pool)
-  if (batch.batchId !== sessionSelectionBatchId || props.dialogOnly || manualPauseRequested.value ||
-      batchIsManuallyPaused(batch) || batch.state !== 'needs_retry' ||
-      !batch.accounts.some((item) => item.state === 'queued' ||
-        (item.state === 'needs_retry' && !Number(item.sourcePoolState?.refillRound ?? 0) && !requiresManualAccountRecovery(item))) ||
-      freshPublishRecoveryBlock(batch) ||
-      (pool.status !== 'collecting' && !readyAccountRecovery && !allowReadyAfterCooldown) ||
-      pool.sourceState.autoResumeAllowed === false) return
+  if (batch.state !== 'needs_retry' ||
+      (pool.status !== 'collecting' && !readyAccountRecovery && !allowReadyAfterCooldown)) return
+  if (!batch.accounts.some((item) => item.state === 'queued' ||
+      (item.state === 'needs_retry' && !Number(item.sourcePoolState?.refillRound ?? 0) && !requiresManualAccountRecovery(item)))) {
+    candidatePoolResumeStatus.value = '当前账号均已完成或需要人工处理，未启动自动续采。'
+    return
+  }
   const waitingForLogin = candidatePoolLoginWaitBatchId === batch.batchId
   const retryTimes = Object.values(pool.sourceState?.collectors ?? {}).flatMap((collector) => {
     const collectorRetry = collector.nextRetryAt ? Date.parse(collector.nextRetryAt) : NaN
@@ -2346,10 +2391,16 @@ function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchC
     readyAccountRecovery || allowReadyAfterCooldown ? Date.now() + 5_000 :
       retryTimes.length ? Math.min(...retryTimes) : Date.now() + (waitingForLogin ? 30_000 : CANDIDATE_POOL_READ_INTERVAL_MS)
   const delayMs = Math.max(5_000, Math.min(30 * 60_000, retryAt - Date.now()))
-  candidatePoolResumeTimer = window.setTimeout(() => {
+  candidatePoolResumeStatus.value = `已保存 ${pool.rows.length}/${pool.target} 件；下次自动续采 ${new Date(Date.now() + delayMs).toLocaleTimeString()}，无需每轮点击继续。`
+  const resumeTimer = window.setTimeout(() => {
+    if (candidatePoolResumeTimer !== resumeTimer) return
     candidatePoolResumeTimer = null
+    candidatePoolResumeStatus.value = ''
     if (selectionViewUnmounted || recoveryBatch.value?.batchId !== batch.batchId) return
-    if (loginPreflight.value) return
+    if (loginPreflight.value) {
+      scheduleCandidatePoolResume(batch, pool, allowReadyAfterCooldown)
+      return
+    }
     if (busy.value || selectionCooldownRemaining.value > 0) {
       scheduleCandidatePoolResume(batch, pool, allowReadyAfterCooldown)
       return
@@ -2357,16 +2408,26 @@ function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchC
     void (async () => {
       const latest = (await runRecovery(['batch', 'latest'])).batch as SelectionRecoveryBatch | null
       const latestPool = latest?.payload.candidatePool as BatchCandidatePool | undefined
-      if (!latest || latest.batchId !== batch.batchId || latest.state !== 'needs_retry' ||
-          batchIsManuallyPaused(latest) || manualPauseRequested.value ||
-          !latestPool || latestPool.sourceState.autoResumeAllowed === false ||
+      if (!latest || latest.batchId !== batch.batchId || recoveryBatch.value?.batchId !== batch.batchId ||
+          latest.state !== 'needs_retry' || !latestPool ||
           (latestPool.status !== 'collecting' && !hasStaleReadyPoolAccount(latest, latestPool) &&
             !allowReadyAfterCooldown)) return
+      if (batchIsManuallyPaused(latest) || manualPauseRequested.value ||
+          latestPool.sourceState.autoResumeAllowed === false || loginPreflight.value || freshPublishRecoveryBlock(latest)) {
+        scheduleCandidatePoolResume(latest, latestPool, allowReadyAfterCooldown)
+        return
+      }
+      if (selectionWorkflowMode.value !== 'pool' &&
+          !(latestPool.status === 'collecting' && !hasStartedSelectionConsumer(latest))) return
       if (candidatePoolRateLimitDeadline(latestPool) > Date.now()) {
         scheduleCandidatePoolResume(latest, latestPool, allowReadyAfterCooldown)
         return
       }
-      if (latestPool.status === 'collecting' && !await canResumePendingCandidatePool(latest, latestPool)) return
+      if (latestPool.status === 'collecting' && !await canResumePendingCandidatePool(latest, latestPool)) {
+        candidatePoolResumeStatus.value = '自动续采条件尚未确认，候选已保留；请查看本轮来源日志。'
+        return
+      }
+      if (latestPool.status === 'collecting' && !hasStartedSelectionConsumer(latest)) selectionWorkflowMode.value = 'pool'
       if (latestPool.status === 'collecting' && loginLostCollectorBatchId.value === latest.batchId && loginLostCollectorIds.size) {
         const canProbe = () => !selectionViewUnmounted && selectionWorkflowMode.value === 'pool' &&
           recoveryBatch.value?.batchId === latest.batchId && recoveryBatch.value.state === 'needs_retry' &&
@@ -2374,11 +2435,11 @@ function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchC
           !manualPauseRequested.value && !loginPreflight.value && !busy.value &&
           selectionCooldownRemaining.value <= 0 && candidatePoolRateLimitDeadline(latestPool) <= Date.now() &&
           !freshPublishRecoveryBlock(latest)
-        if (!canProbe()) return
+        if (!canProbe()) { scheduleCandidatePoolResume(latest, latestPool, allowReadyAfterCooldown); return }
         const access = await loadCandidatePoolCollectorAccess(latest, latestPool.collectorAccountIds, false)
         const ids = candidateCollectorsAwaitingLogin(latest, latestPool, access.loginLostIds())
         const recovered = await recheckCandidateCollectorLogin(latest, ids, access.markReady, canProbe)
-        if (!canProbe()) return
+        if (!canProbe()) { scheduleCandidatePoolResume(latest, latestPool, allowReadyAfterCooldown); return }
         if (waitingForLogin && !recovered && ids.length) {
           scheduleCandidatePoolResume(latest, latestPool, allowReadyAfterCooldown)
           return
@@ -2388,7 +2449,10 @@ function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchC
         .filter((item) => item.state === 'queued' || (item.state === 'needs_retry' &&
           !Number(item.sourcePoolState?.refillRound ?? 0) && !requiresManualAccountRecovery(item)))
         .map((item) => item.accountId)
-      if (!pendingIds.length) return
+      if (!pendingIds.length) {
+        candidatePoolResumeStatus.value = '当前账号均已完成或需要人工处理，未启动自动续采。'
+        return
+      }
       recoveryBatch.value = latest
       showSavedPoolCheckpoint(latest)
       recoverySelectionBatchId.value = latest.batchId
@@ -2408,6 +2472,7 @@ function scheduleCandidatePoolResume(batch: SelectionRecoveryBatch, pool: BatchC
       scheduleCandidatePoolResume(batch, pool, allowReadyAfterCooldown)
     })
   }, delayMs)
+  candidatePoolResumeTimer = resumeTimer
 }
 
 function cooldownAutoResumeDecision(intent: CooldownAutoResumeIntent) {
@@ -4668,6 +4733,25 @@ function isCollectorLoginLost(id: number): boolean {
     ['in_progress', 'needs_retry'].includes(recoveryBatch.value?.state ?? '') && loginLostCollectorIds.has(id)
 }
 
+function updateCandidateSourceScrollPositions(
+  collector: BatchCandidatePool['sourceState']['collectors'][string], results: PrioritySourceReadResult[]
+): void {
+  collector.scrollPositions ??= {}
+  for (const result of results) {
+    const positions = { ...result.scrollPositions }
+    const rawPosition = typeof result.scrollPosition === 'object'
+      ? result.scrollPosition?.top : result.scrollPosition
+    if (positions[result.sourceKey] === undefined && typeof rawPosition === 'number') {
+      positions[result.sourceKey] = rawPosition
+    }
+    for (const [key, position] of Object.entries(positions)) {
+      if (typeof position === 'number' && Number.isFinite(position) && position >= 0) {
+        collector.scrollPositions[key] = position
+      }
+    }
+  }
+}
+
 async function readBatchCandidateList(
   batchId: string, sourceKey: string, repeatCount: number,
   params: Parameters<typeof window.api.browser.runBaiyingSelection>[0],
@@ -4749,7 +4833,7 @@ async function collectBatchCandidatePoolByQuota(
   contexts: Map<number, AccountRunContext>,
   canUseSavedPool: () => Promise<boolean>,
   collectorAccess: Awaited<ReturnType<typeof loadCandidatePoolCollectorAccess>>
-): Promise<{ batch: SelectionRecoveryBatch; pool: BatchCandidatePool; ready: boolean; autoResumeAllowed?: boolean; collectorWait?: string }> {
+): Promise<{ batch: SelectionRecoveryBatch; pool: BatchCandidatePool; ready: boolean; autoResumeAllowed?: boolean; collectorWait?: string; readWarning?: string }> {
   const snapshot = batch.payload.settingsSnapshot as Record<string, unknown>
   const rules = snapshot.candidatePoolQuotas as CandidatePoolQuotaRule[]
   const categoryStartIndex = savedCategoryStartIndex(batch)
@@ -4982,6 +5066,9 @@ async function collectBatchCandidatePoolByQuota(
                   Math.ceil((effectiveTargets.get(rule.id) ?? rule.target) / 20)
                 )),
                 _candidatePoolScrollPosition: state.scrollPosition ?? 0,
+                _candidatePoolScrollPositions: {
+                  ...collectorState.scrollPositions, [rule.sourceKey]: state.scrollPosition ?? 0
+                },
                 _candidatePoolPreferredProductIds: eligiblePreferredIds,
                 _listCollectorId: collectorId, _pendingListRows: pendingListRows.filter((item) => item.collectedByAccountId === collectorId),
                 _categoryDetailSkipIds: state.detailAttemptedIds ?? [],
@@ -5081,6 +5168,9 @@ async function collectBatchCandidatePoolByQuota(
               throw new CandidatePoolCollectionStop(collectorStopReason, keepCollectorPage ? collectorId : undefined)
             }
             const sourceFailed = sourceResult?.status === 'skipped' || Boolean(sourceResult?.readError)
+            if (!verification?.hasMore && sourceResult) {
+              updateCandidateSourceScrollPositions(collectorState, [sourceResult])
+            }
             if (!verification?.hasMore && sourceResult?.scrollPosition && typeof sourceResult.scrollPosition === 'object') {
               const position = Number(sourceResult.scrollPosition.top)
               if (Number.isFinite(position) && position >= 0) state.scrollPosition = position
@@ -5127,6 +5217,7 @@ async function collectBatchCandidatePoolByQuota(
             }
             state.samePoolCount = newlyAssignedCount || reassignedCount ? 0 : state.samePoolCount + 1
             if (sourceFailed) {
+              lastError = `${formatQuotaRule(rule)} 本轮未能读取：${safeCandidateCollectorErrorDetail(sourceResult?.readError || sourceResult?.detail || '来源读取未完成')}`
               state.exhausted = false
               state.nextRetryAt = schedule.defer(entry.item) ? undefined : new Date(Date.now() + 5 * 60_000).toISOString()
             } else if (!deferredAtEnd && (newlyAssignedCount || reassignedCount || offsetAdvanced || verification?.hasMore)) {
@@ -5249,7 +5340,7 @@ async function collectBatchCandidatePoolByQuota(
               sourceState.autoResumeAllowed = false
               keepCollectorPage = true
             }
-            lastError = String(classification || 'COLLECTOR_READ_FAILED')
+            lastError = `${formatQuotaRule(rule)} 本轮未能读取：${classification || 'COLLECTOR_READ_FAILED'}；${safeCandidateCollectorErrorDetail(rawError)}`
             await runRecovery(['log', 'append', '--batch-id', batch.batchId, '--account-id', '0'], {
               stage: '候选池采集', code: 'WARNING_CANDIDATE_POOL_QUOTA_READ',
               message: `${formatQuotaRule(rule)} 本轮未能读取。`,
@@ -5344,7 +5435,7 @@ async function collectBatchCandidatePoolByQuota(
       detail: collectorWait || lastError || '已保存逐行配额及商品 ID；等待来源产生可核实的新商品。'
     })
     const updated = await runRecovery(['batch', 'update', '--batch-id', batch.batchId, '--state', 'needs_retry'])
-    return { batch: updated.batch as SelectionRecoveryBatch, pool, ready: false, collectorWait }
+    return { batch: updated.batch as SelectionRecoveryBatch, pool, ready: false, collectorWait, readWarning: lastError }
   }
   if (currentBatch.state === 'needs_retry') {
     const updated = await runRecovery(['batch', 'update', '--batch-id', batch.batchId, '--state', 'in_progress'])
@@ -5358,7 +5449,7 @@ async function collectBatchCandidatePool(
   contexts: Map<number, AccountRunContext>,
   canUseSavedPool: () => Promise<boolean>,
   recheckBlockedCollectors: boolean
-): Promise<{ batch: SelectionRecoveryBatch; pool: BatchCandidatePool; ready: boolean; autoResumeAllowed?: boolean; collectorWait?: string }> {
+): Promise<{ batch: SelectionRecoveryBatch; pool: BatchCandidatePool; ready: boolean; autoResumeAllowed?: boolean; collectorWait?: string; readWarning?: string }> {
   const snapshot = batch.payload.settingsSnapshot as Record<string, unknown> | undefined
   if (snapshot && !batch.payload.candidatePool && batch.payload.candidatePoolReuseBatchId) {
     const selectedSourceBatchId = String(batch.payload.candidatePoolReuseBatchId ?? '')
@@ -5624,21 +5715,7 @@ async function collectBatchCandidatePool(
             throw new CandidatePoolCollectionStop(collectorStopReason, keepCollectorPage ? collectorId : undefined)
           }
           const sourceFailed = currentSourceResult?.status === 'skipped' || Boolean(currentSourceResult?.readError)
-          collectorState.scrollPositions ??= {}
-          for (const result of verification?.hasMore ? [] : results) {
-            if (result.scrollPositions && typeof result.scrollPositions === 'object') {
-              for (const [key, value] of Object.entries(result.scrollPositions)) {
-                const position = Number(value)
-                if (Number.isFinite(position) && position >= 0) collectorState.scrollPositions[key] = position
-              }
-            }
-            const rawPosition = result.scrollPosition && typeof result.scrollPosition === 'object'
-              ? result.scrollPosition.top : result.scrollPosition
-            const position = Number(rawPosition)
-            if (Number.isFinite(position) && position >= 0 && collectorState.scrollPositions[result.sourceKey] === undefined) {
-              collectorState.scrollPositions[result.sourceKey] = position
-            }
-          }
+          if (!verification?.hasMore) updateCandidateSourceScrollPositions(collectorState, results)
           const sourceSummary = results.map((result) => {
             if (result.status === 'disabled') return `${result.label}关闭`
             const failureDetail = result.readError || result.detail || result.sourceOutcome || result.pageListDiagnosis
@@ -5686,7 +5763,10 @@ async function collectBatchCandidatePool(
             priorOffsets !== JSON.stringify(collectorState.tabOffsets)
           collectorState.samePoolCount = sourceAdvanced ? 0 : collectorState.samePoolCount + 1
           if (sourceAdvanced) collectorState.nextRetryAt = undefined
-          if (sourceFailed) schedule.defer(sourceKey)
+          if (sourceFailed) {
+            lastError = `${localPoolSourceLabels[sourceKey]} 本轮未能读取：${safeCandidateCollectorErrorDetail(currentSourceResult?.readError || currentSourceResult?.detail || '来源读取未完成')}`
+            schedule.defer(sourceKey)
+          }
           if (!sourceAdvanced || sourceFailed ||
               (!verification?.hasMore && Number(currentSourceResult?.categoryTabTotal ?? 0) > 0 &&
                Number(currentSourceResult?.categoryTabNextOffset ?? 0) >= Number(currentSourceResult?.categoryTabTotal) &&
@@ -5735,7 +5815,7 @@ async function collectBatchCandidatePool(
             await savePool([], collectorId)
             break
           }
-          lastError = hotSpotPageClosed ? 'HOTSPOT_SOURCE_PAGE_CLOSED' : classification || 'COLLECTOR_READ_FAILED'
+          lastError = `${localPoolSourceLabels[sourceKey]} 本轮未能读取：${hotSpotPageClosed ? 'HOTSPOT_SOURCE_PAGE_CLOSED' : classification || 'COLLECTOR_READ_FAILED'}；${safeCandidateCollectorErrorDetail(rawError)}`
           await runRecovery(['log', 'append', '--batch-id', batch.batchId, '--account-id', '0'], {
             stage: '候选池采集', code: 'WARNING_CANDIDATE_COLLECTOR_SKIPPED',
             message: `采集账号 ${collectorId} 本轮未完成读取。`,
@@ -5811,7 +5891,7 @@ async function collectBatchCandidatePool(
       detail: collectorWait || lastError || '已保留采集游标和商品 ID，等待来源产生新商品后续读。'
     })
     const updated = await runRecovery(['batch', 'update', '--batch-id', batch.batchId, '--state', 'needs_retry'])
-    return { batch: updated.batch as SelectionRecoveryBatch, pool, ready: false, collectorWait,
+    return { batch: updated.batch as SelectionRecoveryBatch, pool, ready: false, collectorWait, readWarning: lastError,
       autoResumeAllowed: autoResumeAllowed && sourceState.autoResumeAllowed !== false }
   }
   if (currentBatch.state === 'needs_retry') {
@@ -7837,7 +7917,9 @@ async function executeAccountSelection(
                 })
               } else if (sameTask && code === 'BROWSER_PAGE_LIMIT') {
                 publishQueueStatus = 'needs_review'
-                queueMessage = '当前账号标签已满，保护页和原任务保留；释放空闲页面后重试原任务。'
+                queueMessage = (publishProgress as unknown as Record<string, unknown>).resourceAutoResume === true
+                  ? '当前账号标签已满，保护页和原任务保留；页面资源释放后自动恢复原任务。'
+                  : '当前账号标签已满，保护页和原任务保留；原上传状态需要核查后重试。'
                 queueError = ''
                 await recovery?.logEvent?.({ stage: '等待浏览器页面资源', code, message: queueMessage, productId })
                 publishStop = { code, reason: queueMessage, productId, continueBatch: true }
@@ -9769,7 +9851,7 @@ async function runSelectionBatch(): Promise<void> {
       const ready = await poolReady()
       notice.value = ready
         ? '候选池已补齐目标数量，收尾后自动开始选品。'
-        : collection?.collectorWait || '本轮小批采集已保存，按间隔继续准备候选池。'
+        : collection?.collectorWait || collection?.readWarning || '本轮小批采集已保存，按间隔继续准备候选池。'
       selectionProgress.value = { ...selectionProgress.value!, state: 'finished',
         stage: ready ? '候选池已可选品' : '候选池慢速采集中', message: notice.value, percent: null }
       const pool = updated.payload.candidatePool as BatchCandidatePool | undefined
@@ -10931,6 +11013,17 @@ async function startSelection(userInitiated = false, scheduled = false): Promise
   // 前置校验直接返回，不能把“定时已处理”误报成“已启动”。
   const started = busy.value
   await runPromise
+  // 一轮已启动不等于下一轮已排期；集中补回普通结束/提前返回时丢失的续采安排。
+  if (started && !manualPausePending() && !selectionViewUnmounted && !busy.value && candidatePoolResumeTimer === null) {
+    const batch = recoveryBatch.value
+    const pool = batch?.payload.candidatePool as BatchCandidatePool | undefined
+    if (batch && batch.batchId === sessionSelectionBatchId && batch.state === 'needs_retry' &&
+        pool?.status === 'collecting' && (preparingPool || !hasStartedSelectionConsumer(batch))) {
+      if (error.value) candidatePoolResumeStatus.value = '本轮未完成：' + conciseFailureMessage(error.value) + '；检查点已保留。'
+      else if (await canResumePendingCandidatePool(batch, pool)) scheduleCandidatePoolResume(batch, pool)
+      else candidatePoolResumeStatus.value = '自动续采未安排：当前采集需要人工确认，请查看本轮来源日志。'
+    }
+  }
   if (preparingPool && started && !manualPausePending() && !selectionViewUnmounted &&
       !busy.value && !loginPreflight.value && !error.value && selectionWorkflowMode.value === 'pool') {
     const batch = recoveryBatch.value
@@ -11246,6 +11339,12 @@ async function handleScheduledSelectionStart(due: SelectionScheduleDue): Promise
   }
 }
 
+watch(busy, (value) => {
+  if (!value) void resumeResourceWaitingSelection().catch((cause) => {
+    runLogWarning.value = '页面资源恢复后的批次接续未完成：' + conciseFailureMessage(cause)
+  })
+})
+
 watch(() => props.scheduledStart, (due) => {
   if (due) void handleScheduledSelectionStart(due)
 })
@@ -11307,6 +11406,21 @@ onMounted(async () => {
     })
   })
   stopAutoPublishProgress = window.api.publish.onProgress((event) => {
+    const batch = recoveryBatch.value
+    if (event.queueId && event.accountId && batch?.batchId === sessionSelectionBatchId &&
+        event.classification === 'BROWSER_PAGE_LIMIT' &&
+        (event as unknown as Record<string, unknown>).resourceAutoResume === true &&
+        batch.accounts.some((account) => account.accountId === event.accountId &&
+          account.completed?.some((item) => item.publishQueueTaskId === event.queueId))) {
+      resourceRecoveryQueues.set(event.queueId, { batchId: batch.batchId, accountId: event.accountId, ready: false })
+    }
+    const resourceWait = event.queueId ? resourceRecoveryQueues.get(event.queueId) : undefined
+    if (resourceWait && event.accountId === resourceWait.accountId && event.state === 'succeeded' && event.stage === '发布成功') {
+      resourceWait.ready = true
+      void resumeResourceWaitingSelection().catch((cause) => {
+        runLogWarning.value = '页面资源恢复后的批次接续未完成：' + conciseFailureMessage(cause)
+      })
+    }
     queueSelectionProgressUpdate(() => {
       const current = selectionProgress.value
       if (!current || current.state !== 'running' || current.accountId !== event.accountId ||
@@ -11337,6 +11451,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   selectionViewUnmounted = true
+  resourceRecoveryQueues.clear()
   savedPoolItemsRequest += 1
   stopSelectionProgress?.()
   stopAutoPublishProgress?.()
@@ -11826,7 +11941,7 @@ onUnmounted(() => {
                   <template v-if="!batchStageProgress?.started"> · {{ CANDIDATE_POOL_START_PERCENT }}% 可手动开始，准备至完整目标后自动开始选品</template>
                 </span>
               </div>
-              <p v-if="candidatePoolNextReadAt" class="selection-progress-message">下一次列表采集：{{ new Date(candidatePoolNextReadAt).toLocaleTimeString() }}；间隔至少90秒，可安全暂停。</p>
+              <p v-if="candidatePoolNextReadAt" class="selection-progress-message">下一次列表采集：{{ new Date(candidatePoolNextReadAt).toLocaleTimeString() }}；间隔至少{{ Math.ceil(CANDIDATE_POOL_READ_INTERVAL_MS / 1000) }}秒，可安全暂停。</p>
               <div class="selection-progress-track" role="progressbar"
                 :aria-valuenow="candidatePoolProgressPercent ?? undefined" :aria-valuemin="0" :aria-valuemax="100"
                 :aria-valuetext="`候选池已保存 ${candidatePoolProgress?.count ?? '待读取'}/${candidatePoolProgress?.target || '待读取'} 件`">
@@ -11838,6 +11953,7 @@ onUnmounted(() => {
                 手动选品开工线 {{ candidatePoolStartGate.threshold }} 件
                 <template v-if="candidatePoolStartGate.remaining !== null"> · {{ candidatePoolStartGate.remaining > 0 ? `还差 ${candidatePoolStartGate.remaining} 件` : '已达手动启动门槛' }}</template>
               </p>
+              <p v-if="candidatePoolResumeStatus" class="selection-progress-message">{{ candidatePoolResumeStatus }}</p>
               <p v-if="batchProgressPhase === 'pool' && selectionProgress?.stage" class="selection-progress-message">
                 {{ selectionProgress.stage }}<span v-if="selectionProgress.message"> · {{ selectionProgressPresentation.userMessage }}</span>
               </p>

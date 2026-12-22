@@ -3817,6 +3817,12 @@ class CreatorPublishViewportBlocked(CreatorLayoutBlocked):
     retry_on_fresh_page = False
 
 
+class CreatorUploadControlMissing(CreatorLayoutBlocked):
+    """选文件前上传控件未就绪；明确未提交，可在原上传锁内限次恢复。"""
+
+    retry_reason = "CREATOR_UPLOAD_CONTROL_MISSING"
+
+
 class CreatorCoverRequirementBlocked(PublishSubmissionError):
     """平台明确因缺少封面阻止提交；隔离当前任务并以弱提示留痕。"""
 
@@ -5917,12 +5923,33 @@ def _creator_skip_product_covers(
     }
 
 
+def _creator_page_capacity_failure(error: BaseException, command: Dict[str, Any]) -> Dict[str, Any]:
+    capacity = page_capacity_error(error)
+    if capacity is None:
+        return {}
+    return {"classification": "BROWSER_PAGE_LIMIT", "resourceWait": True, "submissionAttempted": False,
+            "queueId": command.get("queueId"), "accountId": command.get("accountId"),
+            "productId": str(command.get("productId") or ""), "error": str(capacity),
+            "fileSelectionAttempted": command.get("_fileSelectionAttempted", True)}
+
+
+def _publish_page_resource_available(context: BrowserContext) -> bool:
+    # 只读准入检查，不新建、导航或关闭页面；后续创建仍需重新取得原准入锁。
+    try:
+        with page_admission(context):
+            return True
+    except BrowserPageCapacityError:
+        return False
+
+
 def prepare_douyin_publish(
     context: BrowserContext,
     command: Dict[str, Any],
     progress: Optional[Callable[[Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """从百应选品车复制商品链接并准备投稿；仅自动发布任务会点击最终发布。"""
+    # 每次调用重新初始化；恢复已有投稿不能当作“从未选过文件”。
+    command["_fileSelectionAttempted"] = command.get("resumeAfterUpload") is True
     account_id = command.get("accountId")
     if isinstance(account_id, bool) or not isinstance(account_id, int) or account_id < 1:
         raise RuntimeError("创作者中心账号 ID 无效")
@@ -6086,7 +6113,7 @@ def prepare_douyin_publish(
             page.wait_for_timeout(250)
         if file_input is None:
             _require_creator_upload_session(page)
-            raise RuntimeError("已打开创作者中心，但没有识别到唯一的视频上传控件；未选择文件")
+            raise CreatorUploadControlMissing("已打开创作者中心，但没有识别到唯一的视频上传控件；未选择文件", False)
 
         _require_creator_upload_session(page)
         # 选文件前再查一次，防止打开投稿页期间本地路径或旧素材被替换。
@@ -6094,6 +6121,7 @@ def prepare_douyin_publish(
                 or _creator_video_fingerprint(video_path) != reviewed_fingerprint):
             raise PublishSubmissionError("准备期间视频文件已变化；未选择上传文件", False)
         # 这是本次唯一的文件上传动作。恢复现有投稿时不会重新选择或上传文件。
+        command["_fileSelectionAttempted"] = True
         _bind_creator_upload_file(page, file_input, upload_file)
         file_input.set_input_files(str(video_path), timeout=30_000)
         _report_operation_progress(progress, "视频已提交，等待平台上传", message="创作者中心正在处理视频；未检测到真实百分比时显示动态进度")
@@ -6597,6 +6625,10 @@ def run_watch(profile_path: Path) -> int:
                             account_id = command.get("accountId")
                             if not isinstance(account_id, int) or isinstance(account_id, bool) or account_id < 1:
                                 raise ValueError("登录预检账号 ID 无效")
+                            if command.get("resourceOnly") is True:
+                                emit({"type": "result", "id": command_id, "ok": True,
+                                      "available": _publish_page_resource_available(context)})
+                                continue
                             result = check_account_login_states(
                                 context, browser, account_id, publish_only=command.get("publishOnly") is True,
                                 progress=lambda payload: emit({"type": "progress", "id": command_id, **payload}),
@@ -6722,11 +6754,7 @@ def run_watch(profile_path: Path) -> int:
                                 **({"classification": error.retry_reason} if isinstance(error, CreatorLayoutBlocked) else {}),
                                 **({"classification": error.classification} if isinstance(error, BaiyingPublishRowChanged) else {}),
                                 **({"classification": error.classification} if isinstance(error, CreatorUploadLoginRequired) else {}),
-                                **({"classification": "BROWSER_PAGE_LIMIT", "resourceWait": True,
-                                    "submissionAttempted": False, "queueId": command.get("queueId"),
-                                    "accountId": command.get("accountId"), "productId": str(command.get("productId") or ""),
-                                    "error": str(page_capacity_error(error))}
-                                   if page_capacity_error(error) is not None else {}),
+                                **_creator_page_capacity_failure(error, command),
                             })
                     elif action == "submit-douyin-publish":
                         try:
@@ -11287,25 +11315,64 @@ def _rank_row_matches_price(row: Dict[str, Any], value: str) -> bool:
     return price is not None and (lower is None or price >= lower) and (upper is None or price <= upper)
 
 
+def _rank_filter_scope(page: Page, labels: Sequence[str], other_labels: Sequence[str], label: str):
+    """用同组多个选项核实最小容器，排除导航/卡片同名文字，不猜两个可见筛选组。"""
+    scopes: set[str] = set()
+    for name in labels:
+        choices = page.get_by_text(name, exact=True)
+        for index in range(min(choices.count(), 12)):
+            option = choices.nth(index)
+            if not option.is_visible():
+                continue
+            result = option.evaluate("""(node, { labels, others }) => {
+              const visible = e => { const r=e.getBoundingClientRect(); const s=getComputedStyle(e);
+                return r.width>0 && r.height>0 && s.visibility!=='hidden' && s.display!=='none'; };
+              for (let root=node.parentElement, depth=0; root && depth<6; root=root.parentElement, depth++) {
+                if (root===document.body || root===document.documentElement) return null;
+                const texts=new Set(Array.from(root.querySelectorAll('*')).filter(visible)
+                  .map(e=>String(e.textContent||'').trim()));
+                if (others.some(text=>texts.has(text))) return null;
+                if (labels.filter(text=>texts.has(text)).length<2) continue;
+                const path=[];
+                for (let e=root; e && e!==document.body; e=e.parentElement) {
+                  if (!e.parentElement) return null;
+                  path.unshift(e.tagName.toLowerCase()+':nth-child('+
+                    (Array.from(e.parentElement.children).indexOf(e)+1)+')');
+                }
+                return { selector: ['body', ...path].join(' > ') };
+              }
+              return null;
+            }""", {"labels": list(labels), "others": list(other_labels)})
+            if isinstance(result, dict) and isinstance(result.get("selector"), str):
+                scopes.add(result["selector"])
+    if len(scopes) > 1:
+        raise RankSourceOptionsUnavailable(f"带货商品榜「{label}」筛选组未唯一定位（可见筛选组 {len(scopes)} 个），类目游标保留")
+    return page.locator(next(iter(scopes))) if scopes else page
+
+
 def _select_rank_source_options(page: Page, settings: Dict[str, Any]) -> Dict[str, str]:
     config = settings.get("sources") if isinstance(settings.get("sources"), dict) else {}
-    board = page.get_by_text(str(config.get("rankBoard") or "爆款榜"), exact=True).first
-    try:
-        board.wait_for(state="visible", timeout=8_000)
-    except PlaywrightTimeoutError:
-        kind, prompt = _visible_baiying_prompt(page)
-        if kind:
-            raise BaiyingCollectorPageBlocked(f"带货商品榜页面存在待处理提示：{prompt}")
-        try:
-            board.wait_for(state="visible", timeout=2_000)
-        except PlaywrightTimeoutError as error:
-            raise RankSourceOptionsUnavailable("带货商品榜选项未加载，不能确认榜单类型") from error
-    def visible_options(names: Sequence[str]) -> list[Any]:
+    def visible_options(names: Sequence[str], scope=None) -> list[Any]:
         options: list[Any] = []
         for name in names:
-            choices = page.get_by_text(name, exact=True)
+            choices = (scope if scope is not None else page).get_by_text(name, exact=True)
             options.extend(choices.nth(i) for i in range(min(choices.count(), 12)) if choices.nth(i).is_visible())
         return options
+
+    board_label = str(config.get("rankBoard") or "爆款榜")
+    if not visible_options((board_label,)):
+        board = page.get_by_text(board_label, exact=True).first
+        try:
+            board.wait_for(state="visible", timeout=8_000)
+        except PlaywrightTimeoutError:
+            kind, prompt = _visible_baiying_prompt(page)
+            if kind:
+                raise BaiyingCollectorPageBlocked(f"带货商品榜页面存在待处理提示：{prompt}")
+            try:
+                board.wait_for(state="visible", timeout=2_000)
+            except PlaywrightTimeoutError as error:
+                if not visible_options((board_label,)):
+                    raise RankSourceOptionsUnavailable("带货商品榜选项未加载，不能确认榜单类型；类目游标保留") from error
 
     selected: Dict[str, str] = {}
     groups = (
@@ -11319,27 +11386,42 @@ def _select_rank_source_options(page: Page, settings: Dict[str, Any]) -> Dict[st
         if key == "rankCarrier" and label == "不限体裁":
             label = "不限载体"
         aliases = ("不限载体", "不限体裁") if key == "rankCarrier" and label == "不限载体" else (label,)
-        visible = visible_options(aliases)
+        other_labels = tuple(item for other_key, _, items in groups if other_key != key for item in items)
+        scope = _rank_filter_scope(page, labels, other_labels, label)
+        visible = visible_options(aliases, scope)
+        if not visible:
+            # 切换榜单后周期/载体可能异步重绘；只等控件，不重复点击或请求榜单。
+            try:
+                page.get_by_text(aliases[0], exact=True).first.wait_for(state="visible", timeout=2_000)
+            except PlaywrightTimeoutError:
+                pass
+            scope = _rank_filter_scope(page, labels, other_labels, label)
+            visible = visible_options(aliases, scope)
+            if not visible:
+                kind, prompt = _visible_baiying_prompt(page)
+                if kind:
+                    raise BaiyingCollectorPageBlocked(f"带货商品榜页面存在待处理提示：{prompt}")
         if len(visible) != 1:
-            raise RecoverablePrioritySourceReadError(f"带货商品榜「{label}」控件未唯一定位，不能确认榜单筛选")
+            raise RankSourceOptionsUnavailable(f"带货商品榜「{label}」控件未唯一定位（可见匹配 {len(visible)} 个），不能确认榜单筛选；类目游标保留")
         option = visible[0]
         if not _rank_option_selected(option):
             try:
                 option.click(timeout=8_000)
             except PlaywrightTimeoutError as error:
-                raise RecoverablePrioritySourceReadError(f"带货商品榜「{label}」控件未能选中") from error
+                raise RankSourceOptionsUnavailable(f"带货商品榜「{label}」控件未能选中；类目游标保留") from error
             page.wait_for_timeout(700)
-            visible = visible_options(aliases)
+            scope = _rank_filter_scope(page, labels, other_labels, label)
+            visible = visible_options(aliases, scope)
             if len(visible) != 1 or not _rank_option_selected(visible[0]):
-                raise RecoverablePrioritySourceReadError(f"带货商品榜「{label}」点击后未回读到选中状态")
+                raise RankSourceOptionsUnavailable(f"带货商品榜「{label}」点击后未回读到唯一选中状态（可见匹配 {len(visible)} 个）；类目游标保留")
         selected_labels = []
         for item_label in labels:
-            matches = page.get_by_text(item_label, exact=True)
+            matches = scope.get_by_text(item_label, exact=True)
             matches_visible = [matches.nth(i) for i in range(min(matches.count(), 12)) if matches.nth(i).is_visible()]
             if len(matches_visible) == 1 and _rank_option_selected(matches_visible[0]):
                 selected_labels.append("不限载体" if key == "rankCarrier" and item_label == "不限体裁" else item_label)
         if selected_labels != [label]:
-            raise RecoverablePrioritySourceReadError(f"带货商品榜「{label}」选中状态不唯一，未采集当前页")
+            raise RankSourceOptionsUnavailable(f"带货商品榜「{label}」选中状态不唯一，未采集当前页；类目游标保留")
         selected[key] = label
     return selected
 
@@ -11836,6 +11918,15 @@ def _read_priority_source_product_ids_once(
                 if rate_limit_errors:
                     raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求") from error
                 raise
+            except PlaywrightError as error:
+                if rate_limit_errors:
+                    raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求") from error
+                policy_error = RecoverablePrioritySourceReadError(str(error))
+                if page_capacity_error(error) is not None or _selection_error_requires_pause(policy_error):
+                    raise RuntimeError(str(error)) from error
+                raise RankSourceOptionsUnavailable(
+                    f"带货商品榜公共筛选交互失败，类目游标保留：{_safe_diagnostic_text(error, 180)}"
+                ) from error
             config = settings.get("sources") if isinstance(settings, dict) and isinstance(settings.get("sources"), dict) else {}
             quota_path = settings.get("_quotaCategoryPath") if isinstance(settings, dict) else None
             source_path = settings.get("_sourceCategoryPath") if isinstance(settings, dict) else None
@@ -11854,18 +11945,28 @@ def _read_priority_source_product_ids_once(
             if bind_category_response and requested_path:
                 list_binding.select(requested_path[-1], fresh=False)
             rank_selection.update(_select_rank_category(source_page, requested_path, rank_requests))
-            price_range = str(config.get("rankPriceRange") or "不限")
-            rank_selection["rankPriceRange"] = _select_rank_price_range(source_page, price_range, rank_requests)
-            commission_floor = _rank_commission_platform_floor(settings or {})
-            rank_selection["rankCommissionFloor"] = _select_rank_dropdown(
-                source_page, "佣金率", commission_floor, "cos_ratio",
-                "" if commission_floor == "不限" else commission_floor[1:-1], rank_requests,
-            )
-            experience_floor = _rank_experience_platform_floor(settings or {})
-            rank_selection["rankExperienceFloor"] = _select_rank_dropdown(
-                source_page, "体验分", experience_floor, "exp_score",
-                "" if experience_floor == "不限" else experience_floor[1:], rank_requests,
-            )
+            try:
+                price_range = str(config.get("rankPriceRange") or "不限")
+                rank_selection["rankPriceRange"] = _select_rank_price_range(source_page, price_range, rank_requests)
+                commission_floor = _rank_commission_platform_floor(settings or {})
+                rank_selection["rankCommissionFloor"] = _select_rank_dropdown(
+                    source_page, "佣金率", commission_floor, "cos_ratio",
+                    "" if commission_floor == "不限" else commission_floor[1:-1], rank_requests,
+                )
+                experience_floor = _rank_experience_platform_floor(settings or {})
+                rank_selection["rankExperienceFloor"] = _select_rank_dropdown(
+                    source_page, "体验分", experience_floor, "exp_score",
+                    "" if experience_floor == "不限" else experience_floor[1:], rank_requests,
+                )
+            except (RecoverablePrioritySourceReadError, PlaywrightError) as error:
+                if rate_limit_errors:
+                    raise RuntimeError(rate_limit_errors[-1] + "；已停止当前账号后续平台请求") from error
+                policy_error = RecoverablePrioritySourceReadError(str(error))
+                if page_capacity_error(error) is not None or _selection_error_requires_pause(policy_error):
+                    raise RuntimeError(str(error)) from error
+                raise RankSourceOptionsUnavailable(
+                    f"带货商品榜公共筛选未确认，类目游标保留：{_safe_diagnostic_text(error, 180)}"
+                ) from error
 
         tab_read_error = ""
         try:
@@ -13061,6 +13162,8 @@ def _collect_priority_source_ids(
                                 else:
                                     rank_rows_by_product[product_id] = row
                         except RankSourceOptionsUnavailable as error:
+                            if _selection_error_requires_pause(error):
+                                raise RuntimeError(str(error)) from error
                             rank_attempted -= 1
                             rank_failed_path = list(category_path)
                             rank_read_warnings.append(_safe_diagnostic_text(error, 180))
@@ -14002,7 +14105,8 @@ def _collect_selection_square_rows_impl(
     raw_category_offsets = settings.get("_sourceCategoryTabOffsets")
     saved_query_offset = 0
     explicit_quota_path = isinstance(settings.get("_quotaCategoryPath"), list) and bool(settings["_quotaCategoryPath"])
-    resumes_expanded_quota = len(queries) > 1 and type(settings.get("_categoryStartIndex")) is int
+    # 展开的类目列表本身已有稳定顺序；旧批次没有轮转标记也必须承接已保存游标。
+    resumes_expanded_quota = len(queries) > 1
     if isinstance(raw_category_offsets, dict) and (not explicit_quota_path or resumes_expanded_quota):
         try:
             saved_query_offset = max(0, min(len(queries), int(raw_category_offsets.get("selectionSquare", 0))))
@@ -14028,10 +14132,12 @@ def _collect_selection_square_rows_impl(
     next_query_offset = saved_query_offset
     scroll_limit_reached = False
     pending_categories: set[int] = set()
+    pending_category_reasons: Dict[int, str] = {}
     retry_queries: list[tuple[int, Dict[str, Any], bool]] = []
 
     def defer_category(index: int, query: Dict[str, Any], retry: bool, reason: str) -> None:
         pending_categories.add(index)
+        pending_category_reasons[index] = _safe_diagnostic_text(reason, 240)
         if not retry and settings.get("_candidatePoolSlowCollection") is not True:
             retry_queries.append((index, query, True))
         stage = "补查后仍待补采" if retry else "首次未确认，稍后补查"
@@ -14098,6 +14204,7 @@ def _collect_selection_square_rows_impl(
             defer_category(index, query, retry, "未收到与当前筛选类目关联的新列表")
             continue
         pending_categories.discard(index)
+        pending_category_reasons.pop(index, None)
         raw_rows = _promotion_items(payload)
         if not raw_rows:
             raw_rows = [
@@ -14223,7 +14330,12 @@ def _collect_selection_square_rows_impl(
             for item in page_reads if item.get("scrollKey") and _scroll_position_top(item.get("scrollTop")) is not None
         },
         "categoryQueryLimitReached": query_limit_reached,
-        "readError": f"仍有 {len(pending_categories)} 个类目待补采" if pending_categories else "",
+        "readError": (
+            f"仍有 {len(pending_categories)} 个类目待补采；" + "；".join(
+                f"类目查询 {index}：{pending_category_reasons[index]}"
+                for index in sorted(pending_category_reasons)[:3]
+            )
+        ) if pending_categories else "",
         "categoryTabNextOffset": next_query_offset,
         "categoryTabTotal": len(queries),
         "categoryTabReadLimitReached": query_limit_reached,

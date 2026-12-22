@@ -116,6 +116,56 @@ class PageBudgetTests(unittest.TestCase):
         self.assertTrue(cdp._selection_error_requires_pause(wrapped))
         self.assertEqual(cdp._classify_selection_failure('', {}, {}, [], set(), set(), wrapped), 'BROWSER_PAGE_LIMIT')
 
+    def test_publish_capacity_receipt_requires_explicit_before_file_phase(self):
+        command = {"accountId": 1, "queueId": 7, "productId": "123456789"}
+        for phase in (None, False, True):
+            if phase is not None:
+                command["_fileSelectionAttempted"] = phase
+            result = cdp._creator_page_capacity_failure(BrowserPageCapacityError(), command)
+            self.assertEqual(result["fileSelectionAttempted"], phase if phase is not None else True)
+            self.assertEqual(result["queueId"], 7)
+            self.assertFalse(result["submissionAttempted"])
+        self.assertEqual(cdp._creator_page_capacity_failure(RuntimeError("普通错误"), command), {})
+
+    def test_prepare_resets_file_phase_and_resume_is_never_fresh(self):
+        for resume in (False, True):
+            command = {"accountId": 0, "resumeAfterUpload": resume, "_fileSelectionAttempted": not resume}
+            with self.assertRaisesRegex(RuntimeError, "账号 ID 无效"):
+                cdp.prepare_douyin_publish(self.context(4), command)
+            self.assertIs(command["_fileSelectionAttempted"], resume)
+
+    def test_resource_probe_preserves_protected_pages_and_detects_released_slot(self):
+        context = self.context(4)
+        self.assertFalse(cdp._publish_page_resource_available(context))
+        context.pages[-1].is_closed.return_value = True
+        self.assertTrue(cdp._publish_page_resource_available(context))
+        context.new_page.assert_not_called()
+        for page in context.pages:
+            page.close.assert_not_called()
+            page.goto.assert_not_called()
+
+    def test_prepare_capacity_before_and_during_file_selection_have_different_receipts(self):
+        from test_browser_cdp_recovery import CreatorUploadLoginTests
+        for during_file in (False, True):
+            fixture = CreatorUploadLoginTests()
+            self.addCleanup(fixture.doCleanups)
+            page = Mock(url=cdp.DOUYIN_CREATOR_UPLOAD_URL)
+            page.locator.return_value.count.return_value = 1
+            page.locator.return_value.nth.return_value.get_attribute.return_value = 'video/mp4'
+            context, command, bind = fixture._prepare_fixture(page)
+            if during_file:
+                page.locator.return_value.nth.return_value.set_input_files.side_effect = BrowserPageCapacityError()
+                stage = patch.object(cdp, '_login_page_state', return_value={'state': 'unknown'})
+            else:
+                stage = patch.object(cdp, '_copy_baiying_product_link', side_effect=BrowserPageCapacityError())
+            with stage:
+                with self.assertRaises(BrowserPageCapacityError) as raised:
+                    cdp.prepare_douyin_publish(context, command)
+            self.assertIs(cdp._creator_page_capacity_failure(raised.exception, command)['fileSelectionAttempted'], during_file)
+            if not during_file:
+                bind.assert_not_called()
+            fixture.doCleanups()
+
     def test_qianchuan_reuses_owned_available_page_when_four_pages_exist(self):
         from test_qianchuan_browser import FakeTaskPage
         from types import SimpleNamespace

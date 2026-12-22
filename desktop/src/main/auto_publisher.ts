@@ -22,6 +22,7 @@ export interface AutoPublishProgressPayload extends ManagedBrowserProgress {
   error?: string
   classification?: string
   canConfirmNoDraft?: boolean
+  resourceAutoResume?: boolean
 }
 
 interface AutoPublishTask {
@@ -62,6 +63,7 @@ let manualRetryPending = 0
 let manualRetryWaiters: Array<() => void> = []
 // 只拦截本进程已确认的登录/验证或页面满额；原任务重试成功后解除。
 const creatorLoginBlockedAccounts = new Map<number, { classification: string; message: string }>()
+const pageResourceWaits = new Map<number, { task: AutoPublishTask; eventId: number; receipt: Record<string, unknown> }>()
 const sessionStart = new Date()
 // 队列保存在本机时间。转换为同样的本地 ISO 格式，保留秒以识别启动前已到点的同分钟任务。
 const sessionStartedAt = new Date(sessionStart.getTime() - sessionStart.getTimezoneOffset() * 60_000)
@@ -73,7 +75,7 @@ let currentProgress: AutoPublishProgressPayload = {
 }
 
 function broadcastProgress(patch: Partial<AutoPublishProgressPayload>): void {
-  currentProgress = { ...currentProgress, classification: undefined, ...patch, updatedAt: new Date().toISOString() }
+  currentProgress = { ...currentProgress, classification: undefined, resourceAutoResume: undefined, ...patch, updatedAt: new Date().toISOString() }
   for (const window of BrowserWindow.getAllWindows()) {
     if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
       window.webContents.send('publish:autoProgress', currentProgress)
@@ -111,12 +113,49 @@ function readCreatorPublishFailure(value: unknown, queueId: number, accountId: n
       ['CREATOR_LOGIN_REQUIRED', 'CREATOR_VERIFICATION_REQUIRED'].includes(String(result.classification))
       ? String(result.classification) : undefined,
     resourceWait: confirmedNotSubmitted && result.classification === 'BROWSER_PAGE_LIMIT',
+    beforeFileSelection: confirmedNotSubmitted && result.fileSelectionAttempted === false,
     spokenEfficacyReview: confirmedNotSubmitted && result.classification === 'CREATOR_SPOKEN_EFFICACY_REVIEW',
     layoutBlocked: confirmedNotSubmitted && result.classification === 'CREATOR_LAYOUT_BLOCKED',
     cartRowChanged: confirmedNotSubmitted && result.classification === 'BAIYING_PUBLISH_ROW_CHANGED',
     preSubmitBlock: confirmedNotSubmitted && result.classification === 'CREATOR_PLATFORM_PUBLISH_QUOTA' ? 'platform_quota'
       : confirmedNotSubmitted && result.classification === 'CREATOR_PRODUCT_UNAVAILABLE' ? 'product_unavailable' : undefined,
     screenshotPath: belongsToTask && typeof result.screenshotPath === 'string' ? result.screenshotPath : ''
+  }
+}
+
+/** 仅重试选文件前的明确失败；同一次上传锁内最多三次，不重新领取失败任务。 */
+async function prepareCreatorWithRetry(
+  task: AutoPublishTask,
+  prepare: (attempt: number) => Promise<Record<string, unknown>>,
+  canRetry: () => Promise<boolean>,
+  report: (stage: string, extra: Partial<AutoPublishProgressPayload>) => void
+): Promise<Record<string, unknown>> {
+  for (let attempt = 0; ; attempt++) {
+    let result: Record<string, unknown>
+    let failure: unknown
+    try {
+      result = await prepare(attempt)
+      if (result.ok === true) return result
+      failure = result
+    } catch (error) {
+      failure = error
+      result = asRecord(asRecord(error).bridgeResult)
+    }
+    const safe = result.classification === 'CREATOR_UPLOAD_CONTROL_MISSING' &&
+      readCreatorPublishFailure(failure, task.id, task.account_id, task.product_id).confirmedNotSubmitted
+    if (!safe || attempt >= 2 || !await canRetry()) {
+      if (safe && attempt >= 2) {
+        const suffix = '；已达到自动重试上限（2次），原任务保留待核查'
+        if (failure instanceof Error) failure.message += suffix
+        else result = { ...result, error: String(result.error ?? '上传控件未就绪') + suffix }
+      }
+      if (failure instanceof Error) throw failure
+      return result
+    }
+    report('上传准备自动重试', {
+      message: `上传控件暂未就绪，已确认未提交；正在重试 ${attempt + 1}/2。`,
+      index: attempt + 1, total: 2, indeterminate: true
+    })
   }
 }
 
@@ -167,6 +206,34 @@ async function getProfilePath(accountId: number): Promise<string | undefined> {
   const account = asRecord(settings.account)
   const profilePath = account.browserProfilePath
   return typeof profilePath === 'string' && profilePath.trim() ? profilePath : undefined
+}
+
+async function resumePageResourceTasks(): Promise<void> {
+  for (const [accountId, waiting] of [...pageResourceWaits]) {
+    if (stopped || manualRetryPending > 0) return
+    const current = () => !stopped && manualRetryPending === 0 && pageResourceWaits.get(accountId) === waiting
+    const args = ['--id', String(waiting.task.id), '--receipt', JSON.stringify(waiting.receipt), '--event-id', String(waiting.eventId)]
+    try {
+      const checked = await runQueueCommand('page-resource-wait', 'check', ...args)
+      if (!current()) continue
+      if (checked.waiting !== true) { pageResourceWaits.delete(accountId); continue }
+      if (checked.allowed !== true) continue
+      const profilePath = await getProfilePath(accountId)
+      if (!current()) continue
+      const resources = await commandManagedBrowser('check-account-logins', { accountId, resourceOnly: true }, { profileKey: `account-${accountId}`, profilePath })
+      if (!current() || resources.ok !== true || resources.available !== true) continue
+      // 后端再次核对暂停、任务身份及原事件；检查期间改变的任务不能被重置。
+      const resumed = await runQueueCommand('page-resource-wait', 'resume', ...args)
+      if (!current() || resumed.resumed !== true) continue
+      pageResourceWaits.delete(accountId)
+      broadcastProgress({ state: 'running', queueId: waiting.task.id, accountId,
+        stage: '页面资源已释放', classification: 'BROWSER_PAGE_RESUMED', resourceAutoResume: true,
+        message: '正在恢复原发布任务，不重新生成任务。', error: undefined, indeterminate: true })
+      await publishOneDueTask(waiting.task.id)
+    } catch (error) {
+      console.warn(`[发布调度] 页面资源等待保留：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
 }
 
 async function publishOneDueTask(
@@ -259,6 +326,14 @@ async function publishOneDueTask(
     if (!Number.isInteger(task.id) || !Number.isInteger(task.account_id)) {
       throw new Error('自动发布队列返回的任务或账号 ID 无效')
     }
+    const resourceBlock = pageResourceWaits.get(task.account_id)
+    if (resourceBlock && !immediate) {
+      if (requestedQueueId !== undefined) broadcastProgress({ state: 'warning', queueId: task.id, accountId: task.account_id,
+        stage: '等待浏览器页面资源', classification: 'BROWSER_PAGE_LIMIT',
+        resourceAutoResume: resourceBlock.task.id === task.id,
+        message: '原任务已保留；页面资源释放后自动恢复，同账号后续任务等待。', error: undefined, indeterminate: false })
+      return requestedQueueId === undefined ? task.id : undefined
+    }
     const loginBlock = creatorLoginBlockedAccounts.get(task.account_id)
     if (loginBlock && !immediate) {
       if (requestedQueueId !== undefined) broadcastProgress({
@@ -312,7 +387,7 @@ async function publishOneDueTask(
     const profilePath = await getProfilePath(task.account_id)
     validateManagedProfilePath(`account-${task.account_id}`, profilePath)
     const reviewSettings = await runQueueCommand('auto-settings', 'get')
-    const manualReviewEnabled = reviewSettings.manualReviewEnabled === true
+    let manualReviewEnabled = reviewSettings.manualReviewEnabled === true
 
     if (!resumePreparedPost) {
       reportStage('锁定自动发布任务')
@@ -339,19 +414,21 @@ async function publishOneDueTask(
       }
 
       reportStage(manualReviewEnabled ? '上传视频并等待人工复核' : '上传视频、关联商品并准备发布')
-      const prepared = await commandManagedBrowser('prepare-douyin-publish', {
-        accountId: task.account_id,
-        queueId: task.id,
-        productId: String(started.productId ?? task.product_id),
-        productName: String(started.productName ?? task.product_name),
-        productUrl: String(started.productUrl ?? task.product_url),
-        videoPath: String(started.videoPath ?? task.video_path),
-        description: String(started.description ?? task.description ?? task.product_name),
+      const preparingTask = task
+      const prepared = await prepareCreatorWithRetry(preparingTask, (attempt) => commandManagedBrowser('prepare-douyin-publish', {
+        accountId: preparingTask.account_id,
+        queueId: preparingTask.id,
+        productId: String(started.productId ?? preparingTask.product_id),
+        productName: String(started.productName ?? preparingTask.product_name),
+        productUrl: String(started.productUrl ?? preparingTask.product_url),
+        videoPath: String(started.videoPath ?? preparingTask.video_path),
+        description: String(started.description ?? preparingTask.description ?? preparingTask.product_name),
         selectionSettingsDbPath: getClientPaths().databasePath,
         autoPublish: false,
-        publishMode: 'prepare'
+        publishMode: 'prepare',
+        ...(attempt > 0 ? { forceFreshPage: true, preserveExistingDraft: false } : {})
       }, {
-        profileKey: `account-${task.account_id}`,
+        profileKey: `account-${preparingTask.account_id}`,
         profilePath
       }, (progress: ManagedBrowserProgress) => {
         if (progress.stage === '提交抖音发布') finalSubmitStageReached = true
@@ -362,7 +439,22 @@ async function publishOneDueTask(
           index: progress.index,
           total: progress.total
         })
-      })
+      }), async () => {
+        if (stopped || manualRetryPending > 0) return false
+        const settings = await runQueueCommand('auto-settings', 'get')
+        if (settings.autoPublishEnabled !== true) return false
+        manualReviewEnabled = settings.manualReviewEnabled === true
+        const outcome = await runEngineCommand('selection_recovery.py', [
+          '--db', getClientPaths().databasePath, 'batch', 'recent'
+        ])
+        const result = asRecord(outcome.result)
+        if (!outcome.ok || result.ok === false) return false
+        const batch = asRecord(result.batch)
+        const paused = asRecord(asRecord(batch.payload).manualPause).active === true
+        const accounts = Array.isArray(batch.accounts) ? batch.accounts.map(asRecord) : []
+        return !stopped && manualRetryPending === 0 &&
+          !(paused && accounts.some(account => account.accountId === preparingTask.account_id))
+      }, reportStage)
       preparedScreenshotPath = typeof prepared.screenshotPath === 'string' ? prepared.screenshotPath : ''
 
       if (
@@ -604,7 +696,9 @@ async function publishOneDueTask(
     const submitFailure = task
       ? readCreatorPublishFailure(failedSubmissionResult ?? error, task.id, task.account_id, task.product_id)
       : undefined
-    if (task && (submitFailure?.loginRequired || submitFailure?.resourceWait)) {
+    const automaticResourceWait = !immediate && uploadStarted && !submissionStarted &&
+      task?.platform_status === 'not_uploaded' && submitFailure?.resourceWait && submitFailure.beforeFileSelection
+    if (task && (submitFailure?.loginRequired || submitFailure?.resourceWait && !automaticResourceWait)) {
       creatorLoginBlockedAccounts.set(task.account_id, { classification: submitFailure.loginRequired ?? 'BROWSER_PAGE_LIMIT', message })
     }
     let failureStatus: string | undefined
@@ -613,7 +707,14 @@ async function publishOneDueTask(
     if (submitFailure?.screenshotPath) preparedScreenshotPath = submitFailure.screenshotPath
     if (task) {
       try {
-        if ((submissionStarted || !failureCheckpointSaved && uploadStarted) && submitFailure?.preSubmitBlock) {
+        if (automaticResourceWait && task) {
+          const receipt = { accountId: task.account_id, productId: task.product_id, videoPath: task.video_path,
+            classification: 'BROWSER_PAGE_LIMIT', fileSelectionAttempted: false, submissionAttempted: false }
+          const saved = await runQueueCommand('page-resource-wait', 'hold', '--id', String(task.id), '--receipt', JSON.stringify(receipt))
+          failureCheckpointSaved = saved.waiting === true && saved.id === task.id && Number.isInteger(saved.eventId)
+          failureStatus = 'needs_review'
+          if (failureCheckpointSaved) pageResourceWaits.set(task.account_id, { task, eventId: Number(saved.eventId), receipt })
+        } else if ((submissionStarted || !failureCheckpointSaved && uploadStarted) && submitFailure?.preSubmitBlock) {
           const saved = await runQueueCommand(
             'pre-submit-block', '--id', String(task.id), '--from-status', submissionStarted ? 'submitting' : 'uploading',
             '--result', submitFailure.preSubmitBlock, '--error', message,
@@ -676,7 +777,8 @@ async function publishOneDueTask(
         percent: undefined,
         indeterminate: false,
         error: cartRowRetryPending || classification === 'BROWSER_PAGE_LIMIT' ? undefined : message,
-        classification
+        classification,
+        resourceAutoResume: Boolean(automaticResourceWait && failureCheckpointSaved)
       })
     }
     // 单项任务已隔离时继续调度；只有队列级故障或隔离检查点无法落库时暂停，防止原任务被重复执行。
@@ -706,6 +808,7 @@ async function publishDueTask(requestedQueueId?: number, immediate = false): Pro
     await publishOneDueTask(requestedQueueId, immediate)
     return
   }
+  await resumePageResourceTasks()
   const skippedModelWaitIds = new Set<number>()
   while (!stopped && manualRetryPending === 0) {
     const waitingId = await publishOneDueTask(undefined, false, skippedModelWaitIds)

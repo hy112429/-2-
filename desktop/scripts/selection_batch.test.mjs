@@ -5,6 +5,36 @@ import ts from 'typescript'
 
 const source = await readFile(new URL('../src/renderer/src/utils/selection_batch.ts', import.meta.url), 'utf8')
 const settingsViewSource = await readFile(new URL('../src/renderer/src/components/SelectionSettingsView.vue', import.meta.url), 'utf8')
+
+test('资源恢复成功后只接回原批次账号，忙碌暂停登录及检查点变化不误续', async () => {
+  const start = settingsViewSource.indexOf('async function resumeResourceWaitingSelection()')
+  const end = settingsViewSource.indexOf('\nfunction scheduleSelectionRefill(', start)
+  assert.ok(start >= 0 && end > start)
+  const compiled = ts.transpileModule(settingsViewSource.slice(start, end), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText
+  for (const mode of ['ready','busy','paused','login','changed','ended','unknown','deleted','async_pause']) {
+    let starts = 0
+    const waiting = {batchId:'batch',accountId:1,ready:true}
+    const map = new Map([[7,waiting]])
+    const batch = {batchId:'batch',state:mode==='ended'?'completed':'needs_retry',accounts:[{
+      accountId:1,state:'needs_retry',error:mode==='unknown'?'CREATOR_FRESH_SUBMISSION_UNCERTAIN：':'BROWSER_PAGE_LIMIT：等待',
+      completed:mode==='deleted'?[]:[{publishQueueTaskId:7}]}]}
+    const busy={value:mode==='busy'},pause={value:mode==='paused'}
+    const fixture={busy,selectionViewUnmounted:false,props:{dialogOnly:false},manualPausePending:()=>pause.value,
+      loginPreflight:{value:mode==='login'},resourceRecoveryQueues:map,
+      runRecovery:async()=>{if(mode==='async_pause')pause.value=true;return {batch}},
+      sessionSelectionBatchId:'batch',recoveryBatch:{value:{batchId:mode==='changed'?'other':'batch'}},
+      batchIsManuallyPaused:()=>false,freshPublishRecoveryBlock:()=>'',
+      recoverySelectionBatchId:{value:null},recoverySelectedAccountIds:{value:[]},notice:{value:''},
+      startSelection:async()=>{starts++}}
+    const keys=Object.keys(fixture)
+    const run = new Function(...keys,`let automaticRefillBatchId=null,automaticRefillAccountId=null;${compiled};return resumeResourceWaitingSelection`)(...keys.map(k=>fixture[k]))
+    await run();await run()
+    assert.equal(starts,mode==='ready'?1:0,mode)
+    if(mode==='ready')assert.deepEqual(fixture.recoverySelectedAccountIds.value,[1])
+  }
+})
 test('候选池完整目标达成后只通过原入口自动启动一次', async () => {
   const start = settingsViewSource.indexOf('  if (preparingPool && started &&')
   const end = settingsViewSource.indexOf('\n  return started', start)
@@ -164,6 +194,63 @@ test('有效候选缓存直接返回，修改筛选、游标或账号待复核�
   await run(params, false)
   assert.equal(browserCalls, 4)
   assert.equal(liveReads, 4)
+})
+
+test('配额与总量续采保留各类目滚动位置，核验未读完时不提前推进', () => {
+  const helperStart = settingsViewSource.indexOf('function updateCandidateSourceScrollPositions(')
+  const helperEnd = settingsViewSource.indexOf('async function readBatchCandidateList(', helperStart)
+  const helper = settingsViewSource.slice(helperStart, helperEnd)
+  const quotaStart = settingsViewSource.indexOf('            if (!verification?.hasMore && sourceResult)')
+  const quotaEnd = settingsViewSource.indexOf('            if (!verification?.hasMore && sourceResult?.scrollPosition', quotaStart)
+  const totalStart = settingsViewSource.indexOf('          if (!verification?.hasMore) updateCandidateSourceScrollPositions(')
+  const totalEnd = settingsViewSource.indexOf('          const sourceSummary', totalStart)
+  assert.ok(helperStart >= 0 && quotaStart > helperEnd && quotaEnd > quotaStart && totalStart > quotaEnd)
+  for (const [kind, body] of [['quota', settingsViewSource.slice(quotaStart, quotaEnd)],
+    ['total', settingsViewSource.slice(totalStart, totalEnd)]]) {
+    const emitted = ts.transpileModule(helper + '\nfunction apply() {' + body + '}', {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 }
+    }).outputText
+    const collector = { tabOffsets: {}, scrollPositions: { 'selectionSquare:1/101': 400, sourceCursor: 2 } }
+    const verification = { hasMore: true }
+    const result = { sourceKey: 'selectionSquare', scrollPosition: 900,
+      scrollPositions: { 'selectionSquare:1/102': 900 } }
+    const apply = new Function('collectorState', 'verification', 'sourceResult', 'results',
+      emitted + '\nreturn apply')(collector, verification, result, [result])
+    apply()
+    assert.equal(collector.scrollPositions['selectionSquare:1/102'], undefined, kind)
+    verification.hasMore = false
+    apply()
+    assert.equal(collector.scrollPositions['selectionSquare:1/101'], 400, kind)
+    assert.equal(collector.scrollPositions['selectionSquare:1/102'], 900, kind)
+    assert.equal(collector.scrollPositions.sourceCursor, 2, kind)
+    result.scrollPosition = 1300
+    result.scrollPositions['selectionSquare:1/102'] = 1300
+    apply()
+    assert.equal(collector.scrollPositions.selectionSquare, 1300, kind)
+    assert.equal(collector.scrollPositions['selectionSquare:1/102'], 1300, kind)
+    result.scrollPositions['selectionSquare:1/101'] = NaN
+    result.scrollPosition = -1
+    apply()
+    assert.equal(collector.scrollPositions['selectionSquare:1/101'], 400, kind)
+    assert.equal(collector.scrollPositions.selectionSquare, 1300, kind)
+  }
+})
+
+test('配额采集传递已保存类目滚动位置，并兼容只有旧数值游标的检查点', () => {
+  const start = settingsViewSource.indexOf('                _candidatePoolScrollPosition: state.scrollPosition ?? 0,')
+  const end = settingsViewSource.indexOf('                _candidatePoolPreferredProductIds:', start)
+  assert.ok(start >= 0 && end > start)
+  const build = new Function('state', 'collectorState', 'rule',
+    'return ({' + settingsViewSource.slice(start, end) + '})')
+  const state = { scrollPosition: 800 }
+  const collector = { scrollPositions: { 'selectionSquare:1/101': 400, 'selectionSquare:1/102': 900 } }
+  const payload = build(state, collector, { sourceKey: 'selectionSquare' })
+  assert.deepEqual(payload._candidatePoolScrollPositions, {
+    'selectionSquare:1/101': 400, 'selectionSquare:1/102': 900, selectionSquare: 800
+  })
+  assert.deepEqual(build(state, {}, { sourceKey: 'selectionSquare' })._candidatePoolScrollPositions,
+    { selectionSquare: 800 })
+  assert.equal(state.scrollPosition, 800)
 })
 
 test('慢速采集失败后仍间隔10秒，暂停等待不会发出下一次列表请求', async () => {
@@ -466,7 +553,7 @@ function candidateLoginFixture() {
     }])) }};
     const recoveryBatch = ref(batch), selectionWorkflowMode = ref('pool'), manualPauseRequested = ref(false);
     const selectionCooldownRemaining = ref(0), loginPreflight = ref(null), busy = ref(false), error = ref('');
-    const recoverySelectionBatchId = ref(null), recoverySelectedAccountIds = ref([]);
+    const recoverySelectionBatchId = ref(null), recoverySelectedAccountIds = ref([]), candidatePoolResumeStatus = ref('');
     const loginLostCollectorBatchId = ref(null), loginLostCollectorIds = new Set();
     const props = { dialogOnly: false }, sessionSelectionBatchId = batch.batchId, selectionViewUnmounted = false;
     const CANDIDATE_POOL_READ_INTERVAL_MS = 10_000, CANDIDATE_LIST_VERIFICATION_PERCENT = 100;
@@ -475,6 +562,7 @@ function candidateLoginFixture() {
     const COLLECTOR_PAGE_RECOVERED_LOG = 'INFO_CANDIDATE_COLLECTOR_PAGE_RECOVERED';
     const COLLECTOR_WAIT_NOTICE = '等待采集账号恢复';
     const hasStaleReadyPoolAccount = () => false, requiresManualAccountRecovery = () => false;
+    const hasStartedSelectionConsumer = item => item.consumerStarted === true;
     const freshPublishRecoveryBlock = () => false, canResumePendingCandidatePool = async () => true;
     const batchIsManuallyPaused = (item) => item?.payload.manualPause?.active === true;
     const candidatePoolRateLimitDeadline = () => pool.sourceState.rateLimitDeadline ?? 0;
@@ -1275,4 +1363,144 @@ test('来源筛选提示只在消费候选池阶段改为定位加车，采集�
   phase.value = 'account'
   progress.value.mode = 'preview'
   assert.equal(present('应用当前类目及商品筛选'), '应用当前类目及商品筛选')
+})
+
+
+function poolResumeFixture() {
+  const section=(start,end)=>{
+    const from=settingsViewSource.indexOf(start),to=settingsViewSource.indexOf(end,from)
+    assert.ok(from>=0&&to>from,start);return settingsViewSource.slice(from,to)
+  }
+  const compiled=ts.transpileModule([
+    section('function clearCandidatePoolResumeTimer(', 'function clearSelectionRefillTimer('),
+    section('async function canResumePendingCandidatePool(', 'function cooldownAutoResumeDecision('),
+    section('async function startSelection(', 'async function loadDailySelectionSchedule(')
+  ].join('\n'),{compilerOptions:{target:ts.ScriptTarget.ES2022}}).outputText
+  return new Function('NativeDate','setImmediate',`
+    let clock=1_000_000;
+    class Date extends NativeDate {constructor(...args){super(...(args.length?args:[clock]));}static now(){return clock;}}
+    const ref=value=>({value});
+    const pool={status:'collecting',target:80,rows:Array.from({length:50},(_,i)=>({productId:String(i)})),collectorAccountIds:[1],sourceState:{autoResumeAllowed:true,collectors:{}}};
+    const batch={batchId:'batch',state:'needs_retry',accounts:[{accountId:1,state:'queued'}],payload:{candidatePool:pool}};
+    const recoveryBatch=ref(batch),selectionWorkflowMode=ref('pool'),manualPauseRequested=ref(false),loginPreflight=ref(null),busy=ref(false),error=ref('');
+    const candidatePoolResumeStatus=ref(''),selectionCooldownRemaining=ref(0),cooldownAutoResumeIntent=ref(null),autoResumeAccountId=ref(null);
+    const recoverySelectionBatchId=ref(null),recoverySelectedAccountIds=ref([]);
+    const loginLostCollectorBatchId=ref(null),loginLostCollectorIds=new Set();
+    const props={dialogOnly:false};let sessionSelectionBatchId='batch',selectionViewUnmounted=false;
+    let candidatePoolResumeTimer=null,candidatePoolLoginWaitBatchId=null,automaticPoolResumeBatchId=null;
+    let automaticResumeBatchId=null,automaticResumeAccountId=null,automaticRefillBatchId=null,automaticRefillAccountId=null;
+    let selectionCooldownTimer=null,selectionCooldownDeadline=null,selectionStartUserInitiated=false;
+    const selectionCooldownArmed=ref(false),CANDIDATE_POOL_READ_INTERVAL_MS=10_000;
+    const timers=new Map(),calls=[];let seq=0,zeroPasses=0,readFailures=0,duringRead=null,consumerCalls=0,checkpointBlocked=false;
+    const window={setTimeout(fn,delay){const id=++seq;timers.set(id,{fn,delay});return id;},clearTimeout(id){timers.delete(id);},clearInterval(){},api:{selectionCooldown:{cancel:async()=>{}}}};
+    const manualPausePending=()=>manualPauseRequested.value||batch.payload.manualPause?.active===true;
+    const batchIsManuallyPaused=item=>item?.payload.manualPause?.active===true;
+    const hasStartedSelectionConsumer=item=>item.consumerStarted===true;
+    const hasStaleReadyPoolAccount=()=>false,requiresManualAccountRecovery=()=>false;
+    const freshPublishRecoveryBlock=()=>checkpointBlocked?'checkpoint pending':'';
+    const candidatePoolRateLimitDeadline=item=>item.sourceState.rateLimitDeadline??0;
+    const safeCandidateCollectorErrorDetail=String,conciseFailureMessage=String,eligibleBatchPoolRows=item=>item.rows;
+    const clearAutoResumeTimer=()=>{},traceSelectionCooldown=()=>{},showSavedPoolCheckpoint=()=>{};
+    const runRecovery=async args=>{
+      if(args[1]==='logs')return{runLogs:[]};
+      if(args[1]!=='latest')throw Error('unexpected command');
+      if(readFailures-->0)throw Error('fixture temporary checkpoint read');
+      duringRead?.();return{batch:recoveryBatch.value};
+    };
+    function runSelectionBatchOnce(){
+      busy.value=true;error.value='';
+      return Promise.resolve().then(()=>{
+        const mode=selectionWorkflowMode.value;calls.push({mode,batchId:recoveryBatch.value.batchId,count:pool.rows.length});
+        if(mode==='pool'){
+          if(zeroPasses>0)zeroPasses--;
+          else {const goal=Math.min(80,pool.rows.length+10);while(pool.rows.length<goal)pool.rows.push({productId:String(pool.rows.length)});}
+          if(pool.rows.length>=80)pool.status='ready';
+        } else if(pool.rows.length>=80){consumerCalls++;batch.consumerStarted=true;batch.state='completed';batch.accounts[0].state='completed';}
+        busy.value=false;
+      });
+    }
+    ${compiled}
+    return {pool,batch,recoveryBatch,selectionWorkflowMode,manualPauseRequested,loginPreflight,busy,error,candidatePoolResumeStatus,calls,
+      get consumerCalls(){return consumerCalls;},get timer(){return timers.get(candidatePoolResumeTimer);},get timerCount(){return timers.size;},
+      schedule:()=>scheduleCandidatePoolResume(batch,pool),start:()=>startSelection(true),
+      set zeroPasses(value){zeroPasses=value;},set readFailures(value){readFailures=value;},set duringRead(value){duringRead=value;},
+      set unmounted(value){selectionViewUnmounted=value;},set checkpointBlocked(value){checkpointBlocked=value;},
+      async tick(){const id=candidatePoolResumeTimer,t=timers.get(id);if(!t)throw Error('no timer');timers.delete(id);clock+=t.delay;t.fn();await new Promise(setImmediate);}
+    };
+  `)(Date,setImmediate)
+}
+
+test('未满池：原批次连续自动补采，达到完整80件后才通过原入口交接一次',async()=>{
+  const f=poolResumeFixture();f.schedule()
+  assert.equal(f.timer.delay,10_000);assert.match(f.candidatePoolResumeStatus.value,/50\/80.*下次自动续采/)
+  for(let i=0;i<3;i++){await f.tick();if(i<2){assert.equal(f.consumerCalls,0);assert.equal(f.timerCount,1)}}
+  assert.equal(f.pool.rows.length,80);assert.equal(f.consumerCalls,1);assert.equal(f.timerCount,0)
+  assert.deepEqual(f.calls.map(x=>x.mode),['pool','pool','pool','selection'])
+  assert.ok(f.calls.every(x=>x.batchId==='batch'))
+})
+
+test('继续选品切换模式后，未满池仍只接回准备，不提前消费或要求再次点击',async()=>{
+  const f=poolResumeFixture();f.selectionWorkflowMode.value='selection';await f.start()
+  assert.equal(f.consumerCalls,0);assert.equal(f.timerCount,1)
+  await f.tick();assert.equal(f.calls.at(-1).mode,'pool');assert.equal(f.pool.rows.length,60);assert.equal(f.consumerCalls,0)
+})
+
+test('普通一轮无新增且内部没安排定时器，外层仍补回唯一续采安排',async()=>{
+  const f=poolResumeFixture();f.zeroPasses=1;await f.start()
+  assert.equal(f.pool.rows.length,50);assert.equal(f.timerCount,1)
+  await f.tick();assert.equal(f.timerCount,1);assert.equal(f.consumerCalls,0)
+})
+
+test('暂时忙碌与检查点读取失败保留自动接力，不重建批次',async()=>{
+  const f=poolResumeFixture();f.schedule();f.busy.value=true;await f.tick()
+  assert.equal(f.calls.length,0);assert.equal(f.timerCount,1)
+  f.busy.value=false;f.readFailures=1;await f.tick();assert.equal(f.timerCount,1);assert.equal(f.calls.length,0)
+  await f.tick();assert.equal(f.calls.length,1);assert.equal(f.calls[0].batchId,'batch');assert.equal(f.timerCount,1)
+})
+
+test('来源已有重试时间时显示真实下一次排期，不缩短现有等待',async()=>{
+  const f=poolResumeFixture();f.pool.sourceState.collectors[1]={ruleStates:{square:{nextRetryAt:new Date(1_000_000+300_000).toISOString()}}}
+  f.schedule();assert.equal(f.timer.delay,300_000);assert.match(f.candidatePoolResumeStatus.value,/下次自动续采/)
+  assert.equal(f.calls.length,0)
+})
+
+test('手动暂停、登录验证码、人工核查和关闭页面均不自动执行',async()=>{
+  for(const kind of ['manual','persisted','login','verification','blocked','checkpoint','unmounted']){
+    const f=poolResumeFixture();f.schedule()
+    if(kind==='manual')f.manualPauseRequested.value=true
+    if(kind==='persisted')f.batch.payload.manualPause={active:true}
+    if(kind==='login'||kind==='verification')f.loginPreflight.value={accounts:[{state:kind}]}
+    if(kind==='blocked')f.pool.sourceState.autoResumeAllowed=false
+    if(kind==='checkpoint')f.checkpointBlocked=true
+    if(kind==='unmounted')f.unmounted=true
+    await f.tick();assert.equal(f.calls.length,0,kind);assert.equal(f.timerCount,0,kind)
+    if(kind==='login'||kind==='verification')assert.match(f.candidatePoolResumeStatus.value,/登录.*验证/)
+  }
+})
+
+test('旧批次回调不启动新批次，已启动消费账号也不被切回初始准备',async()=>{
+  const f=poolResumeFixture();f.schedule();f.recoveryBatch.value={...f.batch,batchId:'new-batch'};await f.tick()
+  assert.equal(f.calls.length,0);assert.equal(f.timerCount,0)
+  const active=poolResumeFixture();active.selectionWorkflowMode.value='selection';active.batch.consumerStarted=true;active.schedule()
+  assert.equal(active.timerCount,0);assert.equal(active.calls.length,0)
+})
+
+
+test('失效定时器回调不会清掉后来安排的续采或重复执行',async()=>{
+  const f=poolResumeFixture();f.schedule();const old=f.timer
+  f.schedule();old.fn();await new Promise(setImmediate)
+  assert.equal(f.timerCount,1);assert.equal(f.calls.length,0)
+  await f.tick();assert.equal(f.calls.length,1);assert.equal(f.timerCount,1)
+})
+
+test('读取检查点期间发生登录验证、手动暂停或检查点待核查，执行前再次停住',async()=>{
+  for(const kind of ['login','pause','checkpoint','batch']){
+    const f=poolResumeFixture();f.schedule();f.duringRead=()=>{
+      if(kind==='login')f.loginPreflight.value={accounts:[{state:'verification'}]}
+      if(kind==='pause')f.manualPauseRequested.value=true
+      if(kind==='checkpoint')f.checkpointBlocked=true
+      if(kind==='batch')f.recoveryBatch.value={...f.batch,batchId:'replacement'}
+    }
+    await f.tick();assert.equal(f.calls.length,0,kind);assert.equal(f.timerCount,0,kind)
+  }
 })

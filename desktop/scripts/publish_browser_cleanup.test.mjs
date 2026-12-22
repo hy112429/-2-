@@ -186,7 +186,8 @@ test('回收回执后端口超时、仍在线或身份变更不能误报已退�
 })
 
 
-function uploadLoginFixture({classification='CREATOR_LOGIN_REQUIRED',wrongIdentity=false,attempted=false,save=true}={}) {
+function uploadLoginFixture({classification='CREATOR_LOGIN_REQUIRED',wrongIdentity=false,attempted=false,save=true,
+  uploadControlFailures=0,autoEnabled=true,batchPaused=false,fileSelected,resourceAvailable=false,duringInspect}={}) {
   const tasks = new Map([7,8,9].map(id => [id, {
     id, account_id:id===9?2:1, product_id:String(3300000000000000000n+BigInt(id)),
     product_name:`fixture-${id}`,product_url:'https://example.invalid/product',
@@ -194,6 +195,7 @@ function uploadLoginFixture({classification='CREATOR_LOGIN_REQUIRED',wrongIdenti
     platform_status:'not_uploaded',status:'scheduled'
   }]))
   const calls=[],browserCalls=[],cleanups=[],loggedIn=new Set([2]),mod={exports:{}}
+  const resources={available:resourceAvailable,paused:batchPaused,enabled:autoEnabled},waits=new Map()
   const receipt=t=>({ok:true,id:t.id,accountId:t.account_id,productId:t.product_id,videoPath:t.video_path,description:t.description,productUrl:t.product_url})
   const req=name=>{
     if(name==='electron')return {BrowserWindow:{getAllWindows:()=>[]}}
@@ -204,11 +206,18 @@ function uploadLoginFixture({classification='CREATOR_LOGIN_REQUIRED',wrongIdenti
     if(name==='./external_browser')return {
       validateManagedProfilePath:()=>'',recycleCompletedPublishBrowser:async(...args)=>cleanups.push(args),
       commandManagedBrowser:async(action,params)=>{
-        browserCalls.push({action,queueId:params.queueId,accountId:params.accountId})
+        browserCalls.push({action,queueId:params.queueId,accountId:params.accountId,forceFreshPage:params.forceFreshPage})
+        if(action==='check-account-logins'&&params.resourceOnly===true){await duringInspect?.(resources,tasks);return {ok:true,available:resources.available}}
+        if (params.accountId === 1 && action === 'prepare-douyin-publish' && uploadControlFailures-- > 0) {
+          const error = new Error('未选择文件，上传控件暂未出现')
+          error.bridgeResult = {ok:false,accountId:wrongIdentity?999:params.accountId,queueId:params.queueId,productId:params.productId,
+            classification:'CREATOR_UPLOAD_CONTROL_MISSING',submissionAttempted:attempted}
+          throw error
+        }
         if(!loggedIn.has(params.accountId)){
           const error=new Error('当前账号的创作者中心尚未登录，需要重新登录；未选择上传文件')
           error.bridgeResult={ok:false,accountId:wrongIdentity?999:params.accountId,queueId:params.queueId,productId:params.productId,
-            classification,submissionAttempted:attempted,screenshotPath:'D:/isolated/login.png'}
+            classification,submissionAttempted:attempted,fileSelectionAttempted:fileSelected,screenshotPath:'D:/isolated/login.png'}
           throw error
         }
         const preparedOnly=action==='prepare-douyin-publish'&&params.autoPublish!==true
@@ -219,13 +228,26 @@ function uploadLoginFixture({classification='CREATOR_LOGIN_REQUIRED',wrongIdenti
     }
     if(name==='./engine')return {runEngineCommand:async(script,args)=>{
       if(script==='selection_settings.py')return {ok:true,result:{ok:true,settings:{account:{}}}}
+      if(script==='selection_recovery.py')return {ok:true,result:{ok:true,batch:{payload:{manualPause:{active:batchPaused}},accounts:[{accountId:1}]}}}
       const command=args[2];calls.push({command,args});const idAt=args.indexOf('--id');let id=idAt<0?undefined:Number(args[idAt+1]);
       const skip=new Set(args.flatMap((v,i)=>v==='--skip-model-wait-id'?[Number(args[i+1])]:[]))
       if(command==='auto-next'&&id===undefined)id=[...tasks.keys()].find(k=>tasks.get(k).platform_status==='not_uploaded'&&!skip.has(k))
       const task=tasks.get(id)
       let result={ok:true}
       if(command==='auto-next'||command==='publish-now')result={ok:true,task:task?{...task}:undefined}
-      else if(command==='auto-settings')result={ok:true,manualReviewEnabled:false}
+      else if(command==='auto-settings')result={ok:true,manualReviewEnabled:false,autoPublishEnabled:resources.enabled}
+      else if(command==='page-resource-wait'){
+        const action=args[3]
+        if(action==='hold'){
+          if(save){task.platform_status='needs_review';waits.set(id,1)}
+          result={ok:save,id,waiting:save,eventId:1}
+        }else{
+          const waiting=waits.has(id)&&task?.status==='scheduled'&&task.platform_status==='needs_review'
+          const allowed=resources.enabled&&!resources.paused
+          result={ok:true,id,waiting,allowed}
+          if(action==='resume'&&waiting&&allowed){task.platform_status='not_uploaded';waits.delete(id);result.resumed=true}
+        }
+      }
       else if(command==='upload-start')result=receipt(task)
       else if(command==='upload-finish'||command==='submit-finish'){
         const status=args[args.indexOf('--status')+1]
@@ -246,9 +268,58 @@ function uploadLoginFixture({classification='CREATOR_LOGIN_REQUIRED',wrongIdenti
     module.exports.cycle=()=>publishDueTask();
     module.exports.retry=id=>publishOneManualRetryTask(id,{});
     module.exports.isBlocked=id=>creatorLoginBlockedAccounts.has(id);
+    module.exports.isResourceWaiting=id=>pageResourceWaits.has(id);
+    module.exports.stop=()=>{stopped=true};
   `)(mod.exports,req,mod,{info(){},warn(){},error(){}})
-  return {client:mod.exports,tasks,calls,browserCalls,cleanups,loggedIn}
+  return {client:mod.exports,tasks,calls,browserCalls,cleanups,loggedIn,resources}
 }
+
+test('上传控件前两次失败沿用同一上传锁，第三次成功后只提交一次',async()=>{
+  const h=uploadLoginFixture({uploadControlFailures:2});h.loggedIn.add(1)
+  await h.client.runTask(7)
+  assert.equal(h.tasks.get(7).platform_status,'published')
+  assert.equal(h.calls.filter(x=>x.command==='upload-start').length,1)
+  assert.equal(h.calls.filter(x=>x.command==='submit-start').length,1)
+  const prepares=h.browserCalls.filter(x=>x.action==='prepare-douyin-publish')
+  assert.equal(prepares.length,3)
+  assert.deepEqual(prepares.map(x=>x.forceFreshPage),[undefined,true,true])
+})
+
+test('上传控件持续失败最多三次，保留检查点且其他账号继续',async()=>{
+  const h=uploadLoginFixture({uploadControlFailures:99});h.loggedIn.add(1)
+  await h.client.runTask(7)
+  assert.equal(h.tasks.get(7).platform_status,'needs_review')
+  assert.equal(h.browserCalls.length,3)
+  assert.match(h.client.getAutoPublisherProgress().message,/已达到自动重试上限/)
+  assert.equal(h.calls.some(x=>x.command==='submit-start'),false)
+  await h.client.runTask(9)
+  assert.equal(h.tasks.get(9).platform_status,'published')
+  assert.equal(h.calls.some(x=>x.args.includes('--enabled')),false)
+})
+
+test('失败后全局暂停时不再进行第二次上传准备',async()=>{
+  const h=uploadLoginFixture({uploadControlFailures:99,autoEnabled:false});h.loggedIn.add(1)
+  await h.client.runTask(7)
+  assert.equal(h.browserCalls.length,1)
+  assert.equal(h.tasks.get(7).platform_status,'needs_review')
+})
+
+test('选品批次手动暂停同样阻止新增上传准备重试',async()=>{
+  const h=uploadLoginFixture({uploadControlFailures:99,batchPaused:true});h.loggedIn.add(1)
+  await h.client.runTask(7)
+  assert.equal(h.browserCalls.length,1)
+  assert.equal(h.tasks.get(7).platform_status,'needs_review')
+})
+
+test('上传失败回执身份不符或可能已提交时禁止自动重新上传',async()=>{
+  for (const options of [{wrongIdentity:true},{attempted:true}]) {
+    const h=uploadLoginFixture({uploadControlFailures:99,...options});h.loggedIn.add(1)
+    await h.client.runTask(7)
+    assert.equal(h.browserCalls.length,1)
+    assert.equal(h.calls.some(x=>x.command==='submit-start'),false)
+    assert.notEqual(h.tasks.get(7).platform_status,'published')
+  }
+})
 
 test('明确登录失败保留原任务和截图，同账号后续指定任务不再开页或领取',async()=>{
   const h=uploadLoginFixture();await h.client.runTask(7)
@@ -320,5 +391,50 @@ test('满额回执身份不匹配或提交未知时，不伪造可恢复资源�
     const h=uploadLoginFixture({...options,classification:'BROWSER_PAGE_LIMIT'});await h.client.runTask(7)
     assert.notEqual(h.client.getAutoPublisherProgress().classification,'BROWSER_PAGE_LIMIT')
     assert.equal(h.cleanups.length,0)
+  }
+})
+
+test('满额后只读等待，释放页面后自动恢复同一任务一次且其他账号继续',async()=>{
+  const h=uploadLoginFixture({classification:'BROWSER_PAGE_LIMIT',fileSelected:false})
+  await h.client.runTask(7)
+  assert.equal(h.client.getAutoPublisherProgress().resourceAutoResume,true)
+  assert.equal(h.client.isResourceWaiting(1),true)
+  assert.equal(h.client.isBlocked(1),false)
+  const preparations=()=>h.browserCalls.filter(c=>c.action==='prepare-douyin-publish'&&c.queueId===7).length
+  await h.client.cycle()
+  assert.equal(preparations(),1)
+  assert.equal(h.tasks.get(7).platform_status,'needs_review')
+  assert.equal(h.tasks.get(9).platform_status,'published')
+  h.resources.available=true;h.loggedIn.add(1)
+  await h.client.cycle();await h.client.cycle()
+  assert.equal(h.tasks.get(7).platform_status,'published')
+  assert.equal(preparations(),2)
+  assert.equal(h.calls.filter(c=>c.command==='page-resource-wait'&&c.args[3]==='resume').length,1)
+  assert.equal(h.tasks.size,3)
+})
+
+test('资源释放期间暂停或停止不恢复，取消删除和人工改状态不重置',async()=>{
+  for(const mode of ['pause','stop','cancel','delete','review']){
+    let h
+    h=uploadLoginFixture({classification:'BROWSER_PAGE_LIMIT',fileSelected:false,resourceAvailable:true,
+      duringInspect:()=>{
+        if(mode==='pause')h.resources.paused=true
+        if(mode==='stop')h.client.stop()
+        if(mode==='cancel')h.tasks.get(7).status='cancelled'
+        if(mode==='delete')h.tasks.delete(7)
+        if(mode==='review')h.tasks.get(7).platform_status='submission_uncertain'
+      }})
+    await h.client.runTask(7);await h.client.cycle()
+    assert.equal(h.browserCalls.filter(c=>c.queueId===7&&c.action==='prepare-douyin-publish').length,1,mode)
+  }
+})
+
+test('已选文件、身份不符、提交未知和旧回执均不进入满额自动恢复',async()=>{
+  for(const options of [{fileSelected:true},{fileSelected:undefined},{fileSelected:false,wrongIdentity:true},
+    {fileSelected:false,attempted:true},{fileSelected:false,save:false}]){
+    const h=uploadLoginFixture({classification:'BROWSER_PAGE_LIMIT',resourceAvailable:true,...options})
+    await h.client.runTask(7)
+    assert.equal(h.client.isResourceWaiting(1),false)
+    assert.notEqual(h.client.getAutoPublisherProgress().resourceAutoResume,true)
   }
 })

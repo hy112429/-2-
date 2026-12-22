@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import ProductListPageSize from './ProductListPageSize.vue'
 import ProductSummary from './ProductSummary.vue'
+import MaterialPipelineProgress from './MaterialPipelineProgress.vue'
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { notifyGlobal } from '../utils/notifications'
 import { useAppRefresh } from '../utils/app_refresh'
@@ -1387,6 +1388,9 @@ onUnmounted(() => {
       </div>
       <dl class="account-metrics">
         <div><dt>有效计划</dt><dd>{{ activeCount }}</dd></div>
+        <div><dt>发布成功</dt><dd>{{ accountRows.filter(row => row.platform_status === 'published').length }}</dd></div>
+        <div><dt>执行中</dt><dd>{{ taskCounts.running }}</dd></div>
+        <div><dt>等待执行</dt><dd>{{ taskCounts.waiting }}</dd></div>
         <div><dt>待确认排期</dt><dd>{{ pendingCount }}</dd></div>
         <div><dt>需要处理</dt><dd :class="{ 'attention-count': taskCounts.attention > 0 }">{{ taskCounts.attention }}</dd></div>
       </dl>
@@ -1395,6 +1399,8 @@ onUnmounted(() => {
       </div>
       <p v-if="activeAccount.status !== 'active'" class="account-state-note">启用此账号后可创建或处理发布任务。</p>
     </section>
+
+    <MaterialPipelineProgress :account-id="activeAccountId || undefined" />
 
     <div class="auto-publish-state" :class="{ paused: !autoPublishEnabled }">
       <strong>{{ autoPublishEnabled ? '全自动发布已开启' : '全自动发布当前已暂停' }}</strong>

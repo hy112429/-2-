@@ -661,16 +661,52 @@ def video_drawer_batch(page, materials: list[tuple[str, str]],
     return selected, skipped
 
 
-def add_title(page, title: str):
+def add_title(page, title: str, *, homepage_only: bool = False):
     value = title.strip()[:55]
     if not value:
         raise UploadStopped("缺少可用于投放的标题", stage="title")
-    exact(page, "添加标题").click(timeout=8_000)
+    button = exact(page, "添加标题")
+    if not button.is_enabled():
+        body = page.locator("body").inner_text(timeout=5_000)
+        if homepage_only and re.search(r"抖音主页视频[\s\S]{0,80}标题不支持更改", body):
+            return False
+        raise UploadStopped("平台不允许添加投放标题，请核对素材来源和标题", stage="title")
+    button.click(timeout=8_000)
     field = one(page.locator('input[placeholder*="请输入标题或使用系统推荐标题"]'), "投放标题输入框")
     field.fill(value)
     field.press("Tab")
     if field.input_value() != value:
         raise UploadStopped("投放标题回显不一致", stage="title")
+    return True
+
+
+def disable_commission_recharge(page):
+    """不接受页面默认勾选的佣金直投；无法确认关闭则停在提交前。"""
+    label = _one_visible(page.get_by_text("佣金直投", exact=True))
+    if label is None:
+        if re.search(r"开启\s*佣金直投", page.locator("body").inner_text(timeout=5_000)):
+            raise UploadStopped("佣金直投选项无法唯一定位；未提交计划", stage="payment", manual=True)
+        return
+    scope = label.locator("xpath=ancestor::*[.//input[@type='checkbox'] or .//*[@role='checkbox']][1]")
+    checkbox = scope.locator('input[type="checkbox"], [role="checkbox"]')
+    if checkbox.count() != 1:
+        raise UploadStopped("佣金直投选项不唯一；未提交计划", stage="payment", manual=True)
+    try:
+        if checkbox.is_checked(timeout=3_000):
+            if not checkbox.is_enabled():
+                raise UploadStopped("佣金直投已勾选且不可关闭；未提交计划", stage="payment", manual=True)
+            visual = checkbox.locator(
+                "xpath=ancestor::*[self::label or "
+                "contains(concat(' ',normalize-space(@class),' '),' ovui-checkbox ')][1]"
+            )
+            if visual.count() == 1:
+                # 点击复选框左上区域，避免点到同一标签内的服务协议链接。
+                visual.click(position={"x": 8, "y": 8}, timeout=4_000)
+            else:
+                checkbox.uncheck(timeout=4_000)
+        expect(checkbox).not_to_be_checked(timeout=4_000)
+    except (PlaywrightTimeoutError, AssertionError) as error:
+        raise UploadStopped("未能确认佣金直投已关闭；未提交计划", stage="payment", manual=True) from error
 
 
 def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
@@ -778,7 +814,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
             if selected_count == 0:
                 raise UploadStopped("千川计划页没有可确认的视频素材", stage=stage)
             stage = "title"
-            add_title(page, str(job["published_video_title"] or job["product_name"]))
+            add_title(page, str(job["published_video_title"] or job["product_name"]), homepage_only=source == "my_video")
             visibility = settings["home_visibility"]
             if visibility == "first":
                 select_radio(page, re.compile(r"仅(?:单次|首次)展示可见"))
@@ -805,6 +841,7 @@ def create_plan(db_path: Path, job_id: int, profile_path: Path, port: int,
         publish = exact(page, "发布计划")
         check_qianchuan_task_page(page, advertiser, workbench)
         form_job(db_path, job_id, single_product=single_product)
+        disable_commission_recharge(page)
         if not publish.is_enabled():
             raise UploadStopped("千川发布计划按钮不可用，请检查素材、标题和预算", stage="submit")
         def capture(response):
